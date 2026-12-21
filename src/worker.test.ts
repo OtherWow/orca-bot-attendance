@@ -1,6 +1,6 @@
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { apply, describe, empty, GAP, observe, total, type Book, type Signal, type Span } from './model.ts'
-import { assemble, type Inputs, sessionFromPane } from './source.ts'
+import { assemble, type Inputs, sessionFromPane, sidebarHost } from './source.ts'
 import { restore, start, fromEvent } from './worker.ts'
 
 const t = new Date(2026, 11, 10, 12).getTime()
@@ -1162,6 +1162,337 @@ test('per-host peer verification skips partial and omitted pages and prunes vani
   assert.deepEqual(b.peerSeenAt, { [remoteHost]: t + 3 })
   assert.equal(b.remoteAt, t)
 })
+
+test('sidebar host distinguishes all hosts from an unreadable selection', () => {
+  assert.equal(sidebarHost(null), '')
+  assert.equal(sidebarHost('["local"]'), 'local')
+  assert.equal(sidebarHost(JSON.stringify([remoteHost])), remoteHost)
+  assert.equal(sidebarHost(JSON.stringify([solo])), remoteHost)
+  assert.equal(sidebarHost([remoteHost]), remoteHost)
+  for (const raw of ['[]', ['local', remoteHost], '["ssh:foo"]', '["other"]'])
+    assert.equal(sidebarHost(raw), '')
+  for (const raw of [undefined, 'null', '"local"', '["local"', '{}', '[1]', ['local', false]])
+    assert.equal(sidebarHost(raw), null)
+})
+
+const defaults = { search: '', group: '', host: '', state: 'all', sort: 'state' }
+const scoped = { search: 'dev', group: a.group, host: '', state: 'working', sort: 'name' }
+async function sidebarWorker(sidebar: () => Promise<string | null>, host = mockHost()) {
+  let stop: () => Promise<void>
+  let save!: (filters: typeof defaults) => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        save = (filters) => orca.storage.set('panel.filters', filters)
+        const data = input()
+        const page = peerPage('working')
+        page.rows.push(...data.page!.rows)
+        stop = start(
+          orca,
+          async () => ({ ...data, page }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          sidebar
+        )
+      },
+      deactivate() {
+        return stop()
+      }
+    },
+    { host }
+  )
+  const read = () => worker.request('attendance.read')
+  await read()
+  return {
+    worker,
+    host,
+    save,
+    read,
+    async open() {
+      await worker.request('attendance.snapshot', { refresh: false, open: true })
+      await read()
+    },
+    filters: () => host.data().storage['panel.filters'],
+    baseline: () => host.data().storage['panel.sidebarHost'],
+    bar: () => (host.callsOf('statusBar.update').at(-1) as { tooltip: string }).tooltip,
+    writes: (key: string) =>
+      host.callsOf('storage.set').filter((p) => (p as { key: string }).key === key).length
+  }
+}
+test('first sidebar observation preserves existing panel filters and records the independent baseline', async () => {
+  const saved = { ...defaults, host: remoteHost }
+  const s = await sidebarWorker(async () => 'local', mockHost({ storage: { 'panel.filters': saved } }))
+  try {
+    assert.equal(s.baseline(), 'local')
+    assert.deepEqual(s.filters(), saved)
+    assert.equal(s.writes('panel.filters'), 0)
+    assert.match(s.bar(), /配对 · 00000000 · 1 个 Bot/)
+  } finally {
+    await s.worker.deactivate()
+  }
+})
+test('first startup seeds a missing panel preference only for a specific sidebar host', async () => {
+  for (const host of ['local', '']) {
+    const s = await sidebarWorker(async () => host)
+    try {
+      assert.equal(s.baseline(), host)
+      assert.equal(s.writes('panel.filters'), host ? 1 : 0)
+      if (host) {
+        assert.deepEqual(s.filters(), { ...defaults, host })
+        assert.match(s.bar(), /本机 · 2 个 Bot/)
+      }
+    } finally {
+      await s.worker.deactivate()
+    }
+  }
+})
+test('only a sidebar change updates filters, preserves compatible groups and scopes the status bar', async () => {
+  let left = ''
+  const s = await sidebarWorker(async () => left, mockHost({ storage: { 'panel.filters': scoped } }))
+  try {
+    const posts = s.worker.posts.length
+    const saves = s.writes('attendance.v1')
+    left = 'local'
+    await s.open()
+    assert.deepEqual(s.filters(), { ...scoped, host: left })
+    assert.match(s.bar(), /本机 · 2 个 Bot/)
+    left = remoteHost
+    await s.open()
+    assert.deepEqual(s.filters(), { ...scoped, host: left, group: '' })
+    assert.match(s.bar(), /配对 · 00000000 · 1 个 Bot/)
+    left = ''
+    await s.open()
+    assert.deepEqual(s.filters(), { ...scoped, group: '' })
+    assert.match(s.bar(), /工作区 · 3 个 Bot/)
+    assert.equal(s.baseline(), '')
+    assert.equal(s.writes('panel.filters'), 3)
+    assert.equal(s.writes('panel.sidebarHost'), 4)
+    assert.equal(s.writes('attendance.v1'), saves)
+    assert.equal(s.worker.posts.length, posts)
+    assert.deepEqual(s.worker.refusals, [])
+  } finally {
+    await s.worker.deactivate()
+  }
+})
+test('panel edits and reset survive repeated opens until the sidebar changes again', async () => {
+  let left = 'local'
+  const s = await sidebarWorker(async () => left)
+  try {
+    for (const filters of [{ ...defaults, host: remoteHost }, defaults]) {
+      await s.save(filters)
+      await s.open()
+      await s.open()
+      assert.deepEqual(s.filters(), filters)
+      assert.equal(s.baseline(), left)
+    }
+    assert.equal(s.writes('panel.filters'), 3)
+    assert.equal(s.writes('panel.sidebarHost'), 1)
+    left = remoteHost
+    await s.open()
+    assert.deepEqual(s.filters(), { ...defaults, host: remoteHost })
+    assert.match(s.bar(), /配对 · 00000000/)
+  } finally {
+    await s.worker.deactivate()
+  }
+})
+test('failed sidebar reads are inert and a late first observation only establishes the baseline', async () => {
+  let left: string | null = null
+  const s = await sidebarWorker(async () => {
+    if (left === 'error') throw Error('unavailable')
+    return left
+  })
+  try {
+    assert.equal(s.writes('panel.sidebarHost'), 0)
+    left = 'local'
+    await s.open()
+    assert.equal(s.baseline(), left)
+    assert.equal(s.writes('panel.filters'), 0)
+    await s.save(scoped)
+    for (left of [null, 'error', 'local']) {
+      await s.open()
+      assert.equal(s.baseline(), 'local')
+      assert.deepEqual(s.filters(), scoped)
+    }
+    assert.equal(s.writes('panel.sidebarHost'), 1)
+    assert.equal(s.writes('panel.filters'), 1)
+    assert.deepEqual((await s.read()).warnings, [])
+  } finally {
+    await s.worker.deactivate()
+  }
+})
+test('restart honors panel overrides unless the sidebar changed while the worker was stopped', async () => {
+  const host = mockHost()
+  const first = await sidebarWorker(async () => 'local', host)
+  await first.save(scoped)
+  await first.worker.deactivate()
+  const same = await sidebarWorker(async () => 'local', host)
+  try {
+    assert.deepEqual(same.filters(), scoped)
+    assert.equal(same.baseline(), 'local')
+  } finally {
+    await same.worker.deactivate()
+  }
+  const changed = await sidebarWorker(async () => remoteHost, host)
+  try {
+    assert.equal(changed.baseline(), remoteHost)
+    assert.deepEqual(changed.filters(), { ...scoped, host: remoteHost, group: '' })
+    assert.match(changed.bar(), /配对 · 00000000/)
+  } finally {
+    await changed.worker.deactivate()
+  }
+})
+test('concurrent panel opens share a slow sidebar read and catch up once without blocking snapshots', async () => {
+  let calls = 0
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => (release = resolve))
+  const s = await sidebarWorker(async () => {
+    const n = ++calls
+    if (n === 2) await gate
+    return n <= 2 ? '' : remoteHost
+  })
+  try {
+    await Promise.all([s.open(), s.open(), s.open()])
+    assert.equal(calls, 2)
+    assert.equal(s.writes('panel.filters'), 0)
+    release()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await s.read()
+    assert.equal(calls, 3)
+    assert.equal(s.writes('panel.filters'), 1)
+    assert.deepEqual(s.filters(), { ...defaults, host: remoteHost })
+  } finally {
+    release()
+    await s.worker.deactivate()
+  }
+})
+test('a sidebar read completing after deactivation cannot change the baseline or panel', async () => {
+  let release!: (host: string) => void
+  const gate = new Promise<string>((resolve) => (release = resolve))
+  let first = true
+  const s = await sidebarWorker(async () => {
+    if (!first) return gate
+    first = false
+    return ''
+  })
+  await s.open()
+  await s.worker.deactivate()
+  release('local')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(s.baseline(), '')
+  assert.equal(s.writes('panel.filters'), 0)
+})
+
+import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
+import { pathToFileURL } from 'node:url'
+
+// source.ts captures the home directory at import time. Load fresh modules for
+// each temporary profile and restore HOME before starting any worker.
+async function loadProfileModules(home: string) {
+  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts'])
+    await copyFile(new URL(file, import.meta.url), join(home, file))
+  const previous = process.env.HOME
+  try {
+    process.env.HOME = home
+    const source: typeof import('./source.ts') = await import(pathToFileURL(join(home, 'source.ts')).href)
+    const worker: typeof import('./worker.ts') = await import(pathToFileURL(join(home, 'worker.ts')).href)
+    return { source, worker }
+  } finally {
+    if (previous === undefined) delete process.env.HOME
+    else process.env.HOME = previous
+  }
+}
+
+async function withProfile(
+  check: (db: DatabaseSync, file: string, modules: Awaited<ReturnType<typeof loadProfileModules>>) => Promise<void>
+) {
+  const home = await mkdtemp(join(tmpdir(), 'attendance-test-'))
+  try {
+    const root = join(home, 'Library/Application Support/orca')
+    const profile = join(root, 'profiles', 'sample')
+    await mkdir(profile, { recursive: true })
+    await writeFile(join(root, 'orca-profile-index.json'), JSON.stringify({ activeProfileId: 'sample' }))
+    const file = join(profile, 'profile-state.db')
+    const modules = await loadProfileModules(home)
+    assert.equal(await modules.source.profileStateFile(), file)
+    const db = new DatabaseSync(file)
+    try {
+      db.exec('CREATE TABLE profile_state_documents(domain TEXT PRIMARY KEY, payload TEXT)')
+      await check(db, file, modules)
+    } finally {
+      db.close()
+    }
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+test('sidebar reads only committed UI selections from an isolated SQLite WAL', async () => {
+  await withProfile(async (db, file, { source }) => {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    put.run('other', JSON.stringify({ botsVisibleHostIds: ['local'] }))
+    assert.equal(await source.readSidebarHost(), null)
+    put.run('ui', JSON.stringify({ botsVisibleHostIds: [solo] }))
+    assert.ok((await stat(file + '-wal')).size > 0)
+    db.exec('BEGIN')
+    put.run('ui', JSON.stringify({ botsVisibleHostIds: null }))
+    assert.equal(await source.readSidebarHost(), remoteHost)
+    db.exec('COMMIT')
+    assert.equal(await source.readSidebarHost(), '')
+    put.run('ui', '{')
+    assert.equal(await source.readSidebarHost(), null)
+  })
+})
+
+for (const mode of ['DELETE', 'WAL']) {
+  test('sidebar watcher follows SQLite changes without a panel open and stops on deactivation: ' + mode, async () => {
+    await withProfile(async (db, file, { source, worker }) => {
+      db.exec('PRAGMA journal_mode=' + mode + '; PRAGMA wal_autocheckpoint=0')
+      const put = db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('ui', ?)")
+      put.run(JSON.stringify({ botsVisibleHostIds: ['local'] }))
+      const host = mockHost()
+      let reads = 0
+      let stop!: () => Promise<void>
+      const mounted = await mountWorker(
+        {
+          default(orca) {
+            stop = worker.start(orca, async () => input(), () => t, 30_000, undefined, undefined, () => {
+              reads++
+              return source.readSidebarHost()
+            })
+          },
+          deactivate: () => stop()
+        },
+        { host }
+      )
+      const filters = () => host.data().storage['panel.filters']
+      try {
+        await mounted.request('attendance.read')
+        assert.deepEqual(filters(), { ...defaults, host: 'local' })
+        const before = await stat(file)
+        put.run(JSON.stringify({ botsVisibleHostIds: [remoteHost] }))
+        const deadline = Date.now() + 6000
+        while (host.data().storage['panel.sidebarHost'] !== remoteHost && Date.now() < deadline) await delay(50)
+        await mounted.request('attendance.read')
+        assert.deepEqual(filters(), { ...defaults, host: remoteHost })
+        if (mode === 'WAL') assert.equal((await stat(file)).mtimeMs, before.mtimeMs)
+      } finally {
+        await mounted.deactivate()
+      }
+      const stopped = reads
+      put.run(JSON.stringify({ botsVisibleHostIds: [] }))
+      await delay(1500)
+      assert.equal(reads, stopped)
+      assert.deepEqual(filters(), { ...defaults, host: remoteHost })
+    })
+  })
+}
 
 test('worker follows the stored host on startup and changes only the status bar on filter edits', async () => {
   const host = mockHost({ storage: { 'panel.filters': { host: 'local' } } })

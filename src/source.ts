@@ -73,12 +73,50 @@ export type Inputs = {
   page: Page | null
 }
 
-async function roster() {
+async function profileStatePath() {
   const index = JSON.parse(await readFile(join(root, 'orca-profile-index.json'), 'utf8'))
   const id = index.activeProfileId
   if (typeof id !== 'string' || !/^[-a-zA-Z0-9_]{1,96}$/.test(id)) throw new Error('profile')
+  return 'profiles/' + id + '/profile-state.db'
+}
+export async function profileStateFile(): Promise<string | null> {
+  try {
+    return join(root, await profileStatePath())
+  } catch {
+    return null
+  }
+}
+// SQL NULL means all hosts. A missing or unreadable value must leave the panel alone.
+export function sidebarHost(raw: unknown): string | null {
+  if (raw === null) return ''
+  let list = raw
+  if (typeof raw === 'string') {
+    try {
+      list = JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  if (!Array.isArray(list) || !list.every((v) => typeof v === 'string')) return null
+  if (list.length !== 1) return ''
+  const host = list[0]
+  if (host === 'local' || /^runtime:[0-9a-f-]{36}$/i.test(host)) return host
+  return /^[0-9a-f-]{36}$/i.test(host) ? 'runtime:' + host : ''
+}
+export async function readSidebarHost(): Promise<string | null> {
+  try {
+    const rows = await sql<{ ids: string | null }>(
+      await profileStatePath(),
+      "SELECT payload->>'$.botsVisibleHostIds' ids FROM profile_state_documents WHERE domain='ui'"
+    )
+    return rows.length ? sidebarHost(rows[0].ids) : null
+  } catch {
+    return null
+  }
+}
+async function roster() {
   return sql<Roster>(
-    'profiles/' + id + '/profile-state.db',
+    await profileStatePath(),
     `
     SELECT b.value->>'id' id,b.value->>'name' name,'folder:'||(b.value->>'folderWorkspaceId') workspace,
            b.value->>'agent' agent,b.value->>'chatSessionId' home

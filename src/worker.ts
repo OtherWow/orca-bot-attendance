@@ -1,6 +1,7 @@
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
+import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import {
@@ -20,6 +21,8 @@ import {
   assemble,
   localReader,
   journalFile,
+  profileStateFile,
+  readSidebarHost,
   page,
   outcome,
   sessionFromPane,
@@ -39,6 +42,20 @@ declare module 'orca' {
 
 const STORE = 'attendance.v1'
 const FILTERS = 'panel.filters'
+const SIDEBAR_HOST = 'panel.sidebarHost'
+function panelFilters(raw: JsonValue) {
+  const f = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  return {
+    search: typeof f.search === 'string' ? f.search.slice(0, 200) : '',
+    group: typeof f.group === 'string' ? f.group : '',
+    host: typeof f.host === 'string' ? f.host : '',
+    state:
+      typeof f.state === 'string' && ['working', 'waiting', 'idle', 'unknown'].includes(f.state)
+        ? f.state
+        : 'all',
+    sort: typeof f.sort === 'string' && ['today', 'start', 'name'].includes(f.sort) ? f.sort : 'state'
+  }
+}
 const encode = (b: Book) => deflateRawSync(JSON.stringify(b)).toString('base64')
 export function restore(value: unknown): Book {
   if (value === null) return empty()
@@ -108,7 +125,8 @@ export function start(
   clock: () => number,
   period: number,
   peerRead?: () => Promise<Inputs['page']>,
-  pulse?: (host: string) => Promise<Pulse>
+  pulse?: (host: string) => Promise<Pulse>,
+  sidebarHost?: () => Promise<string | null>
 ) {
   let book = empty(),
     stopped = false,
@@ -204,13 +222,54 @@ export function start(
   }
   async function readHost() {
     try {
-      const filters = await orca.storage.get(FILTERS)
-      selectedHost =
-        filters && typeof filters === 'object' && !Array.isArray(filters) && typeof filters.host === 'string'
-          ? filters.host
-          : ''
+      selectedHost = panelFilters(await orca.storage.get(FILTERS)).host
     } catch {
       /* A preference read failure must not disable ledger writes. */
+    }
+  }
+  // Compare consecutive sidebar observations, never the panel's independent choice.
+  let lastSidebarHost: string | undefined
+  let readingSidebar = false
+  let sidebarAgain = false
+  async function applySidebarHost(next: string, initial: boolean) {
+    if (stopped || next === lastSidebarHost) return
+    const first = lastSidebarHost === undefined
+    lastSidebarHost = next
+    await orca.storage.set(SIDEBAR_HOST, next).catch(() => {})
+    if (stopped || (first && (!initial || !next))) return
+    try {
+      const raw = await orca.storage.get(FILTERS)
+      if (stopped || (first && raw !== null)) return
+      const current = panelFilters(raw)
+      const keepGroup =
+        !current.group || book.groups.some((g) => g.id === current.group && (!next || g.host === next))
+      await orca.storage.set(FILTERS, { ...current, host: next, group: keepGroup ? current.group : '' })
+      selectedHost = next
+      await updateStatusBar(clock())
+    } catch {
+      /* Preference failures must not interrupt attendance tracking. */
+    }
+  }
+  async function syncSidebarHost(initial = false) {
+    if (!sidebarHost || stopped) return
+    if (readingSidebar) {
+      sidebarAgain = true
+      return
+    }
+    readingSidebar = true
+    try {
+      // Keep SQLite off the ledger queue so an open panel can draw immediately.
+      const next = await sidebarHost()
+      if (next !== null && !stopped && next !== lastSidebarHost)
+        await run(() => applySidebarHost(next, initial))
+    } catch {
+      /* An unreadable sidebar supplies no new observation. */
+    } finally {
+      readingSidebar = false
+      if (sidebarAgain) {
+        sidebarAgain = false
+        void syncSidebarHost()
+      }
     }
   }
   let rerun = false
@@ -371,7 +430,13 @@ export function start(
       issue = '存储异常，已保护原记录'
     }
     await readHost()
-  }).then(() => refresh(true))
+    if (sidebarHost) {
+      const saved = await orca.storage.get(SIDEBAR_HOST).catch(() => null)
+      if (typeof saved === 'string') lastSidebarHost = saved
+    }
+  })
+    .then(() => syncSidebarHost(true))
+    .then(() => refresh(true))
   const filterSubscription = orca.storage.onDidChange?.(({ key }) => {
     if (key !== FILTERS || stopped) return
     void run(async () => {
@@ -390,6 +455,15 @@ export function start(
   }
   const files = [journalFile, journalFile + '-wal']
   const ownershipFiles = [dispatchFile, dispatchFile + '-wal']
+  const sidebarFiles: string[] = []
+  let sidebarTimer: ReturnType<typeof setTimeout> | undefined
+  const sidebarChanged = () => {
+    if (stopped || sidebarTimer) return
+    sidebarTimer = setTimeout(() => {
+      sidebarTimer = undefined
+      void ready.then(() => syncSidebarHost())
+    }, 150)
+  }
   let checkTimer: ReturnType<typeof setTimeout> | undefined
   let lastCheck = 0,
     unchangedOwners = 0
@@ -420,6 +494,13 @@ export function start(
     )
   }
   if (period > 0) {
+    if (sidebarHost)
+      void profileStateFile().then((file) => {
+        if (!file || stopped) return
+        sidebarFiles.push(file, file + '-wal')
+        for (const path of sidebarFiles)
+          watchFile(path, { interval: 1000, persistent: false }, sidebarChanged)
+      })
     // stat notifications coalesce bursts of commits and survive WAL replacement.
     if (peerRead) for (const file of files) watchFile(file, { interval: 2400, persistent: false }, dirty)
     if (peerRead) {
@@ -429,6 +510,7 @@ export function start(
     let previous = clock()
     timer = setInterval(() => {
       const now = clock()
+      if (sidebarHost) void ready.then(() => syncSidebarHost())
       if (now - previous > period + 10_000 || now < previous) {
         void ready.then(() => refresh(true))
         void ready.then(() => pollPeers(true))
@@ -443,6 +525,7 @@ export function start(
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {
     await ready
+    if (options?.open) void syncSidebarHost()
     if (options?.refresh) {
       discover()
       await Promise.all([refresh(true), pollPeers(true)])
@@ -527,6 +610,8 @@ export function start(
     if (timer) clearInterval(timer)
     if (peerRead && period > 0) for (const file of files) unwatchFile(file, dirty)
     if (peerRead && period > 0) for (const file of ownershipFiles) unwatchFile(file, discover)
+    for (const file of sidebarFiles) unwatchFile(file, sidebarChanged)
+    clearTimeout(sidebarTimer)
     clearTimeout(checkTimer)
     clearTimeout(debounce)
     clearTimeout(peerTimer)
@@ -541,7 +626,7 @@ export function start(
 }
 let close: (() => Promise<void>) | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  close = start(orca, localReader(), Date.now, 30_000, page, peerPulse)
+  close = start(orca, localReader(), Date.now, 30_000, page, peerPulse, readSidebarHost)
 }
 export async function deactivate() {
   await close?.()
