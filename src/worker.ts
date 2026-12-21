@@ -23,6 +23,7 @@ import {
   localReader,
   journalFile,
   profileStateFile,
+  readActiveIsBotGroup,
   readSidebarHost,
   page,
   outcome,
@@ -201,7 +202,7 @@ export function start(
     } = statusBarSummary(book, now, { host: selectedHost, failed: !!issue, pending: pendingPeer })
     const text = '工作面板 · ' + short + (warning && count ? ' !' : '')
     const tooltip =
-      '打开 Bot 工作面板独立工作区 · ' +
+      '打开 Bot 工作面板 · ' +
       (host ? hostName(host, book.hostNames) + ' · ' : '') +
       total +
       ' 个 Bot · ' +
@@ -519,7 +520,7 @@ export function start(
       previous = now
     }, period)
   }
-  const command = orca.commands.register('openBoard', openCommand())
+  const command = orca.commands.register('openBoard', openCommand(undefined, undefined, readActiveIsBotGroup))
   const onChange = (next: UpdateState) => {
     if (!stopped) orca.panels.post('attendance.release.changed', next)
   }

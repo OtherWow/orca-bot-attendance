@@ -459,24 +459,72 @@ test('pickPluginKey falls back to the installed folder or the local key', () => 
   const ambiguous = [{ pluginKey: 'a.bot-attendance' }, { pluginKey: 'b.bot-attendance' }]
   assert.equal(pickPluginKey(ambiguous, '/plugins/checkout'), 'local.bot-attendance')
 })
-test('a simultaneous command pair shares one request and later presses reuse the path', async () => {
-  const calls: string[] = []
+test('a simultaneous command pair shares one request and prefers sidebar outside Bot groups', async () => {
+  const calls: [string, boolean][] = []
+  let fileReads = 0
   const open = openCommand(
-    async () => '/fixed',
-    async (file) => {
-      calls.push(file)
+    async () => {
+      fileReads++
+      return '/fixed'
+    },
+    async (file, sidebar = false) => {
+      calls.push([file, sidebar])
       return true
-    }
+    },
+    async () => false
   )
   await Promise.all([open(), open()])
   assert.equal(calls.length, 1)
   await open()
-  assert.deepEqual(calls, ['/fixed', '/fixed'])
+  assert.deepEqual(calls, [
+    ['', true],
+    ['', true]
+  ])
+  assert.equal(fileReads, 0)
+
+  // Falls back to standalone board when sidebar open fails (e.g. no_workspace).
+  const fallbackCalls: [string, boolean][] = []
+  const fallbackOpen = openCommand(
+    async () => '/fixed',
+    async (file, sidebar = false) => {
+      fallbackCalls.push([file, sidebar])
+      return !sidebar
+    },
+    async () => false
+  )
+  assert.equal(await fallbackOpen(), '已打开 Bot 工作面板')
+  assert.deepEqual(fallbackCalls, [
+    ['', true],
+    ['/fixed', false]
+  ])
+
+  // Bot group workspaces skip the hidden right sidebar and open the standalone board directly.
+  const groupCalls: [string, boolean][] = []
+  const groupOpen = openCommand(
+    async () => '/fixed',
+    async (file, sidebar = false) => {
+      groupCalls.push([file, sidebar])
+      return true
+    },
+    async () => true
+  )
+  assert.equal(await groupOpen(), '已打开 Bot 工作面板')
+  assert.deepEqual(groupCalls, [['/fixed', false]])
+
+  const failedCalls: [string, boolean][] = []
   const failed = openCommand(
     async () => '/fixed',
+    async (file, sidebar = false) => {
+      failedCalls.push([file, sidebar])
+      return false
+    },
     async () => false
   )
   assert.ok((await failed()).includes('标签栏'))
+  assert.deepEqual(failedCalls, [
+    ['', true],
+    ['/fixed', false]
+  ])
 })
 test('an unavailable peer cannot delay first draw or a local native settlement', async () => {
   let now = t + 100
@@ -1267,7 +1315,7 @@ test('only a sidebar change updates filters, preserves compatible groups and sco
     left = ''
     await s.open()
     assert.deepEqual(s.filters(), { ...scoped, group: '' })
-    assert.match(s.bar(), /工作区 · 3 个 Bot/)
+    assert.match(s.bar(), /Bot 工作面板 · 3 个 Bot/)
     assert.equal(s.baseline(), '')
     assert.equal(s.writes('panel.filters'), 3)
     assert.equal(s.writes('panel.sidebarHost'), 4)
@@ -2026,6 +2074,8 @@ import {
   projectPairedHosts,
   projectWorktreePage,
   querySqlite,
+  isBotGroupPath,
+  readActiveIsBotGroup,
   readSidebarHost
 } from './source.ts'
 
@@ -2712,6 +2762,55 @@ test('profileStateFile and readSidebarHost resolve Windows/POSIX paths and read 
     )
     assert.equal(await profileStateFile(tmp), null)
     assert.equal(await readSidebarHost(tmp), null)
+    assert.equal(await readActiveIsBotGroup(tmp), false)
+  })
+})
+
+test('isBotGroupPath and readActiveIsBotGroup detect Bot group workspaces across Windows and POSIX', async () => {
+  assert.equal(isBotGroupPath('/Users/demo/.orca/bots/group-abc123/'), true)
+  assert.equal(isBotGroupPath('C:\\Users\\demo\\.orca\\bots\\group-42\\'), true)
+  assert.equal(isBotGroupPath('C:\\Users\\demo\\.orca\\bots\\bot-42'), false)
+  assert.equal(isBotGroupPath('/Users/demo/project'), false)
+  assert.equal(isBotGroupPath(null), false)
+
+  await withTempDir(async (tmp) => {
+    const profileId = 'profile_group_test'
+    const profileDir = path.join(tmp, 'profiles', profileId)
+    fs.mkdirSync(profileDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(tmp, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: profileId }),
+      'utf8'
+    )
+    const dbPath = path.join(profileDir, 'profile-state.db')
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL;')
+      db.exec('CREATE TABLE profile_state_documents (domain TEXT, payload TEXT);')
+      const ins = db.prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)')
+      ins.run(
+        'folderWorkspaces',
+        JSON.stringify([
+          { id: 'grp-1', folderPath: 'C:\\Users\\demo\\.orca\\bots\\group-1' },
+          { id: 'bot-1', folderPath: '/Users/demo/.orca/bots/bot-1' }
+        ])
+      )
+      ins.run('workspaceSession', JSON.stringify({ activeWorktreeId: 'folder:grp-1' }))
+    } finally {
+      db.close()
+    }
+    assert.equal(await readActiveIsBotGroup(tmp), true)
+
+    const db2 = new DatabaseSync(dbPath)
+    try {
+      db2
+        .prepare("UPDATE profile_state_documents SET payload = ? WHERE domain = 'workspaceSession'")
+        .run(JSON.stringify({ activeWorktreeId: 'folder:bot-1' }))
+    } finally {
+      db2.close()
+    }
+    assert.equal(await readActiveIsBotGroup(tmp), false)
   })
 })
 
@@ -2733,7 +2832,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.3')
+  assert.equal(VERSION, '1.4.4')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3175,14 +3274,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.4']) {
+    for (const after of [VERSION, '1.4.5']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.4')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.5')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3232,13 +3331,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.4' })
+  const partial = releaseFixture({ after: '1.4.5' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.4')
+  assert.equal(result.current, '1.4.5')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.4')
+  assert.equal(result.message, '已更新至 v1.4.5')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

@@ -462,6 +462,30 @@ export async function readSidebarHost(baseRoot = root): Promise<string | null> {
     return null
   }
 }
+export function isBotGroupPath(folderPath: unknown): boolean {
+  if (typeof folderPath !== 'string' || !folderPath) return false
+  return /\/\.orca\/bots\/group-[^/]+\/?$/i.test(folderPath.replaceAll('\\', '/'))
+}
+export async function readActiveIsBotGroup(baseRoot = root): Promise<boolean> {
+  try {
+    const dbPath = join(baseRoot, await profileStatePath(baseRoot))
+    const rows = await querySqlite<{ folderPath: string | null }>(
+      dbPath,
+      `SELECT f.value->>'$.folderPath' folderPath
+       FROM profile_state_documents d, json_each(d.payload) f
+       WHERE d.domain='folderWorkspaces'
+         AND 'folder:'||(f.value->>'$.id') = (
+           SELECT payload->>'$.activeWorktreeId'
+           FROM profile_state_documents
+           WHERE domain='workspaceSession'
+         )
+       LIMIT 1`
+    )
+    return rows.length ? isBotGroupPath(rows[0].folderPath) : false
+  } catch {
+    return false
+  }
+}
 async function roster() {
   return sql<Roster>(
     await profileStatePath(),

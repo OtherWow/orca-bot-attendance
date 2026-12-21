@@ -619,18 +619,21 @@ export async function openInOrca(target: string, sidebar = false) {
 
 export function openCommand(
   getFile = () => boardFile(boardParentDir()),
-  open = openInOrca
+  open = openInOrca,
+  isGroup: () => Promise<boolean> = async () => false
 ) {
   let opening: Promise<string> | undefined
   async function launch() {
+    const inGroup = await isGroup().catch(() => false)
+    if (!inGroup && (await open('', true).catch(() => false))) return '已在右侧栏打开 Bot 工作面板'
     try {
       if (await open(await getFile())) return '已打开 Bot 工作面板'
     } catch {
       /* Never overwrite a conflicting local directory. */
     }
     const fallback = '请在普通工作区点标签栏 ＋，选择「Bot 工作面板 · 时间条」'
-    if (await open('', true).catch(() => false)) return '已请求侧栏。若群聊隐藏侧栏，' + fallback
-    return '未能打开独立工作区。' + fallback
+    if (inGroup && (await open('', true).catch(() => false))) return '已请求侧栏。若群聊隐藏侧栏，' + fallback
+    return '未能打开工作面板。' + fallback
   }
   return () =>
     opening ??
