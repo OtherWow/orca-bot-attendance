@@ -1,0 +1,79 @@
+{
+  "manifestVersion": 2,
+  "id": "bot-attendance",
+  "name": "Bot 工作面板",
+  "version": "1.3.4",
+  "description": "按 Bot 和来源群组查看工作时段、实时状态与并行去重时长，支持本机与配对主机。",
+  "license": "MIT",
+  "author": {
+    "name": "OtherWow",
+    "url": "https://github.com/OtherWow"
+  },
+  "repository": "https://github.com/OtherWow/orca-bot-attendance",
+  "homepage": "https://github.com/OtherWow/orca-bot-attendance",
+  "engines": {
+    "orca": ">=1.4.311"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "bot-attendance",
+        "title": "Bot 工作面板",
+        "icon": "bot",
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "attendance",
+        "text": "工作面板",
+        "icon": "bot",
+        "tooltip": "打开 Bot 工作面板独立工作区",
+        "alignment": "right",
+        "command": "openBoard"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "customEditors": [
+      {
+        "id": "attendance-board",
+        "title": "Bot 工作面板",
+        "extensions": [
+          ".bot-attendance-orca"
+        ],
+        "entry": "src/panel.html",
+        "frame": "isolated"
+      }
+    ],
+    "newFiles": [
+      {
+        "id": "attendance-page",
+        "title": "Bot 工作面板 · 时间条",
+        "extension": ".bot-attendance-orca"
+      }
+    ],
+    "commands": [
+      {
+        "id": "openBoard",
+        "title": "打开 Bot 工作面板独立工作区",
+        "when": "global"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "storage:own"
+    }
+  ]
+}

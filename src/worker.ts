@@ -1,0 +1,547 @@
+import { watchFile, unwatchFile } from 'node:fs'
+import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
+import { openCommand } from './entry.ts'
+import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
+import { deflateRawSync, inflateRawSync } from 'node:zlib'
+import {
+  apply,
+  empty,
+  hostName,
+  observe,
+  statusBarSummary,
+  GAP,
+  type Book
+} from './model.ts'
+import {
+  discoverLocal,
+  dispatchFile,
+  peerPulse,
+  type Pulse,
+  assemble,
+  localReader,
+  journalFile,
+  page,
+  outcome,
+  sessionFromPane,
+  type Inputs
+} from './source.ts'
+
+declare module 'orca' {
+  interface PluginRequests {
+    'attendance.snapshot': { input: { refresh: boolean; open?: boolean }; output: string }
+    'attendance.read': { output: Book }
+    'attendance.refresh': { output: Book }
+  }
+  interface PluginPanelEvents {
+    'attendance.update': { at: number }
+  }
+}
+
+const STORE = 'attendance.v1'
+const FILTERS = 'panel.filters'
+const encode = (b: Book) => deflateRawSync(JSON.stringify(b)).toString('base64')
+export function restore(value: unknown): Book {
+  if (value === null) return empty()
+  if (typeof value !== 'string') throw new Error('format')
+  const b = JSON.parse(
+    inflateRawSync(Buffer.from(value, 'base64'), { maxOutputLength: 2_000_000 }).toString('utf8')
+  )
+  if (b.v !== 1 || ![b.bots, b.groups, b.history, b.sessions, b.warnings].every(Array.isArray))
+    throw new Error('format')
+  delete b.liveOnly
+  // Keep a recent observation only when the very first fresh sample proves
+  // the same state and stateStartedAt. Otherwise fail closed on restart.
+  for (const s of b.sessions)
+    if (s.state !== 'done' && !s.lost) {
+      s.lost = true
+      s.recheck = true
+    }
+  return b
+}
+
+type Event = PluginEvents['agent.status.changed']
+export function fromEvent(book: Book, event: Event, now: number) {
+  const sid = sessionFromPane(event.paneKey)
+  const m = event.mainAgent
+  if (!sid || !m || event.receivedAt > now || event.receivedAt < m.stateStartedAt) return false
+  const matches = book.sessions.filter((s) => s.sid === sid)
+  if (matches.length !== 1) return false
+  const s = matches[0]
+  const b = book.bots.find((bot) => bot.id === s.bot)
+  if (!b || b.host !== 'local' || (event.workspaceId && event.workspaceId !== b.workspace)) return false
+  if (event.receivedAt < s.seen && m.stateStartedAt <= s.at) return false
+  if (s.nativeStart)
+    return transition(
+      book,
+      s,
+      { state: m.state, at: m.stateStartedAt, outcome: outcome(m.outcome || '') },
+      now
+    )
+  if (!s.lost && s.state === m.state && s.at === m.stateStartedAt && now - s.seen < GAP / 2) return false
+  return observe(
+    book,
+    {
+      bot: b.id,
+      sid,
+      group: s.group,
+      state: m.state,
+      at: m.stateStartedAt,
+      outcome: outcome(m.outcome || '')
+    },
+    now
+  )
+}
+
+export function peerDelay(failures: number, active: boolean, recentOpen: boolean, hosts: number, stable = 0) {
+  if (failures) return Math.min(120_000, 4000 * 2 ** Math.min(failures - 1, 5))
+  if (!hosts) return 120_000
+  if (hosts > 1) return 26_000
+  if (recentOpen) return 10_000
+  // Two identical inventories move the worker into steady observation.
+  // Keep the interval under the 30s stale guard, including normal CLI time.
+  if (stable >= 2) return active ? 25_000 : 27_000
+  return active ? 15_000 : 22_000
+}
+export function start(
+  orca: OrcaWorkerApi,
+  read: (force?: boolean) => Promise<Inputs>,
+  clock: () => number,
+  period: number,
+  peerRead?: () => Promise<Inputs['page']>,
+  pulse?: (host: string) => Promise<Pulse>
+) {
+  let book = empty(),
+    stopped = false,
+    pendingPeer = !!peerRead,
+    writing = true,
+    issue = '',
+    selectedHost = '',
+    lastBar = '',
+    timer: ReturnType<typeof setInterval> | undefined
+  let refreshing: Promise<void> | undefined
+  let persisted = 0
+  let lastState = ''
+  let announced = 0
+  let queue = Promise.resolve()
+  const run = (job: () => Promise<void>) => {
+    queue = queue.then(job).catch(() => {
+      issue = '同步异常，等待重试'
+    })
+    return queue
+  }
+  function snapshot(): Book {
+    return { ...book, peerPending: pendingPeer, warnings: issue ? [...book.warnings, issue] : book.warnings }
+  }
+  async function publish(notify = false) {
+    const now = clock()
+    // A WAL change can be unrelated to the visible bots. Save transitions promptly
+    // but coalesce pure heartbeats; never cause a full panel reload per commit.
+    const signature = JSON.stringify([
+      book.history.length,
+      book.history[0]?.until,
+      book.pauses?.length,
+      book.sessions
+        .filter((s) => s.state !== 'done')
+        .map((s) => [s.sid, s.at, s.state, s.lost, s.gaps?.length, s.retries]),
+      book.bots.map((s) => [s.id, s.name, s.ok]),
+      book.groups,
+      book.dispatchIssue,
+      book.liveOnly?.map((s) => [s.bot, s.sid]),
+      book.warnings
+    ])
+    const changed = signature !== lastState
+    if (writing && (changed || !persisted || now - persisted >= 24000 || issue)) {
+      try {
+        await orca.storage.set(STORE, encode(book))
+        persisted = now
+        issue = ''
+      } catch {
+        issue = '本机保存失败，正在重试'
+      }
+    }
+    await updateStatusBar(now)
+    if (!stopped && (notify || changed || !announced || now - announced >= 24000 || issue)) {
+      announced = now
+      lastState = signature
+      orca.panels.post('attendance.update', { at: now })
+    }
+  }
+  async function updateStatusBar(now: number) {
+    if (stopped) return
+    const {
+      active: count,
+      waiting,
+      unverified,
+      uncertain,
+      short,
+      host,
+      total,
+      offlineCount,
+      warning
+    } = statusBarSummary(book, now, { host: selectedHost, failed: !!issue, pending: pendingPeer })
+    const text = '工作面板 · ' + short + (warning && count ? ' !' : '')
+    const tooltip =
+      '打开 Bot 工作面板独立工作区 · ' +
+      (host ? hostName(host) + ' · ' : '') +
+      total +
+      ' 个 Bot · ' +
+      waiting +
+      ' 个受阻 · ' +
+      unverified +
+      ' 个待核实' +
+      (uncertain ? ' · 仅显示已确认的进行中数量' : '') +
+      (offlineCount ? ' · 已忽略 ' + offlineCount + ' 台离线配对主机' : '')
+    const tone = warning ? 'warning' : count ? 'success' : 'neutral'
+    if (lastBar !== text + tooltip + tone) {
+      try {
+        await orca.host.call('statusBar.update', { id: 'attendance', text, tooltip, tone })
+        lastBar = text + tooltip + tone
+      } catch {
+        issue = '状态栏更新失败'
+      }
+    }
+  }
+  async function readHost() {
+    try {
+      const filters = await orca.storage.get(FILTERS)
+      selectedHost =
+        filters && typeof filters === 'object' && !Array.isArray(filters) && typeof filters.host === 'string'
+          ? filters.host
+          : ''
+    } catch {
+      /* A preference read failure must not disable ledger writes. */
+    }
+  }
+  let rerun = false
+  function refresh(force = false): Promise<void> {
+    if (stopped) return Promise.resolve()
+    if (refreshing) {
+      rerun ||= force
+      return refreshing
+    }
+    refreshing = read(force)
+      .then((data) =>
+        run(async () => {
+          if (stopped) return
+          const now = clock()
+          if (peerRead) {
+            syncLocal(book, data, now)
+            await publish()
+            return
+          }
+          const sample = assemble(data, now)
+          for (const s of book.sessions) {
+            if (!s.recheck) continue
+            delete s.recheck
+            if (
+              now >= s.seen &&
+              now - s.seen <= GAP &&
+              sample.signals.some(
+                (p) => p.sid === s.sid && p.bot === s.bot && p.at === s.at && p.state === s.state
+              )
+            )
+              s.lost = false
+          }
+          apply(book, sample, now)
+          await publish()
+        })
+      )
+      .catch(() => {
+        issue = '主机同步失败'
+      })
+      .finally(() => {
+        refreshing = undefined
+        if (rerun) {
+          rerun = false
+          return refresh(true)
+        }
+      })
+    return refreshing
+  }
+  let peers: Promise<void> | undefined
+  let peerTimer: ReturnType<typeof setTimeout> | undefined
+  let lastAttempt = 0,
+    lastFull = 0,
+    failures = 0,
+    lastOpen = 0,
+    stableChecks = 0
+  function pollPeers(force = false) {
+    if (!peerRead || stopped) return
+    if (peers) return peers
+    const fullRead = peerRead
+    clearTimeout(peerTimer)
+    const asOf = clock()
+    lastAttempt = asOf
+    const hosts = [...new Set(book.bots.filter((b) => b.host !== 'local').map((b) => b.host))]
+    const canCheck =
+      pulse &&
+      hosts.length === 1 &&
+      /^runtime:[a-f0-9-]{36}$/i.test(hosts[0]) &&
+      !force &&
+      !failures &&
+      lastFull > 0 &&
+      asOf >= lastFull &&
+      asOf - lastFull < 120_000
+    async function verify() {
+      if (canCheck && pulse) {
+        const hint = await pulse(hosts[0]).catch(() => null)
+        if (stopped) return
+        if (hint) {
+          let stable = false
+          await run(async () => {
+            if (stopped) return
+            stable = checkPulse(book, hosts[0], hint, clock())
+            if (stable) {
+              stableChecks++
+              pendingPeer = false
+              await publish(true)
+            }
+          })
+          if (stable || stopped) return
+        }
+        // A list has no trustworthy stateStartedAt. Resolve all differences
+        // with the main-agent snapshot, even if a subagent still runs.
+      }
+      const started = clock()
+      const result = await fullRead().catch(() => null)
+      await run(async () => {
+        if (stopped) return
+        const now = clock()
+        const liveKey = () =>
+          JSON.stringify(
+            book.sessions
+              .filter((s) => !s.bot.startsWith('local/') && !s.lost && s.state !== 'done')
+              .map((s) => [s.bot, s.sid, s.state, s.at])
+              .sort()
+          )
+        const before = liveKey()
+        syncPeers(book, result, now, started)
+        pendingPeer = false
+        const good = !!result && !book.remoteWarnings?.length && book.remoteAt === now
+        failures = good ? 0 : failures + 1
+        if (!good || before !== liveKey()) stableChecks = 0
+        else if (lastFull) stableChecks++
+        if (good) lastFull = now
+        await publish(true)
+      })
+    }
+    peers = verify()
+      .catch(() =>
+        run(async () => {
+          if (stopped) return
+          failures++
+          pendingPeer = false
+          syncPeers(book, null, clock())
+          await publish(true)
+        })
+      )
+      .finally(() => {
+        peers = undefined
+        if (stopped || period <= 0) return
+        const active =
+          !!book.liveOnly?.length ||
+          book.sessions.some((s) => !s.bot.startsWith('local/') && s.state !== 'done' && !s.lost)
+        const count = new Set(book.bots.filter((b) => b.host !== 'local').map((b) => b.host)).size
+        const delay = peerDelay(
+          failures,
+          active,
+          !!lastOpen && clock() - lastOpen < 7_000,
+          count,
+          stableChecks
+        )
+        peerTimer = setTimeout(() => void pollPeers(), delay)
+      })
+    return peers
+  }
+  const ready = run(async () => {
+    try {
+      const original = await orca.storage.get(STORE)
+      book = restore(original)
+      if (period > 0 && peerRead) book.dispatchIssue = true
+      if (
+        peerRead &&
+        typeof original === 'string' &&
+        !book.native &&
+        (await orca.storage.get('attendance.backup.v110')) === null
+      )
+        await orca.storage.set('attendance.backup.v110', original)
+    } catch {
+      writing = false
+      issue = '存储异常，已保护原记录'
+    }
+    await readHost()
+  }).then(() => refresh(true))
+  const filterSubscription = orca.storage.onDidChange?.(({ key }) => {
+    if (key !== FILTERS || stopped) return
+    void run(async () => {
+      await readHost()
+      await updateStatusBar(clock())
+    })
+  })
+  if (peerRead) void ready.then(() => pollPeers(true))
+  let debounce: ReturnType<typeof setTimeout> | undefined
+  const dirty = () => {
+    if (stopped || debounce) return
+    debounce = setTimeout(() => {
+      debounce = undefined
+      void ready.then(() => refresh())
+    }, 300)
+  }
+  const files = [journalFile, journalFile + '-wal']
+  const ownershipFiles = [dispatchFile, dispatchFile + '-wal']
+  let checkTimer: ReturnType<typeof setTimeout> | undefined
+  let lastCheck = 0,
+    unchangedOwners = 0
+  const discover = () => {
+    if (stopped || !peerRead || period <= 0 || checkTimer) return
+    checkTimer = setTimeout(
+      () => {
+        checkTimer = undefined
+        lastCheck = clock()
+        void discoverLocal()
+          .then((changed) =>
+            run(async () => {
+              if (stopped) return
+              unchangedOwners = changed ? 0 : unchangedOwners + 1
+              if (changed || book.dispatchIssue) dirty()
+              book.dispatchIssue = false
+            })
+          )
+          .catch(() =>
+            run(async () => {
+              if (stopped) return
+              book.dispatchIssue = true
+              await publish(true)
+            })
+          )
+      },
+      Math.max(400, Math.min(27_000, lastCheck + (unchangedOwners > 0 ? 27_000 : 15_000) - clock()))
+    )
+  }
+  if (period > 0) {
+    // stat notifications coalesce bursts of commits and survive WAL replacement.
+    if (peerRead) for (const file of files) watchFile(file, { interval: 2400, persistent: false }, dirty)
+    if (peerRead) {
+      for (const file of ownershipFiles) watchFile(file, { interval: 2400, persistent: false }, discover)
+      void ready.then(discover)
+    }
+    let previous = clock()
+    timer = setInterval(() => {
+      const now = clock()
+      if (now - previous > period + 10_000 || now < previous) {
+        void ready.then(() => refresh(true))
+        void ready.then(() => pollPeers(true))
+        discover()
+      } else if (!book.localAt || now - book.localAt >= period - 1000) void ready.then(() => refresh())
+      if (book.dispatchIssue || now - lastCheck > 300_000) discover()
+      previous = now
+    }, period)
+  }
+  const command = orca.commands.register('openBoard', openCommand())
+  // Serialize a complete snapshot before crossing the JSON-only bridge:
+  // omit undefined optional fields and avoid a large graph of nested objects.
+  const packed = orca.panels.handle('attendance.snapshot', async (options) => {
+    await ready
+    if (options?.refresh) {
+      discover()
+      await Promise.all([refresh(true), pollPeers(true)])
+    } else if (options?.open && peerRead) {
+      const now = clock()
+      // Opening related sidebar/editor views must not keep a fast timer alive.
+      const firstOpen = !lastOpen || now < lastOpen || now - lastOpen > 60_000
+      if (firstOpen) lastOpen = now
+      if (!book.localAt || now - book.localAt > 2000) await refresh()
+      // Opening a second panel shares the in-flight verification. Push its
+      // result to all views; never block local drawing on a paired machine.
+      if (peers) pendingPeer = true
+      else if (
+        !lastAttempt ||
+        now < lastAttempt ||
+        now - lastAttempt > (failures ? 10_000 : firstOpen ? 4000 : 9000)
+      ) {
+        pendingPeer = true
+        void pollPeers()
+      }
+    }
+    await queue
+    return encode(snapshot())
+  })
+  const handle = orca.panels.handle('attendance.read', async () => {
+    await ready
+    await queue
+    return JSON.parse(JSON.stringify(snapshot())) as Book
+  })
+  const manual = orca.panels.handle('attendance.refresh', async () => {
+    await ready
+    await Promise.all([refresh(true), pollPeers(true)])
+    return JSON.parse(JSON.stringify(snapshot())) as Book
+  })
+  const subscription = orca.events.on('agent.status.changed', async (e) => {
+    const sid = sessionFromPane(e.paneKey)
+    if (!sid || stopped) return
+    await ready
+    if (
+      peerRead &&
+      book.bots.some(
+        (b) =>
+          b.host !== 'local' &&
+          (b.workspace === e.workspaceId ||
+            b.workspace === e.workspaceListId ||
+            book.sessions.some((s) => s.bot === b.id && s.sid === sid))
+      )
+    ) {
+      // An event is only a hint. Ignore repeats of a verified state.
+      const known = book.sessions.find((s) => !s.bot.startsWith('local/') && s.sid === sid)
+      if (
+        known &&
+        !known.lost &&
+        known.state === e.state &&
+        e.mainAgent?.state === known.state &&
+        e.mainAgent.stateStartedAt === known.at
+      )
+        return
+      if (
+        clock() - lastAttempt >= 2500 &&
+        (!failures || clock() - lastAttempt >= peerDelay(failures, false, false, 1))
+      )
+        void pollPeers()
+      return
+    }
+    if (
+      peerRead &&
+      e.workspaceId &&
+      !book.bots.some((b) => b.host === 'local' && b.workspace === e.workspaceId)
+    )
+      return
+    await run(async () => {
+      // For local native chats, only the journal may create or end a turn.
+      // A terminal event accelerates reconciliation, including first-ever sessions.
+      if (!peerRead || book.sessions.some((s) => s.nativeStart && s.sid === sessionFromPane(e.paneKey)))
+        if (fromEvent(book, e, clock())) await publish()
+    })
+    if (peerRead) dirty()
+  })
+  return async () => {
+    stopped = true
+    if (timer) clearInterval(timer)
+    if (peerRead && period > 0) for (const file of files) unwatchFile(file, dirty)
+    if (peerRead && period > 0) for (const file of ownershipFiles) unwatchFile(file, discover)
+    clearTimeout(checkTimer)
+    clearTimeout(debounce)
+    clearTimeout(peerTimer)
+    command.dispose()
+    packed.dispose()
+    handle.dispose()
+    manual.dispose()
+    subscription.dispose()
+    filterSubscription?.dispose()
+    await queue
+  }
+}
+let close: (() => Promise<void>) | undefined
+export default function activate(orca: OrcaWorkerApi) {
+  close = start(orca, localReader(), Date.now, 30_000, page, peerPulse)
+}
+export async function deactivate() {
+  await close?.()
+}

@@ -1,0 +1,417 @@
+// One identity per native thread turn. Session + journal epoch + ordinal are
+// stable across revisions. Submission and requested timestamps are NOT starts.
+import { knownOutside, assemble, outcome, sessionFromPane, type Inputs, type LocalTurn } from './source.ts'
+import {
+  apply,
+  empty,
+  isWait,
+  LOCAL_TTL,
+  PEER_TTL,
+  origin,
+  RETENTION,
+  same,
+  validTime,
+  type Book,
+  type Identity,
+  type Interval,
+  type Point,
+  type Session,
+  type Span
+} from './model.ts'
+
+const local = (id: string) => id.startsWith('local/')
+function addGap(s: { gaps?: Interval[] }, from: number, until: number) {
+  if (from >= until) return
+  const list = s.gaps ?? (s.gaps = [])
+  const last = list.at(-1)
+  if (last && last[1] >= from) last[1] = Math.max(last[1], until)
+  else list.push([from, until])
+}
+
+function pauseEnd(b: Book, s: Session, at: number) {
+  if (!isWait(s.state) || at <= s.at) return
+  ;(s.waits ??= []).push([s.at, at])
+  ;(b.pauses ??= []).push({ ...origin(s), start: s.at, end: at, until: at, result: s.state, uid: s.uid })
+}
+
+// Terminal and peer snapshots can prove a pause or resume, but never mint a local turn.
+export function transition(b: Book, s: Session, point: Point, now: number, journal = false) {
+  if (!s.nativeStart || point.at < s.nativeStart || point.at < s.at || !validTime(point.at, now)) return false
+  if (point.state === 'done' || (point.state === 'working' && !isWait(s.state))) return false
+  if (point.state === s.state || (point.at === s.at && isWait(s.state))) return false
+  pauseEnd(b, s, point.at)
+  s.state = point.state
+  s.at = point.at
+  s.since = point.at
+  s.pendingDB = journal && isWait(point.state)
+  return true
+}
+
+function attached(s: Session, t: LocalTurn) {
+  return s.uid ? s.uid === t.uid : s.state !== 'done' && [t.start, t.requested, t.submitted].includes(s.at)
+}
+
+// Apply only deterministic legacy links: exact end, start/request timestamp,
+// or the accepted attempt joined by opener ID + owner fence. No proximity merge.
+function adopt(b: Book, s: Session, t: LocalTurn, until: number, previous?: Session) {
+  const candidates = b.history.filter(
+    (h) => same(h, s) && !h.uid && (!h.group || h.group === '?' || h.group === s.group)
+  )
+  const anchor = candidates.filter(
+    (h) =>
+      (t.end && h.end === t.end) ||
+      (h.start > 0 && (h.start === t.start || h.start === t.requested) && h.until <= until)
+  )
+  const match = new Set(anchor)
+  if (anchor.length || previous) {
+    for (const h of candidates) {
+      if (h.result === 'lost' && !h.end && h.start && h.start === t.submitted && h.until <= t.start)
+        match.add(h)
+      if (
+        !h.start &&
+        h.resume &&
+        h.resume >= t.start &&
+        h.until <= until &&
+        (h.result === 'lost' || h.end === t.end)
+      )
+        match.add(h)
+    }
+  }
+  const evidence: Interval[] = []
+  for (const h of match) {
+    const a = h.start || h.resume
+    if (a && h.until > t.start) evidence.push([Math.max(a, t.start), Math.min(h.until, until)])
+  }
+  if (previous && previous.state === 'working' && previous.since < until)
+    evidence.push([Math.max(t.start, previous.since), Math.min(until, previous.seen)])
+  const pauses = (b.pauses ?? []).filter(
+    (p) => same(s, p) && (p.start || p.resume || 0) >= t.start && p.until <= until
+  )
+  for (const p of pauses) {
+    const a = p.start || p.resume!
+    ;(s.waits ??= []).push([a, p.until])
+    evidence.push([a, p.until])
+  }
+  if (evidence.length || anchor.length) {
+    let cursor = t.start
+    for (const [a, z] of evidence.sort((a, b) => a[0] - b[0])) {
+      addGap(s, cursor, a)
+      cursor = Math.max(cursor, z)
+    }
+    // A terminal timestamp validates a formerly active span only up to its
+    // last confirmation if we did not observe the end before going offline.
+    if (!previous || (previous.lost && !previous.recheck) || until - previous.seen > LOCAL_TTL)
+      addGap(s, cursor, until)
+  }
+  if (match.size) b.history = b.history.filter((h) => !match.has(h))
+}
+
+function applyTurn(b: Book, id: Identity, t: LocalTurn, now: number) {
+  const end = t.end || 0
+  if (!t.uid || !validTime(t.start, end || now) || t.start === end || end > now) return false
+  const done =
+    end && ['completed', 'failed', 'cancelled', 'interrupted'].includes(t.phase) && t.result !== 'unconfirmed'
+  const live = !end && t.phase === 'running' && t.last === 'open' && t.current === 1
+  if (!done && !live) return false
+  const existing = b.history.find((h) => same(h, id) && h.uid === t.uid)
+  if (existing) {
+    if (existing.group === '?' && id.group !== '?') existing.group = id.group
+    return !!done
+  }
+  const old = b.sessions.find((v) => same(v, id))
+  if (!done && old && old.state === 'done' && old.at >= t.start) return false
+  const prev = old && attached(old, t) ? old : undefined
+  const s: Session = prev?.uid
+    ? prev
+    : {
+        ...id,
+        uid: t.uid,
+        nativeStart: t.start,
+        since: t.start,
+        at: t.start,
+        state: 'working',
+        seen: now,
+        outcome: '',
+        lost: false
+      }
+  if (id.group !== '?') s.group = id.group
+  else if (prev?.group) s.group = prev.group
+  if (t.requested && t.requested <= t.start) s.requested = t.requested
+  if (t.retries) s.retries = t.retries
+  if (!prev?.uid) {
+    adopt(b, s, t, end || now, prev)
+    if (prev && isWait(prev.state)) transition(b, s, prev, now)
+  } else if ((s.lost && !s.recheck) || (end || now) - s.seen > LOCAL_TTL) addGap(s, s.seen, end || now)
+  if (done) {
+    pauseEnd(b, s, end)
+    const result =
+      outcome(t.result) ||
+      (t.phase === 'interrupted'
+        ? 'interruption'
+        : t.phase === 'failed'
+          ? 'failure'
+          : t.phase === 'cancelled'
+            ? 'cancellation'
+            : 'done')
+    b.history.push({
+      ...origin(s),
+      uid: t.uid,
+      start: t.start,
+      end,
+      until: end,
+      result,
+      gaps: s.gaps,
+      waits: s.waits,
+      retries: s.retries
+    })
+    if (old && (prev || (old.state === 'done' && old.at <= end)))
+      b.sessions.splice(b.sessions.indexOf(old), 1)
+    return true
+  }
+  if (old && old !== prev && old.state !== 'done') {
+    // Another turn appeared without a verified end for the previous turn.
+    // Retain the partial range; never treat this start as a checkout.
+    if ((old.nativeStart || old.since) < t.start && old.seen >= old.since)
+      b.history.push({
+        ...origin(old),
+        start: old.nativeStart || old.since,
+        end: 0,
+        until: Math.min(old.seen, t.start),
+        result: 'lost',
+        gaps: old.gaps,
+        waits: old.waits
+      })
+    else if (old.at > t.start) return false
+  }
+  if (old !== s) {
+    if (old) b.sessions.splice(b.sessions.indexOf(old), 1)
+    b.sessions.push(s)
+  }
+  // An abandoned open row alone is not enough to keep a stopped process live.
+  s.evidenceAt = Math.max(t.activity || 0, t.start, s.evidenceAt || 0)
+  if (now - s.evidenceAt > 180_000 || s.evidenceAt > now) {
+    if (!prev) s.seen = Math.min(now, Math.max(t.start, validTime(t.activity || 0, now) ? t.activity! : 0))
+    s.lost = true
+    return false
+  }
+  if (t.pending) {
+    transition(
+      b,
+      s,
+      {
+        state: t.pending === 'approval' ? 'blocked' : 'waiting',
+        at: validTime(t.pendingAt || 0, now) ? Math.max(t.pendingAt!, t.start) : now,
+        outcome: ''
+      },
+      now,
+      true
+    )
+    if (isWait(s.state)) s.pendingDB = true
+  } else if (s.pendingDB) transition(b, s, { state: 'working', at: now, outcome: '' }, now, true)
+  s.seen = now
+  s.lost = false
+  delete s.recheck
+  return true
+}
+
+function finish(b: Book, now: number) {
+  b.history = b.history
+    .filter((h) => h.until >= now - RETENTION)
+    .sort((a, b) => b.until - a.until)
+    .slice(0, 1800)
+  b.pauses = b.pauses?.filter((p) => p.until >= now - RETENTION).slice(-600)
+  b.sessions = b.sessions.filter((s) => s.seen >= now - RETENTION)
+  b.at = Math.max(b.at, now)
+  b.warnings = [...new Set([...(b.localWarnings ?? []), ...(b.remoteWarnings ?? [])])]
+  if (b.history.length === 1800) b.warnings.push('仅保留最近 1,800 条记录')
+}
+
+export function syncLocal(b: Book, data: Inputs, now: number) {
+  if (now < (b.localAt ?? 0)) return
+  b.native = true
+  if (!data.roster || !data.turns) {
+    b.localWarnings = ['本机轮次同步中断，等待重试']
+    finish(b, now)
+    return
+  }
+  const sample = assemble({ ...data, turns: [], page: null }, now)
+  const warnings: string[] = []
+  if (!data.members) warnings.push('本机群成员名册未同步')
+  if (data.turns.length >= 1801) warnings.push('本机轮次记录已截断')
+  const names = new Set(sample.bots.map((v) => v.id))
+  b.bots = [
+    ...sample.bots.map((v) => ({ ...v, ok: true })),
+    ...b.bots.filter((v) => !names.has(v.id)).map((v) => (v.host === 'local' ? { ...v, ok: false } : v))
+  ]
+  if (data.members) b.groups = [...sample.groups, ...b.groups.filter((g) => g.host !== 'local')]
+  const links = new Map((data.members ?? []).map((m) => [m.sid, m]))
+  const found = new Set<string>()
+  for (const t of [...data.turns].sort((a, b) => a.start - b.start)) {
+    const bot = sample.bots.find((v) => v.workspace === t.workspace)
+    if (!bot || !/^(bot-group-member-)?[a-f0-9-]{36}$/i.test(t.sid)) continue
+    const m = links.get(t.parent || t.sid)
+    const group =
+      m && (m.former || 'local/' + m.bot === bot.id)
+        ? 'local/' + m.gid
+        : (t.parent || t.sid).startsWith('bot-group-member-')
+          ? '?'
+          : ''
+    const ok = applyTurn(b, { bot: bot.id, sid: t.sid, group, ...(t.parent ? { worker: true } : {}) }, t, now)
+    if (!t.end && ok) found.add(t.sid)
+    if (!ok) {
+      b.bots.find((v) => v.id === bot.id)!.ok = false
+      warnings.push('部分本机会话状态待核实')
+    }
+  }
+  for (const s of b.sessions) if (local(s.bot) && s.state !== 'done' && !found.has(s.sid)) s.lost = true
+  b.localAt = now
+  b.localWarnings = warnings
+  finish(b, now)
+}
+
+export function syncPeers(b: Book, page: Inputs['page'], now: number, asOf = now) {
+  if (now < (b.remoteAt ?? 0)) return
+  const data = assemble(
+    {
+      page: page ? { ...page, rows: page.rows.filter((r) => r.host !== 'local') } : null,
+      roster: [],
+      members: [],
+      turns: []
+    },
+    now
+  )
+  if (page && b.bots.some((bot) => bot.host !== 'local' && !page.hosts.includes(bot.host))) {
+    data.warnings.push('配对主机未覆盖')
+    data.complete = false
+  }
+  b.liveOnly = (data.liveOnly ?? []).map((id) => ({ ...id, seen: now }))
+  const peer = {
+    ...empty(),
+    native: true,
+    bots: b.bots.filter((v) => v.host !== 'local'),
+    groups: b.groups.filter((g) => g.host !== 'local'),
+    sessions: b.sessions.filter((s) => !local(s.bot)),
+    history: b.history.filter((h) => !local(h.bot)),
+    pauses: b.pauses?.filter((h) => !local(h.bot))
+  }
+  const lostBefore = new Set(peer.sessions.filter((s) => s.lost && !s.recheck))
+  // Only peer rows enter the snapshot model. A peer timeout cannot split a local turn.
+  for (const s of peer.sessions)
+    if (s.recheck) {
+      if (
+        now - s.seen <= PEER_TTL &&
+        data.signals.some((p) => same(p, s) && p.at === s.at && p.state === s.state)
+      )
+        s.lost = false
+      delete s.recheck
+    }
+  apply(peer, data, now)
+  // A complete inventory can attest that a formerly frozen row is no longer
+  // present. Leave its last known endpoint untouched and visible in history.
+  for (const s of peer.sessions) {
+    if (!s.lost) delete s.absent
+    else if (
+      data.complete &&
+      !data.warnings.length &&
+      data.bots.some((bot) => bot.id === s.bot && bot.ok) &&
+      (lostBefore.has(s) || now - s.seen > PEER_TTL) &&
+      !data.signals.some((p) => same(p, s))
+    )
+      s.absent = true
+  }
+  b.bots = [...b.bots.filter((v) => v.host === 'local'), ...peer.bots]
+  b.groups = [...b.groups.filter((v) => v.host === 'local'), ...peer.groups]
+  for (const host of page?.hosts ?? [])
+    if (host !== 'local' && !page?.partial && !page?.omitted?.includes(host))
+      (b.peerSeenAt ??= {})[host] = now
+  if (b.peerSeenAt) {
+    const hosts = new Set([...peer.bots, ...peer.groups].map((v) => v.host))
+    for (const host of Object.keys(b.peerSeenAt)) if (!hosts.has(host)) delete b.peerSeenAt[host]
+  }
+  b.sessions = [...b.sessions.filter((v) => local(v.bot)), ...peer.sessions]
+  b.history = [...b.history.filter((v) => local(v.bot)), ...peer.history]
+  b.pauses = [...(b.pauses ?? []).filter((v) => local(v.bot)), ...(peer.pauses ?? [])]
+  for (const row of page?.rows ?? [])
+    if (row.host === 'local')
+      for (const a of row.agents) {
+        const s = b.sessions.find((v) => local(v.bot) && v.sid === a.sid && v.nativeStart)
+        if (a.childWorking && a.state !== 'working' && !page?.partial && sessionFromPane(a.pane) === a.sid) {
+          const bot = b.bots.find((v) => local(v.id) && v.workspace === row.id)
+          if (bot)
+            b.liveOnly.push({
+              bot: bot.id,
+              sid: a.sid,
+              group: s?.group ?? (a.sid.startsWith('bot-group-member-') ? '?' : ''),
+              seen: now,
+              worker: true
+            })
+        }
+        if (
+          !s ||
+          sessionFromPane(a.pane) !== a.sid ||
+          !validTime(a.at, asOf) ||
+          a.outcome === 'unconfirmed' ||
+          a.state === 'done' ||
+          !['working', 'waiting', 'blocked'].includes(a.state)
+        )
+          continue
+        if ((a.at >= s.nativeStart! || a.at === s.requested) && asOf >= s.at) {
+          s.evidenceAt = asOf
+          if (!s.pendingDB) transition(b, s, a, now)
+        }
+      }
+  b.remoteWarnings = data.warnings.map((w) => (w === '主机状态不可用' ? '配对端状态不可用' : w))
+  // A failed or partial read is not a new successful verification.
+  if (page && data.complete && !data.warnings.length) b.remotePageAt = b.remoteAt = now
+  finish(b, now)
+}
+
+// Only known, unambiguous rows can confirm that the official host list still
+// agrees with the last authoritative page. Any transition, disappearance or
+// new member requires mainAgent + stateStartedAt from worktree ps.
+export function checkPulse(b: Book, host: string, observations: import('./source.ts').Pulse, now: number) {
+  if (
+    b.liveOnly?.length ||
+    !b.remoteAt ||
+    now < b.remoteAt ||
+    now - b.remoteAt > PEER_TTL ||
+    b.remoteWarnings?.length
+  )
+    return false
+  const bots = b.bots.filter((bot) => bot.host !== 'local')
+  if (!bots.length || bots.some((bot) => bot.host !== host || !bot.ok)) return false
+  const ids = new Set(bots.map((bot) => bot.id))
+  const known = b.sessions.filter(
+    (s) => ids.has(s.bot) && !s.lost && s.seen === (b.remotePageAt ?? b.remoteAt)
+  )
+  const found = new Set<Session>()
+  for (const row of observations) {
+    const matches = known.filter((s) => s.sid === row.sid)
+    const bot = bots.find((v) => v.workspace === row.workspace)
+    if (!bot && !matches.length) {
+      if (row.state !== 'done' && !knownOutside(host, row.sid)) return false
+      continue
+    }
+    if (matches.length !== 1 || (bot && bot.id !== matches[0].bot)) return false
+    const s = matches[0]
+    if (
+      found.has(s) ||
+      s.state !== row.state ||
+      !Number.isSafeInteger(row.updated) ||
+      row.updated <= 0 ||
+      row.updated > now
+    )
+      return false
+    if (s.state === 'done' && row.updated > b.remoteAt) return false
+    found.add(s)
+  }
+  if (!found.size || found.size !== known.length) return false
+  for (const s of b.sessions)
+    if (ids.has(s.bot) && s.lost && !observations.some((r) => r.sid === s.sid)) s.absent = true
+  // Do not mint a new span endpoint from a state-only hint.
+  b.remotePageAt ??= b.remoteAt
+  b.remoteAt = now
+  ;(b.peerSeenAt ??= {})[host] = now
+  b.at = Math.max(b.at, now)
+  return true
+}

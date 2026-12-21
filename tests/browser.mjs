@@ -1,0 +1,181 @@
+import { checkProbe } from './probe.mjs'
+import { checkRolling } from './three-hours.mjs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { resolvePluginKey } from '../src/entry.ts'
+import { inflateRawSync, deflateRawSync } from 'node:zlib'
+import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
+import { stripTypeScriptTypes } from 'node:module'
+import { readFile } from 'node:fs/promises'
+import { syncLocal, syncPeers } from '../src/native.ts'
+import { collect, localReader } from '../src/source.ts'
+import { empty } from '../src/model.ts'
+import assert from 'node:assert/strict'
+
+const book = empty()
+if (process.argv.includes('--stored')) {
+  const key = await resolvePluginKey()
+  const file = join(homedir(), 'Library/Application Support/orca/plugins-data', key, 'storage.json')
+  const store = JSON.parse(await readFile(file, 'utf8'))
+  Object.assign(book, JSON.parse(inflateRawSync(Buffer.from(store['attendance.v1'], 'base64'))))
+  if (process.argv.includes('--preview')) syncLocal(book, await localReader()(), Date.now())
+} else {
+  const data = await collect(),
+    now = Date.now()
+  syncLocal(book, data, now)
+  syncPeers(book, data.page, now)
+}
+console.log({
+  bots: book.bots.length,
+  history: book.history.length,
+  groups: book.groups.map((g) => [g.name, g.members.length]),
+  warnings: book.warnings
+})
+const browser = await chromium.launch({
+  executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  headless: true,
+  args: ['--disable-background-networking', '--disable-component-update']
+})
+try {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 752 }, hasTouch: true })
+  page.setDefaultTimeout(3500)
+  const errors = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.route('**/*', async (route) => {
+    const f = new URL(route.request().url()).pathname.slice(1)
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'excel.ts'].includes(f))
+      return route.abort()
+    const text = await readFile('src/' + f, 'utf8')
+    return route.fulfill({
+      contentType: f.endsWith('.ts') ? 'text/javascript' : f.endsWith('css') ? 'text/css' : 'text/html',
+      body: f.endsWith('.ts') ? stripTypeScriptTypes(text) : text
+    })
+  })
+
+  await page.addInitScript(
+    (book) => {
+      window.orca = {
+        plugin: {
+          on() {},
+          request: async (name, opts) => {
+            if (name !== 'attendance.snapshot') throw Error('unexpected request')
+            if (opts.refresh) window.refreshCalls++
+            return book
+          }
+        }
+      }
+      window.refreshCalls = 0
+    },
+    deflateRawSync(JSON.stringify(book)).toString('base64')
+  )
+  page.on('pageerror', (e) => console.error(e.message))
+  await page.goto('https://attendance.invalid/panel.html')
+  const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
+  const rows = page.locator('button.member')
+  await rows.first().waitFor()
+  assert.equal(await rows.count(), book.bots.length)
+  await shot('wide')
+  assert.equal(await page.locator('#save, button:has-text("Excel")').count(), 0)
+  for (const width of [1440, 1080, 880, 791, 768, 700, 673, 651, 625, 499, 390, 320, 300, 280]) {
+    await page.setViewportSize({ width, height: 870 })
+    await page.waitForFunction(() => {
+      const gap =
+        document.getElementById('viewport').clientWidth - document.getElementById('chart').offsetWidth
+      return gap === 9 || gap === 16
+    })
+    const bad = await page.evaluate(() =>
+      ['header', '.actions', '.signal', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
+        const el = document.querySelector(s)
+        return el.scrollWidth > el.clientWidth + 1
+      })
+    )
+    assert.deepEqual(bad, [], 'overflow at ' + width)
+    const geometry = await page.evaluate(() => {
+      const marks = [...document.querySelectorAll('.segment, .contour')]
+      const heights = new Set()
+      const rowHeights = new Set(
+        [...document.querySelectorAll('.track:not(.scale)')].map((el) => el.getBoundingClientRect().height)
+      )
+      if (rowHeights.size > 1) return ['unequal row heights']
+      const errors = []
+      for (const mark of marks) {
+        const r = mark.getBoundingClientRect()
+        const row = mark.closest('.track').getBoundingClientRect()
+        const css = getComputedStyle(mark)
+        const cap = Math.max(parseFloat(css.borderTopLeftRadius), parseFloat(css.borderTopRightRadius))
+        if (Math.abs((r.y - row.y) * 2 + r.height - row.height) > 0.1) errors.push('off center')
+        if (r.height < 15 || r.y < row.y + 2 || r.bottom > row.bottom - 2) errors.push('bar outside its row')
+        if (r.width < 2 || cap > 3 || cap > r.width / 2 + 0.01)
+          errors.push(['minimum width or corner', r.width, cap, mark.className])
+
+        heights.add(r.height)
+      }
+      if (heights.size > 1) errors.push('unequal bar height')
+      return errors
+    })
+    assert.deepEqual(geometry, [], 'segment geometry at ' + width)
+
+    if ([673, 390, 300].includes(width)) await shot('screen-' + width)
+  }
+  await page.setViewportSize({ width: 673, height: 860 })
+  await page.waitForFunction(
+    () =>
+      document.getElementById('viewport').clientWidth - document.getElementById('chart').offsetWidth === 16
+  )
+  const vertical = await page.locator('#viewport').evaluate((el) => el.scrollHeight - el.clientHeight)
+  assert.equal(vertical, 0)
+  await page.click('#refresh')
+  assert.equal(await page.evaluate(() => window.refreshCalls), 1)
+  await page.click('#zoom')
+  const before = await rows.first().boundingBox()
+  await page.locator('#viewport').evaluate((el) => (el.scrollLeft = 250))
+  const after = await rows.first().boundingBox()
+  assert.equal(before.x, after.x)
+  for (const range of ['work', '3', '6', 'day']) {
+    await page.click('[data-range="' + range + '"]')
+    assert.equal(await page.getAttribute('[data-range="' + range + '"]', 'aria-pressed'), 'true')
+  }
+  const bar = page.locator('.target').first()
+  await bar.focus()
+  await page.locator('#tip').waitFor()
+  await page.keyboard.press('Escape')
+  await bar.hover()
+  await page.locator('#tip').waitFor()
+  await bar.click()
+  await shot('tip')
+  await page.keyboard.press('Escape')
+  await bar.tap()
+  await page.locator('#tip').waitFor()
+  await page.keyboard.press('Escape')
+  await page.click('[data-view="list"]')
+  assert.equal(await page.locator('#rows .item').count(), book.bots.length)
+  await page.click('[data-view="timeline"]')
+  await page.click('#filter')
+  await page.fill('#search', 'NO_MATCH_SCREEN_CHECK')
+  assert.equal(await rows.count(), 0)
+  await page.click('#reset')
+  const g = book.groups.filter((g) => g.complete).sort((a, b) => b.members.length - a.members.length)[0]
+  await page.selectOption('#group', g.id)
+  assert.equal(await rows.count(), g.members.length)
+  await page.click('#filter')
+  await shot('group')
+  await rows.first().click()
+  await page.locator('dialog[open]').waitFor()
+  await shot('detail')
+  await page.keyboard.press('Escape')
+  const remote = book.groups.find((g) => !g.complete)
+  if (remote) {
+    await page.click('#filter')
+    await page.selectOption('#group', remote.id)
+    assert.match(await page.innerText('#notice'), /未同步/)
+    await page.click('#empty button')
+    assert.equal(await rows.count(), book.bots.filter((b) => b.host === remote.host).length)
+    await page.click('#reset')
+  }
+  for (const range of ['3', '6']) await checkRolling(page, range)
+  await checkProbe(page)
+  assert.deepEqual(errors, [])
+  console.log('Browser checks passed')
+} finally {
+  await browser.close()
+}

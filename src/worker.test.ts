@@ -1,0 +1,1505 @@
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { apply, describe, empty, GAP, observe, total, type Book, type Signal, type Span } from './model.ts'
+import { assemble, type Inputs, sessionFromPane } from './source.ts'
+import { restore, start, fromEvent } from './worker.ts'
+
+const t = new Date(2026, 11, 10, 12).getTime()
+const testId = (n: number) => ['00000000', '1111', '2222', '3333', '44444444444' + n].join('-')
+const sid = 'bot-group-member-' + testId(4)
+const other = 'bot-group-member-' + testId(5)
+const pane = 'structured-agent-session-' + sid + ':123'
+const solo = testId(6)
+const a = { bot: 'local/b', sid, group: 'local/g' }
+const signal = (state: Signal['state'], at: number) => ({ ...a, state, at, outcome: '' })
+const span = (start: number, end: number): Span => ({ ...a, start, end, until: end, result: 'done' })
+function input(): Inputs {
+  return {
+    roster: [
+      { id: 'b', name: 'A', workspace: 'folder:b', home: solo, agent: 'codex' },
+      { id: 'c', name: 'B', workspace: 'folder:c', home: '', agent: 'codex' }
+    ],
+    members: [
+      { gid: 'g', name: '开发', bot: 'b', sid, foreignCount: 0, former: 0 },
+      { gid: 'g', name: '开发', bot: 'c', sid: other, foreignCount: 0, former: 0 }
+    ],
+    page: {
+      hosts: ['local'],
+      omitted: [],
+      partial: false,
+      rows: [
+        {
+          host: 'local',
+          id: 'folder:b',
+          bot: 'A',
+          home: true,
+          group: '',
+          agents: [{ agent: 'codex', sid, pane, state: 'working', at: t, outcome: '' }]
+        },
+        { host: 'local', id: 'folder:c', bot: 'B', home: true, group: '', agents: [] }
+      ]
+    },
+    turns: []
+  }
+}
+function run() {
+  const b = empty()
+  apply(b, assemble(input(), t), t)
+  return b
+}
+const row = (b: Book, now: number, group = '') => describe(b, b.bots[0], group, now)
+test('exact group member, idle peer and ordinary pane isolation', () => {
+  const b = run()
+  assert.equal(b.groups[0].members.length, 2)
+  assert.equal(b.sessions[0].group, a.group)
+  assert.equal(describe(b, b.bots[1], a.group, t).state, 'idle')
+  assert.equal(sessionFromPane('terminal:' + sid), '')
+  assert.equal(sessionFromPane('structured-agent-session-' + sid + '-more:x'), '')
+  assert.equal(
+    fromEvent(
+      b,
+      {
+        workspaceId: 'folder:c',
+        paneKey: pane,
+        receivedAt: t,
+        state: 'done',
+        mainAgent: { state: 'done', stateStartedAt: t }
+      },
+      t
+    ),
+    false
+  )
+})
+test('dedup, out of order, blocked pause, waiting and checkout', () => {
+  const b = run()
+  for (const [state, at] of [
+    ['working', 0],
+    ['blocked', 5],
+    ['waiting', 6],
+    ['working', 9],
+    ['done', 11],
+    ['working', 9],
+    ['done', 11]
+  ] as const) {
+    observe(b, signal(state, t + at), t + 11)
+  }
+  assert.equal(b.history.length, 2)
+  assert.equal(row(b, t + 12).today, 7)
+  assert.equal(row(b, t + 12).state, 'idle')
+  assert.equal(observe(b, signal('working', t + 13), t + 12), false)
+})
+test('simultaneous direct and two groups union only within selected scope', () => {
+  const b = run()
+  observe(b, { ...signal('working', t + 2), sid: solo, group: '' }, t + 2)
+  observe(b, { ...signal('working', t + 3), sid: other, group: 'else' }, t + 3)
+  observe(b, signal('done', t + 4), t + 4)
+  assert.equal(row(b, t + 10).today, 10)
+  assert.equal(row(b, t + 10).elapsed, 8)
+  assert.equal(row(b, t + 10, a.group).today, 4)
+  assert.equal(row(b, t + 10, a.group).elsewhere.length, 2)
+  assert.equal(row(b, t + 10, a.group).state, 'idle')
+})
+test('midnight clips at local day and merges intersections', () => {
+  const b = run(),
+    day = new Date(t).setHours(0, 0, 0, 0)
+  b.history = [span(day - 100, day + 30), span(day + 20, day + 40)]
+  assert.equal(row(b, t).today, 40)
+  assert.equal(total(b.history, day - 10, day + 5), 15)
+})
+test('sleep, missing host, restart and late checkout cannot silently bill the gap', () => {
+  const b = run()
+  observe(b, signal('working', t), t + 10)
+  assert.equal(row(b, t + GAP + 11).today, 10)
+  assert.equal(row(b, t + GAP + 11).state, 'unknown')
+  const missing = input()
+  missing.page = null
+  apply(b, assemble(missing, t + GAP + 20), t + GAP + 20)
+  assert.equal(b.sessions[0].lost, true)
+  observe(b, signal('working', t), t + GAP + 30)
+  observe(b, signal('done', t + GAP + 39), t + GAP + 40)
+  assert.equal(row(b, t + GAP + 41).today, 19)
+  assert.equal(b.history[0].end, 0)
+  assert.equal(b.history[1].start, 0)
+})
+test('verified overlapping native turns backfill once and a lone completion has no start', () => {
+  const b = empty(),
+    data = assemble(input(), t)
+  data.signals = [signal('done', t)]
+  data.turns = [span(t - 500, t - 200), span(t - 300, t - 100)]
+  apply(b, data, t)
+  apply(b, data, t + 1)
+  assert.equal(row(b, t + 1).spans.length, 3)
+  assert.equal(row(b, t + 1).spans[0].start, 0)
+  assert.equal(row(b, t + 1).today, 400)
+})
+test('host and member IDs outrank coincident names, remote group remains unverified', () => {
+  const i = input(),
+    p = i.page!
+  p.hosts.push('runtime:remote')
+  p.rows.push({ ...p.rows[0], host: 'runtime:remote' })
+  p.rows.push({
+    ...p.rows[0],
+    id: 'folder:r',
+    host: 'runtime:remote',
+    bot: '',
+    group: '远端',
+    home: false,
+    agents: []
+  })
+  const data = assemble(i, t)
+  assert.equal(data.bots.length, 3)
+  assert.equal(data.signals[1].group, '?')
+  assert.equal(data.groups[1].complete, false)
+  const b = empty()
+  apply(b, data, t)
+  p.rows = p.rows.slice(0, 1)
+  p.omitted = ['runtime:remote']
+  p.partial = true
+  apply(b, assemble(i, t + 1), t + 1)
+  assert.equal(b.bots.length, 3)
+  assert.equal(describe(b, b.bots[2], '', t + 1).state, 'unknown')
+  assert.equal(b.warnings.length, 2)
+})
+test('worker subscribes and saves without an open panel, persists restart and unmounts', async () => {
+  let now = t
+  const host = mockHost()
+  let stop: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => input(),
+          () => now,
+          0
+        )
+      },
+      async deactivate() {
+        await stop()
+      }
+    },
+    { host }
+  )
+  await worker.request('attendance.read')
+  now += 100
+  await worker.emit('agent.status.changed', {
+    workspaceId: 'folder:b',
+    paneKey: pane,
+    state: 'waiting',
+    receivedAt: now,
+    mainAgent: { state: 'waiting', stateStartedAt: now }
+  })
+  const book = await worker.request('attendance.read')
+  assert.equal(row(book, now).state, 'waiting')
+  assert.equal(row(book, now).today, 100)
+  const restored = restore(host.data().storage['attendance.v1'])
+  assert.equal(restored.history[0].end, now)
+  assert.equal(restored.sessions[0].lost, true)
+  assert.deepEqual(worker.refusals, [])
+  await worker.deactivate()
+})
+test('a transient roster outage never introduces duplicate Bot or group identities', () => {
+  const b = run(),
+    i = input()
+  i.roster = null
+  i.members = null
+  i.turns = null
+  apply(b, assemble(i, t + 100), t + 100)
+  assert.equal(b.bots.length, 2)
+  assert.equal(b.groups.length, 1)
+  assert.equal(row(b, t + 100).state, 'unknown')
+  assert.equal(row(b, t + 100).spans[0].end, 0)
+})
+test('an unconfirmed outcome freezes a missing session without inventing a checkout', () => {
+  const b = run(),
+    i = input()
+  Object.assign(i.page!.rows[0].agents[0], { state: 'done', at: t + 500, outcome: 'unconfirmed' })
+  apply(b, assemble(i, t + 500), t + 500)
+  assert.equal(row(b, t + 500).state, 'unknown')
+  assert.equal(row(b, t + 500).spans[0].end, 0)
+})
+test('starting while waiting cannot later charge a full wall-clock turn', () => {
+  const b = empty(),
+    data = assemble(input(), t)
+  data.signals = [signal('waiting', t)]
+  apply(b, data, t)
+  data.signals = [signal('done', t + 500)]
+  data.turns = [span(t - 500, t + 500)]
+  apply(b, data, t + 500)
+  assert.equal(row(b, t + 500).today, 0)
+})
+
+import {
+  cap,
+  contours,
+  fitPiece,
+  MERGE_GAP,
+  timeScale,
+  timeAt,
+  probeTime,
+  windowFor,
+  layout,
+  parts,
+  incomplete,
+  marks,
+  dateBJ,
+  clock
+} from './timeline.ts'
+import { midnightBJ, HOUR } from './model.ts'
+import { workbook } from './excel.ts'
+
+test('Beijing day and rolling time windows clip bars across midnight, without resetting sessions', () => {
+  const edge = Date.UTC(2026, 11, 15, 16)
+  assert.equal(midnightBJ(edge + 1), edge)
+  assert.equal(dateBJ(edge - 1), '2026-12-15')
+  assert.equal(clock(edge), '00:00:00')
+  const b = run()
+  b.sessions = []
+  b.history = [span(edge - 120000, edge + 5000)]
+  const r = row(b, edge + 8000)
+  assert.equal(r.today, 5000)
+  const day = windowFor('day', edge + 8000)
+  assert.equal(
+    marks(day, 1130)
+      .map((x) => x.label)
+      .join(','),
+    '00:00,04:00,08:00,12:00,16:00,20:00,24:00'
+  )
+  assert.equal(parts(r, day)[0].a, edge)
+  assert.equal(parts(r, windowFor('3', edge + 8000))[0].a, edge - 120000)
+  assert.equal(parts(r, windowFor('work', edge + 8000)).length, 0)
+})
+test('timeline paints the union, preserves hit targets and lists unmeasured records', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t, t + 100), span(t + 1, t + 500), span(0, t + 600), span(t + 1000, t + 2000)]
+  const r = row(b, t + 3000)
+  const period = { from: t, to: t + 3000 }
+  const { items, targets } = layout(r, period, 180)
+  assert.equal(items.length, 2)
+  assert.equal(items[0].x, 0)
+  assert.equal(items[0].w, 30)
+  assert.equal(items[1].x, 60)
+  assert.equal(targets.length, 3)
+  assert.equal(incomplete(r, period)[0].span.end, t + 600)
+  assert.equal(parts(r, period).length, 4)
+  assert.equal(r.today, 1500)
+  assert.ok(items.every((x) => x.w > 0 && x.x + x.w <= 180))
+})
+test('wait intervals stay separate from worked time, including group switching and restoration', () => {
+  const b = run()
+  observe(b, signal('blocked', t + 1000), t + 1000)
+  assert.equal(
+    parts(row(b, t + 2000), windowFor('day', t)).some((x) => x.kind === 'pause'),
+    true
+  )
+  observe(b, signal('working', t + 3000), t + 3000)
+  assert.equal(row(b, t + 4000, 'other').pauses.length, 0)
+  assert.equal(row(b, t + 4000).today, 2000)
+  const saved = JSON.parse(JSON.stringify(b))
+  assert.equal(row(saved, t + 4000).pauses[0].end, t + 3000)
+  assert.equal(row(saved, t + 4000).pauses[0].start, t + 1000)
+})
+test('xlsx uses literal strings and includes two XML sheets', () => {
+  const b = run()
+  b.bots[0].name = '=1+1<&>'
+  const bytes = workbook(
+    [row(b, t + 1)],
+    windowFor('day', t),
+    t,
+    '全部',
+    (x) => x,
+    (x) => x
+  )
+  const raw = new TextDecoder().decode(bytes)
+  assert.equal(raw.slice(0, 2), 'PK')
+  assert.ok(raw.includes('=1+1&lt;&amp;&gt;'))
+  assert.ok(raw.includes('worksheets/sheet2.xml'))
+  assert.equal(raw.includes('<f>'), false)
+})
+
+import { syncLocal, syncPeers, transition } from './native.ts'
+import { openCommand, pickPluginKey } from './entry.ts'
+import { type LocalTurn } from './source.ts'
+function native(start = t, end = 0, uid = '1/3'): LocalTurn {
+  return {
+    workspace: 'folder:b',
+    sid,
+    start,
+    requested: start - 300,
+    submitted: start - 800,
+    uid,
+    end,
+    phase: end ? 'completed' : 'running',
+    result: end ? 'success' : '',
+    current: 1,
+    at: end || start - 300,
+    last: end ? 'settled' : 'open',
+    activity: end || start
+  }
+}
+function local(b: Book, ts: LocalTurn[], now: number) {
+  syncLocal(b, { ...input(), turns: ts, page: null }, now)
+}
+test('accepted and requested are not separate turns; only exact opener and endpoint links migrate', () => {
+  const b = empty()
+  b.history = [
+    { ...span(t - 800, 0), until: t - 780, result: 'lost' },
+    { ...span(t - 300, 0), until: t + 100, result: 'lost' },
+    { ...span(0, 0), resume: t + 170, until: t + 300, result: 'lost' },
+    { ...span(0, t + 600), resume: t + 450 },
+    { ...span(t - 900, 0), until: t - 810, result: 'lost' }
+  ]
+  const ts = [{ ...native(t, t + 600), retries: 4 }]
+  local(b, ts, t + 800)
+  local(b, ts, t + 900)
+  const r = row(b, t + 900)
+  assert.equal(r.spans.length, 2)
+  assert.equal(r.today, 100 + 130 + 150 + 90)
+  assert.equal(r.spans[0].start, t)
+  assert.equal(r.spans[0].end, t + 600)
+  assert.equal(r.spans[0].retries, 4)
+  assert.deepEqual(r.spans[0].gaps, [
+    [t + 100, t + 170],
+    [t + 300, t + 450]
+  ])
+  assert.equal(total(r.spans, t + 200, t + 470), 120)
+  assert.equal(parts(r, windowFor('day', t))[1].kind, 'finished')
+})
+test('local native stays live across 32 seconds, blocked inputs pause, peer timeouts are isolated', () => {
+  const b = empty()
+  local(b, [native()], t + 20)
+  syncPeers(b, null, t + 35000)
+  assert.equal(row(b, t + 35000).state, 'working')
+  local(b, [native()], t + 38000)
+  local(b, [{ ...native(), pending: 'approval', pendingAt: t + 39000 }], t + 40000)
+  assert.equal(row(b, t + 41000).state, 'waiting')
+  assert.equal(row(b, t + 41000).today, 39000)
+  local(b, [native()], t + 45000)
+  local(b, [native(t, t + 50000)], t + 50000)
+  assert.equal(row(b, t + 50000).today, 44000)
+  assert.equal(row(b, t + 50000).spans.length, 1)
+  assert.equal(row(b, t + 50000).pauses[0].end, t + 45000)
+})
+test('real wake gap survives settlement and is not backfilled by the full wall clock', () => {
+  const b = empty()
+  local(b, [native()], t + 50)
+  local(b, [{ ...native(), activity: t + 120000 }], t + 120000)
+  const final = { ...native(t, t + 123000), phase: 'interrupted', result: '' }
+  local(b, [final], t + 124000)
+  local(b, [final], t + 170000)
+  assert.equal(row(b, t + 170000).today, 3050)
+  assert.equal(b.history[0].result, 'interruption')
+  assert.equal(b.history.length, 1)
+})
+test('events pause an existing native turn, not a different workspace or stale state', () => {
+  const b = empty()
+  local(b, [native()], t + 1)
+  const s = b.sessions[0]
+  assert.equal(transition(b, s, signal('waiting', t + 100), t + 110), true)
+  assert.equal(transition(b, s, signal('working', t + 80), t + 120), false)
+  assert.equal(transition(b, s, signal('working', t + 140), t + 145), true)
+  local(b, [native(t, t + 250)], t + 260)
+  assert.equal(row(b, t + 260).today, 210)
+})
+test('two adjacent native turns in one session retain individual distinct identities and outcomes', () => {
+  const b = empty()
+  local(b, [native(t + 200, t + 230, '1/4'), native(t, t + 200)], t + 500)
+  assert.equal(row(b, t + 500).spans.length, 2)
+  assert.equal(row(b, t + 500).today, 230)
+  local(b, [native(t, t + 200)], t + 600)
+  assert.equal(row(b, t + 600).spans.length, 2)
+})
+test('old unverified open row is not proof of a still running task', () => {
+  const b = empty()
+  local(b, [native()], t + 600000)
+  assert.equal(row(b, t + 600000).state, 'unknown')
+  assert.equal(row(b, t + 600000).today, 0)
+})
+test('pickPluginKey preserves publisher casing for a sole installation', () => {
+  for (const pluginKey of ['OtherWow.bot-attendance', 'otherwow.bot-attendance', 'local.bot-attendance']) {
+    assert.equal(pickPluginKey([{ pluginKey }], '/plugins/checkout'), pluginKey)
+  }
+})
+test('pickPluginKey prefers the exact source over another running copy', () => {
+  const root = '/projects/Bot 工作面板'
+  const plugins = [
+    { pluginKey: 'OtherWow.bot-attendance', status: 'running' },
+    { pluginKey: 'local.bot-attendance', source: { reference: root } }
+  ]
+  assert.equal(pickPluginKey(plugins, root), 'local.bot-attendance')
+})
+test('pickPluginKey matches an installed folder even with multiple running publishers', () => {
+  const plugins = [
+    { pluginKey: 'local.bot-attendance', status: 'running' },
+    { pluginKey: 'fork.bot-attendance', status: 'running' }
+  ]
+  assert.equal(pickPluginKey(plugins, '/plugins/fork.bot-attendance/'), 'fork.bot-attendance')
+})
+test('pickPluginKey recognizes a different id only with both board contributions', () => {
+  const root = '/plugins/checkout'
+  const panels = [{ id: 'bot-attendance' }]
+  const customEditors = [{ id: 'attendance-board' }]
+  const plugins = [
+    { pluginKey: 'unrelated.panel', panels, source: { reference: root } },
+    { pluginKey: 'unrelated.editor', customEditors, source: { reference: root } },
+    { pluginKey: 'fork.board', panels, customEditors, source: { reference: root } }
+  ]
+  assert.equal(pickPluginKey(plugins, root), 'fork.board')
+})
+test('pickPluginKey prefers a running copy when no path matches', () => {
+  const plugins = [
+    { pluginKey: 'local.bot-attendance', status: 'disabled' },
+    { pluginKey: 'otherwow.bot-attendance', status: 'running' }
+  ]
+  assert.equal(pickPluginKey(plugins, '/plugins/checkout'), 'otherwow.bot-attendance')
+})
+test('pickPluginKey falls back to the installed folder or the local key', () => {
+  assert.equal(pickPluginKey([], '/plugins/OtherWow.bot-attendance'), 'OtherWow.bot-attendance')
+  assert.equal(pickPluginKey([{ pluginKey: 'unrelated.notes' }], '/plugins/checkout'), 'local.bot-attendance')
+  const ambiguous = [{ pluginKey: 'a.bot-attendance' }, { pluginKey: 'b.bot-attendance' }]
+  assert.equal(pickPluginKey(ambiguous, '/plugins/checkout'), 'local.bot-attendance')
+})
+test('a simultaneous command pair shares one request and later presses reuse the path', async () => {
+  const calls: string[] = []
+  const open = openCommand(
+    async () => '/fixed',
+    async (file) => {
+      calls.push(file)
+      return true
+    }
+  )
+  await Promise.all([open(), open()])
+  assert.equal(calls.length, 1)
+  await open()
+  assert.deepEqual(calls, ['/fixed', '/fixed'])
+  const failed = openCommand(
+    async () => '/fixed',
+    async () => false
+  )
+  assert.ok((await failed()).includes('标签栏'))
+})
+test('an unavailable peer cannot delay first draw or a local native settlement', async () => {
+  let now = t + 100
+  let release!: (value: null) => void
+  const peer = new Promise<null>((resolve) => {
+    release = resolve
+  })
+  let ts = [native()]
+  const host = mockHost()
+  let stop: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({ ...input(), turns: ts, page: null }),
+          () => now,
+          0,
+          () => peer
+        )
+      },
+      async deactivate() {
+        await stop()
+      }
+    },
+    { host }
+  )
+  let b = await worker.request('attendance.read')
+  assert.equal(row(b, now).state, 'working')
+  ts = [native(t, t + 150)]
+  now = t + 200
+  release(null)
+  b = await worker.request('attendance.refresh')
+  assert.equal(row(b, now).today, 150)
+  assert.equal(row(b, now).state, 'idle')
+  assert.equal(restore(host.data().storage['attendance.v1']).history[0].start, t)
+  await worker.deactivate()
+})
+
+test('original gap grid is independent of the 3px visual floor: sequential and adjacent native turns share one lane', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [
+    span(t, t + 10),
+    span(t + 10, t + 20),
+    span(t + 21, t + 22),
+    span(t + 23, t + 1000),
+    span(t + 1000, t + 2000)
+  ]
+  for (const width of [110, 300, 625, 1250, 2500]) {
+    const { targets: items, items: paint } = layout(row(b, t + 2001), { from: t, to: t + 100000 }, width)
+    assert.equal(paint.length, 3)
+    assert.equal(items.length, 5)
+    assert.deepEqual(
+      items.slice(0, 3).map((i) => i.w),
+      [1, 1, 1]
+    )
+    assert.ok(Math.abs(items[3].w - (977 * width) / 100000) < 0.0000001)
+    assert.ok(items[1].x < 1)
+    assert.equal(total(b.history, t, t + 2000), 1998)
+  }
+})
+test('millisecond overlap, adjacency and a 1 ms gap survive all scales', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t, t + 100), span(t + 99, t + 140), span(t + 140, t + 200), span(t + 201, t + 202)]
+  for (const width of [150, 797, 1500, 6400]) {
+    const { items, targets } = layout(row(b, t + 203), { from: t, to: t + 100000 }, width)
+    assert.deepEqual(
+      items.map(({ a, b }) => [a - t, b - t]),
+      [
+        [0, 200],
+        [201, 202]
+      ]
+    )
+    assert.equal(targets.length, 4)
+  }
+})
+test('first and last pixel, live right edge and cross-midnight clipping preserve elapsed time', () => {
+  const b = run()
+  b.sessions = []
+  const edge = midnightBJ(t),
+    end = edge + 24 * HOUR
+  b.history = [span(edge - 60000, edge + 8), span(end - 18, end + 100)]
+  let r = row(b, end + 101)
+  const g = layout(r, { from: edge, to: end }, 625)
+  assert.equal(g.items[0].x, 0)
+  assert.equal(g.items[1].x, 624)
+  assert.equal(total(r.spans, edge, end), 26)
+  r.spans = [{ ...span(t, t + 90), result: 'working', end: 0 }]
+  const live = layout(r, { from: t - 100000, to: t + 90 }, 625)
+  assert.equal(live.items[0].x, 624)
+  assert.equal(live.items[0].w, 1)
+  assert.equal(live.items[0].kind, 'working')
+})
+
+test('one track for nested, simultaneous, adjacent and disjoint intervals', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [
+    [0, 80],
+    [10, 20],
+    [15, 50],
+    [80, 100],
+    [120, 220],
+    [200, 275],
+    [275, 280],
+    [300, 301]
+  ].map(([l, r]) => span(t + l, t + r))
+  for (const width of [110, 625, 2500]) {
+    const { items, targets } = layout(row(b, t + 400), { from: t, to: t + 10000 }, width)
+    assert.deepEqual(
+      items.map(({ a, b }) => [a - t, b - t]),
+      [
+        [0, 100],
+        [120, 280],
+        [300, 301]
+      ]
+    )
+    assert.equal(targets.length, 8)
+    assert.ok(items.every((s) => s.w >= 1 && s.x + s.w <= width))
+  }
+})
+test('parallel work overrides waiting, live overrides past and color transitions have no fake gap', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t + 5, t + 15), { ...span(t + 10, t + 20), end: 0, result: 'working' }]
+  b.pauses = [{ ...span(t, t + 25), result: 'blocked' }]
+  const r = row(b, t + 26)
+  const { items, targets } = layout(r, { from: t, to: t + 25 }, 500)
+  assert.deepEqual(
+    items.map((x) => [x.kind, x.a - t, x.b - t]),
+    [
+      ['pause', 0, 5],
+      ['finished', 5, 10],
+      ['working', 10, 20],
+      ['pause', 20, 25]
+    ]
+  )
+  assert.equal(targets.length, 3)
+  assert.deepEqual(
+    items.map((x) => [x.startRadius, x.endRadius]),
+    [
+      [cap(100).x, 0],
+      [0, 0],
+      [0, 0],
+      [0, cap(100).x]
+    ]
+  )
+  assert.equal(r.today, 15)
+})
+test('rounded caps stay within the visible time range and do not change width', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [
+    span(t - 10, t + 20),
+    span(t + 21, t + 22),
+    span(t + 23, t + 24),
+    span(t + 25, t + 30),
+    span(t + 60, t + 110)
+  ]
+  const { items } = layout(row(b, t + 110), { from: t, to: t + 100 }, 150)
+  assert.deepEqual(
+    items.map((s) => s.w),
+    [30, 1.5, 1.5, 7.5, 60]
+  )
+  assert.deepEqual(
+    items.map((s) => s.startRadius),
+    [0, cap(1.5).x, cap(1.5).x, cap(7.5).x, cap(60).x]
+  )
+  assert.deepEqual(
+    items.map((s) => s.endRadius),
+    [cap(30).x, cap(1.5).x, cap(1.5).x, cap(7.5).x, 0]
+  )
+  assert.equal(items[0].x, 0)
+  assert.equal(items[4].x + items[4].w, 150)
+})
+test('unmeasured ends, evidence gaps and interrupted observations count once in review', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [
+    span(0, t + 1),
+    span(0, t + 100),
+    {
+      ...span(t, t + 50),
+      gaps: [
+        [t + 5, t + 10],
+        [t + 20, t + 25]
+      ]
+    },
+    { ...span(0, t + 95), resume: t + 85, end: 0, result: 'lost' }
+  ]
+  const r = row(b, t + 110)
+  const period = { from: t, to: t + 100 }
+  assert.equal(incomplete(r, period).length, 3)
+  const { items, targets } = layout(r, period, 625)
+  assert.deepEqual(
+    items.map((x) => [x.a - t, x.b - t]),
+    [
+      [0, 5],
+      [10, 20],
+      [25, 50],
+      [85, 95]
+    ]
+  )
+  assert.equal(targets.length, 4)
+  assert.equal(total(r.spans, t, t + 100), 50)
+})
+test('another session covers only its own portion of a gap, never the rest', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [
+    { ...span(t, t + 100), gaps: [[t + 15, t + 65]], waits: [[t + 70, t + 95]] },
+    span(t + 20, t + 40)
+  ]
+  b.pauses = [{ ...span(t + 70, t + 95), result: 'waiting' }]
+  const r = row(b, t + 110)
+  const { items } = layout(r, { from: t + 3, to: t + 99 }, 110)
+  assert.deepEqual(
+    items.map((x) => [x.kind, x.a - t, x.b - t]),
+    [
+      ['finished', 3, 15],
+      ['finished', 20, 40],
+      ['finished', 65, 70],
+      ['pause', 70, 95],
+      ['finished', 95, 99]
+    ]
+  )
+  assert.equal(
+    items.filter((x) => x.kind !== 'pause').reduce((n, x) => n + x.b - x.a, 0),
+    total(r.spans, t + 3, t + 99)
+  )
+})
+test('confirmed active time counts as work without flagging an absent finish', () => {
+  const b = run()
+  const r = row(b, t + 500)
+  const period = { from: t - 1, to: t + 500 }
+  assert.equal(incomplete(r, period).length, 0)
+  assert.equal(layout(r, period, 125).items[0].kind, 'working')
+})
+
+test('near 3h keeps all three measured hours left of a centered now at every scale', () => {
+  const now = Date.parse('2026-12-16T15:31:06+08:00')
+  for (const width of [110, 196, 254, 390, 625, 1250, 2500]) {
+    const { period, display, dataWidth, pos, ticks } = timeScale('3', now, width)
+    assert.deepEqual(period, { from: now - 3 * HOUR, to: now })
+    assert.deepEqual(display, { from: period.from, to: now + 3 * HOUR })
+    assert.equal(pos, 50)
+    assert.equal(dataWidth, width / 2)
+    assert.equal(ticks[0].label, '12:31')
+    assert.equal(ticks.at(-1)?.label, '18:31')
+    assert.ok(ticks.every((t) => t.x !== 50 && t.future === t.x > 50))
+    const b = run()
+    b.sessions = []
+    b.history = [
+      span(period.from - 500, period.from + 1),
+      span(now - 2 * HOUR, now - HOUR),
+      span(now - 1, now),
+      span(now, now + 1),
+      span(now + 1, now + HOUR),
+      span(0, now + 1)
+    ]
+    const r = row(b, now)
+    const { items, targets } = layout(r, period, dataWidth)
+    assert.equal(items.length, 3)
+    assert.equal(targets.length, 3)
+    assert.equal(items[0].x, 0)
+    assert.equal(items[0].w, 1)
+    assert.ok(Math.abs(items[1].x - width / 6) < 1e-8)
+    assert.ok(Math.abs(items[1].w - width / 6) < 1e-8)
+    assert.equal(items[2].w, 1)
+    assert.equal(items[2].x, dataWidth - 1)
+    assert.equal(incomplete(r, period).length, 0)
+    assert.equal(total(r.spans, period.from, period.to), HOUR + 2)
+  }
+})
+test('three hours across Beijing midnight show past times and ignore future observations', () => {
+  const now = Date.parse('2026-12-17T00:05:27+08:00')
+  const { period, display, ticks, dataWidth } = timeScale('3', now, 625)
+  assert.equal(dateBJ(period.from), '2026-12-16')
+  assert.deepEqual(
+    ticks.map((x) => x.label),
+    ['21:05', '22:05', '23:05', '01:05', '02:05', '03:05']
+  )
+  assert.equal(display.to, now + 3 * HOUR)
+  const b = run()
+  b.sessions = []
+  b.history = [
+    span(period.from - HOUR, period.from),
+    span(period.from, now + 500),
+    span(now + 1, now + 500),
+    span(0, now + 1)
+  ]
+  const r = row(b, now)
+  const { items, targets } = layout(r, period, dataWidth)
+  assert.equal(targets.length, 1)
+  assert.equal(items[0].w, dataWidth)
+  assert.equal(items[0].x, 0)
+  assert.equal(items[0].b, now)
+  assert.equal(total(r.spans, period.from, period.to), 3 * HOUR)
+  assert.equal(r.today, 327000)
+  const late = timeScale('3', Date.parse('2026-12-16T21:00:00+08:00'), 625)
+  assert.equal(late.ticks.at(-1)?.label, '00:00')
+})
+test('6h reserves the future half without changing the six real hours, even across midnight', () => {
+  const now = Date.parse('2026-12-17T01:15:15+08:00')
+  const { period, display, pos, dataWidth, ticks } = timeScale('6', now, 625)
+  assert.deepEqual(period, { from: now - 6 * HOUR, to: now })
+  assert.deepEqual(display, { from: period.from, to: now + 6 * HOUR })
+  assert.equal(pos, 50)
+  assert.equal(dataWidth, 312.5)
+  assert.deepEqual(
+    ticks.map((x) => x.label),
+    ['19:15', '21:15', '23:15', '03:15', '05:15', '07:15']
+  )
+  const b = run()
+  b.sessions = []
+  b.history = [span(period.from - HOUR, period.from + 1), span(now - 1, now + 2), span(now + 3, now + HOUR)]
+  const r = row(b, now)
+  const { items, targets } = layout(r, period, dataWidth)
+  assert.equal(items.length, 2)
+  assert.equal(targets.length, 2)
+  assert.equal(items[0].a, period.from)
+  assert.equal(items[1].b, now)
+  assert.equal(total(r.spans, period.from, period.to), 2)
+  assert.equal(probeTime(timeAt(display, 0), now), '昨日 19:15:15')
+  assert.equal(probeTime(timeAt(display, 0.5), now), '01:15:15')
+  assert.equal(probeTime(timeAt(display, 1), now), '未来 07:15:15')
+  const late = Date.parse('2026-12-16T22:05:31+08:00')
+  assert.equal(probeTime(timeAt(timeScale('6', late, 625).display, 1), late), '明日 未来 04:05:31')
+})
+test('readout uses the continuous Beijing scale, independently of drawn widths', () => {
+  const now = Date.parse('2026-12-16T17:16:05+08:00')
+  const { display } = timeScale('work', now, 625)
+  assert.equal(probeTime(timeAt(display, (453.5 - 141) / 625), now), '14:00:00')
+  assert.equal(probeTime(timeAt(display, (624 - 141) / 625), now), '未来 17:16:24')
+  assert.equal(timeAt(display, -1), display.from)
+  assert.equal(timeAt(display, 2), display.to)
+  assert.equal(probeTime(now + 23, now), '17:16:05')
+})
+test('rolling rulers do not change day and work scales', () => {
+  for (const range of ['day', 'work'])
+    for (const width of [110, 239, 625, 1230]) {
+      const { period, display, dataWidth, ticks, pos } = timeScale(range, t, width)
+      assert.deepEqual(period, windowFor(range, t))
+      assert.deepEqual(display, period)
+      assert.equal(dataWidth, width)
+      assert.equal(pos, ((t - period.from) * 100) / (period.to - period.from))
+      assert.deepEqual(
+        ticks,
+        marks(period, width).map((t) => ({ ...t, future: false }))
+      )
+    }
+})
+
+import { activity, PEER_OFFLINE_TTL, PEER_TTL, statusBarSummary } from './model.ts'
+import { peerDelay } from './worker.ts'
+import { checkPulse } from './native.ts'
+import { attachWorkers } from './source.ts'
+
+const remoteHost = 'runtime:' + solo
+const uid = testId(7)
+const chat = (id: string, state: Signal['state'], at: number) => ({
+  sid: id,
+  pane: 'structured-agent-session-' + id + ':11',
+  state,
+  at,
+  agent: 'codex',
+  outcome: ''
+})
+function peerPage(state: Signal['state'] = 'done', at = t): NonNullable<Inputs['page']> {
+  return {
+    hosts: ['local', remoteHost],
+    partial: false,
+    omitted: [],
+    rows: [
+      {
+        host: remoteHost,
+        id: 'folder:peer',
+        home: true,
+        bot: 'Peer',
+        group: '',
+        agents: [chat(solo, state, at)]
+      }
+    ]
+  }
+}
+const summaryOf = (b: Book, n: number) =>
+  activity(
+    b,
+    b.bots.map((x) => describe(b, x, '', n)),
+    n
+  )
+
+const afterTimeout = t + PEER_OFFLINE_TTL + 1
+function disconnected(now = afterTimeout) {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage(), t)
+  local(b, [], now)
+  syncPeers(b, { ...peerPage(), hosts: ['local'], rows: [] }, now)
+  return b
+}
+test('local status bar ignores paired warnings and pending reads but keeps local failures', () => {
+  const now = t + 100
+  const b = disconnected(now)
+  const localBar = () => statusBarSummary(b, now, { host: 'local', pending: true })
+  assert.equal(statusBarSummary(b, now).short, '待核实')
+  assert.equal(localBar().short, '0 进行中')
+  assert.equal(localBar().warning, false)
+  local(b, [native()], now)
+  assert.equal(localBar().short, '1 进行中')
+  assert.equal(statusBarSummary(b, now, { host: 'local', failed: true }).warning, true)
+  b.dispatchIssue = true
+  assert.equal(localBar().short, '≥1 进行中')
+  b.dispatchIssue = false
+  b.localWarnings = ['本机群成员名册未同步']
+  assert.equal(localBar().warning, true)
+})
+test('explicit paired status bar keeps an offline host, excludes local issues and accepts group-only hosts', () => {
+  const b = disconnected()
+  const bar = () => statusBarSummary(b, afterTimeout, { host: remoteHost })
+  local(b, [native(afterTimeout)], afterTimeout)
+  assert.equal(bar().short, '待核实')
+  assert.equal(bar().offlineCount, 0)
+  assert.equal(bar().total, 1)
+  b.dispatchIssue = true
+  b.localWarnings = ['本机轮次同步中断，等待重试']
+  syncPeers(b, peerPage('waiting', afterTimeout), afterTimeout)
+  assert.equal(bar().short, '0 进行中')
+  assert.equal(bar().waiting, 1)
+  assert.equal(bar().warning, false)
+  b.groups.push({ id: 'other/g', host: 'other', name: '另一组', complete: false, members: [] })
+  const groupOnly = statusBarSummary(b, afterTimeout, { host: 'other' })
+  assert.equal(groupOnly.host, 'other')
+  assert.equal(groupOnly.total, 0)
+})
+test('global status bar excludes a peer only after ten minutes, including during a new poll', () => {
+  assert.equal(PEER_OFFLINE_TTL, 600_000)
+  const b = disconnected(afterTimeout - 1)
+  assert.equal(statusBarSummary(b, afterTimeout - 1).offlineCount, 0)
+  const before = JSON.stringify(b)
+  for (const host of ['', 'removed']) {
+    const bar = statusBarSummary(b, afterTimeout, { host, pending: true })
+    assert.equal(bar.offlineCount, 1)
+    assert.equal(bar.total, 2)
+    assert.equal(bar.short, '0 进行中')
+    assert.equal(bar.warning, false)
+  }
+  assert.equal(JSON.stringify(b), before)
+  assert.equal(summaryOf(b, afterTimeout).short, '待核实')
+  local(b, [native(afterTimeout)], afterTimeout)
+  assert.equal(statusBarSummary(b, afterTimeout).short, '1 进行中')
+  b.dispatchIssue = true
+  assert.equal(statusBarSummary(b, afterTimeout).warning, true)
+  b.dispatchIssue = false
+  syncPeers(b, peerPage('working', afterTimeout), afterTimeout)
+  assert.equal(b.peerSeenAt?.[remoteHost], afterTimeout)
+  assert.equal(statusBarSummary(b, afterTimeout).offlineCount, 0)
+  assert.equal(statusBarSummary(b, afterTimeout).short, '2 进行中')
+})
+test('status bar handles old ledgers, missing or future verification times and remote-only rosters', () => {
+  const b = disconnected()
+  const count = (pending = false) => statusBarSummary(b, afterTimeout, { pending }).offlineCount
+  delete b.peerSeenAt
+  assert.equal(count(true), 1)
+  b.remoteAt = afterTimeout
+  assert.equal(count(), 0)
+  delete b.remoteAt
+  assert.equal(count(true), 0)
+  assert.equal(count(), 1)
+  b.peerSeenAt = { [remoteHost]: afterTimeout + 1 }
+  assert.equal(count(), 0)
+  b.peerSeenAt[remoteHost] = t
+  b.native = false
+  assert.equal(count(), 0)
+  b.native = true
+  b.bots = b.bots.filter((bot) => bot.host !== 'local')
+  assert.equal(count(), 0)
+  assert.equal(statusBarSummary(b, afterTimeout).short, '待核实')
+})
+test('status bar retains verified peers and recent session or live-only evidence through their TTLs', () => {
+  const b = disconnected()
+  const peer = b.bots.find((bot) => bot.host === remoteHost)!
+  const bar = () => statusBarSummary(b, afterTimeout)
+  peer.ok = true
+  assert.equal(bar().offlineCount, 0)
+  peer.ok = false
+  const seen = afterTimeout - PEER_TTL
+  const s = { ...signal('blocked', seen), bot: peer.id, lost: false, since: seen, seen }
+  b.sessions = [s]
+  assert.equal(bar().waiting, 1)
+  assert.equal(bar().offlineCount, 0)
+  s.lost = true
+  assert.equal(bar().offlineCount, 1)
+  s.lost = false
+  s.seen--
+  assert.equal(bar().offlineCount, 1)
+  b.liveOnly = [{ ...a, bot: peer.id, seen: afterTimeout - 30_000 }]
+  assert.equal(bar().active, 1)
+  assert.equal(bar().offlineCount, 0)
+  b.liveOnly[0].seen--
+  assert.equal(bar().offlineCount, 1)
+})
+test('multi-peer status bar uses the oldest included verification and preserves real remote warnings', () => {
+  const b = disconnected()
+  const page = peerPage('working', afterTimeout)
+  page.hosts = ['local', 'online']
+  page.rows[0].host = 'online'
+  syncPeers(b, page, afterTimeout)
+  assert.equal(b.remoteAt, t)
+  assert.deepEqual(b.peerSeenAt, { [remoteHost]: t, online: afterTimeout })
+  assert.deepEqual(b.remoteWarnings, ['配对主机未覆盖'])
+  const bar = () => statusBarSummary(b, afterTimeout)
+  assert.equal(bar().offlineCount, 1)
+  assert.equal(bar().short, '1 进行中')
+  assert.equal(bar().warning, false)
+  assert.equal(statusBarSummary(b, afterTimeout, { host: 'online' }).warning, false)
+  for (const warning of ['工作区列表已截断', '配对端状态不可用']) {
+    b.remoteWarnings = ['配对主机未覆盖', warning]
+    assert.equal(bar().short, '≥1 进行中')
+    assert.equal(bar().warning, true)
+  }
+  b.remoteWarnings = ['配对主机未覆盖']
+  b.bots.push({ ...b.bots[0], id: 'second/b', host: 'second', ok: true })
+  b.peerSeenAt!.second = afterTimeout - 30_001
+  assert.equal(bar().short, '≥1 进行中')
+  b.peerSeenAt!.second++
+  assert.equal(bar().short, '1 进行中')
+})
+test('per-host peer verification skips partial and omitted pages and prunes vanished hosts', () => {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage(), t)
+  b.peerSeenAt!.gone = t
+  syncPeers(b, { ...peerPage(), partial: true }, t + 1)
+  syncPeers(b, { ...peerPage(), omitted: [remoteHost] }, t + 2)
+  assert.deepEqual(b.peerSeenAt, { [remoteHost]: t })
+  syncPeers(b, { ...peerPage(), omitted: ['other'] }, t + 3)
+  assert.deepEqual(b.peerSeenAt, { [remoteHost]: t + 3 })
+  assert.equal(b.remoteAt, t)
+})
+
+test('worker follows the stored host on startup and changes only the status bar on filter edits', async () => {
+  const host = mockHost({ storage: { 'panel.filters': { host: 'local' } } })
+  let now = t + 100
+  let page = peerPage('working')
+  let stop: () => Promise<void>
+  let save!: (value: { host: string; search?: string } | null) => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        save = (value) => orca.storage.set('panel.filters', value)
+        stop = start(
+          orca,
+          async () => ({ ...input(), turns: [{ ...native(), activity: now }] }),
+          () => now,
+          0,
+          async () => page
+        )
+      },
+      deactivate() {
+        return stop()
+      }
+    },
+    { host }
+  )
+  const bars = () => host.callsOf('statusBar.update') as { text: string; tooltip: string; tone: string }[]
+  const last = () => bars().at(-1)!
+  const writes = () =>
+    host.callsOf('storage.set').filter((p) => (p as { key: string }).key === 'attendance.v1')
+  try {
+    await worker.request('attendance.refresh')
+    assert.equal(bars()[0].text, '工作面板 · 1 进行中')
+    assert.match(last().tooltip, /本机 · 2 个 Bot/)
+    assert.equal(last().tone, 'success')
+    const saved = writes().length
+    const posts = worker.posts.length
+    assert.ok(saved && posts)
+    assert.equal(restore(host.data().storage['attendance.v1']).peerSeenAt?.[remoteHost], t + 100)
+    await save({ host: remoteHost, search: 'irrelevant' })
+    await worker.request('attendance.read')
+    assert.match(last().tooltip, /配对 · 00000000 · 1 个 Bot/)
+    assert.equal(last().text, '工作面板 · 1 进行中')
+    const count = bars().length
+    await save({ host: remoteHost, search: 'changed' })
+    await worker.request('attendance.read')
+    assert.equal(bars().length, count)
+    await save(null)
+    await worker.request('attendance.read')
+    assert.equal(last().text, '工作面板 · 2 进行中')
+    assert.equal(writes().length, saved)
+    assert.equal(worker.posts.length, posts)
+
+    now += PEER_OFFLINE_TTL + 1
+    page = { ...peerPage(), hosts: ['local'], rows: [] }
+    const ledger = await worker.request('attendance.refresh')
+    assert.equal(ledger.bots.length, 3)
+    assert.deepEqual(ledger.remoteWarnings, ['配对主机未覆盖'])
+    assert.equal(last().text, '工作面板 · 1 进行中')
+    assert.equal(last().tone, 'success')
+    assert.match(last().tooltip, /已忽略 1 台离线配对主机$/)
+    await save({ host: remoteHost })
+    await worker.request('attendance.read')
+    assert.equal(last().text, '工作面板 · 待核实')
+    assert.equal(last().tone, 'warning')
+    assert.equal(last().tooltip.includes('已忽略'), false)
+    await save({ host: 'removed' })
+    await worker.request('attendance.read')
+    assert.match(last().tooltip, /已忽略 1 台离线配对主机$/)
+    page = peerPage('working', now)
+    await worker.request('attendance.refresh')
+    assert.equal(last().text, '工作面板 · 2 进行中')
+    assert.equal(last().tooltip.includes('已忽略'), false)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
+})
+test('verified zero differs from loading, offline, partial, stale, and omitted host', () => {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage(), t)
+  assert.equal(summaryOf(b, t).short, '0 进行中')
+  assert.equal(activity(b, [], t, { pending: true }).label, '同步中')
+  local(b, [], t + 31000)
+  assert.equal(summaryOf(b, t + 31000).label, '待核实')
+  assert.equal(activity(b, [], t + 31000, { host: 'local' }).label, '进行中 0')
+  for (const partial of [
+    null,
+    { ...peerPage(), partial: true },
+    { ...peerPage(), omitted: [remoteHost] },
+    { ...peerPage(), hosts: ['local'], rows: [] }
+  ]) {
+    syncPeers(b, partial, t + 32000)
+    assert.equal(b.remoteAt, t)
+    assert.equal(summaryOf(b, t + 32000).short, '待核实')
+  }
+  syncPeers(b, peerPage(), t + 33000)
+  assert.equal(summaryOf(b, t + 33000).label, '进行中 0')
+})
+test('confirmed working without a valid start remains green without creating hours', () => {
+  for (const at of [0, t + 9999]) {
+    const b = empty()
+    local(b, [], t)
+    syncPeers(b, peerPage('working', at), t)
+    const r = describe(b, b.bots.at(-1)!, '', t)
+    assert.equal(r.state, 'working')
+    assert.equal(r.today, 0)
+    assert.equal(r.timed.length, 0)
+    assert.equal(layout(r, windowFor('day', t), 625).items.length, 0)
+    assert.equal(summaryOf(b, t).label, '进行中 ≥1')
+    assert.equal(summaryOf(b, t + 31000).short, '待核实')
+    syncPeers(b, peerPage('done', t + 50), t + 100)
+    assert.equal(summaryOf(b, t + 100).active, 0)
+    assert.equal(b.history.length, 0)
+  }
+})
+test('stable hints advance verification only and all ownership or state changes force an authoritative read', () => {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage('working'), t + 10)
+  const h = { workspace: 'folder:peer', sid: solo, state: 'working', updated: t + 100 }
+  assert.ok(checkPulse(b, remoteHost, [h], t + 200))
+  assert.ok(checkPulse(b, remoteHost, [h], t + 300))
+  assert.equal(b.sessions[0].seen, t + 10)
+  for (const hint of [
+    [],
+    [h, h],
+    [{ ...h, sid: uid }],
+    [{ ...h, state: 'done' }],
+    [{ ...h, updated: t + 500 }],
+    [h, { ...h, workspace: 'work', sid: uid }]
+  ]) {
+    assert.equal(checkPulse(b, remoteHost, hint, t + 400), false)
+  }
+  assert.equal(b.remoteAt, t + 300)
+  assert.equal(b.peerSeenAt?.[remoteHost], t + 300)
+  syncPeers(b, null, t + 500)
+  assert.equal(summaryOf(b, t + 500).active, 0)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 500).today, 10)
+  syncPeers(b, peerPage('working'), t + 1000)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 1100).today, 110)
+})
+test('a fresh disappearance is uncertain until reconfirmed; the old gap then affects only history', () => {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage('working'), t + 10)
+  const page = peerPage()
+  page.rows[0].agents = []
+  syncPeers(b, page, t + 200)
+  assert.equal(summaryOf(b, t + 200).label, '待核实')
+  syncPeers(b, page, t + 500)
+  assert.equal(summaryOf(b, t + 500).label, '进行中 0')
+  const r = describe(b, b.bots.at(-1)!, '', t + 500)
+  assert.equal(incomplete(r, windowFor('day', t)).length, 1)
+  assert.equal(r.today, 10)
+})
+const binding = { parent: solo, sid: uid, workspace: 'independent', from: t, dispatch: 'ctx_dispatch' }
+function linked(parent: Signal['state'], at: number, child: Signal['state'], time: number) {
+  const p = peerPage(parent, at)
+  p.outside = [{ ...chat(uid, child, time), workspace: 'independent', host: remoteHost }]
+  return p
+}
+test('independent work needs both dispatched identities, host, workspace and valid start', () => {
+  for (const l of [
+    { ...binding, sid: other },
+    { ...binding, parent: other },
+    { ...binding, workspace: 'wrong' },
+    { ...binding, from: t + 100 }
+  ]) {
+    const p = linked('done', t, 'working', t + 5)
+    assert.equal(attachWorkers(p, remoteHost, [l]).size, 0)
+  }
+  assert.equal(attachWorkers(linked('done', t, 'working', t + 5), 'local', [binding]).size, 0)
+})
+test('two parent turns and one overlapping dispatch stay one Bot until final settlement', () => {
+  const b = empty()
+  local(b, [], t)
+  for (const [p, n] of [
+    [linked('working', t, 'working', t + 100), 150],
+    [linked('done', t + 200, 'working', t + 100), 300],
+    [linked('working', t + 400, 'working', t + 100), 450],
+    [linked('done', t + 500, 'working', t + 100), 600],
+    [linked('done', t + 500, 'done', t + 700), 800]
+  ] as const) {
+    assert.equal(attachWorkers(p, remoteHost, [binding]).size, 1)
+    syncPeers(b, p, t + n)
+    const r = describe(b, b.bots.at(-1)!, '', t + n)
+    assert.equal(summaryOf(b, t + n).active, n === 800 ? 0 : 1)
+    assert.equal(r.today, Math.min(700, n))
+    for (const range of ['day', '3']) {
+      const { period, dataWidth } = timeScale(range, t + n, 625)
+      const chart = layout(r, period, dataWidth)
+      assert.equal(chart.items.at(-1)?.kind, n === 800 ? 'finished' : 'working')
+      assert.equal(chart.items.at(-1)?.w, 1)
+    }
+  }
+  assert.equal(b.history.length, 3)
+  assert.equal(b.history.filter((h) => h.worker).length, 1)
+})
+test('multiple local chats, a group worker and a remote Bot are counted by owner', () => {
+  const b = empty()
+  local(b, [native(), { ...native(t + 1), sid: solo }, { ...native(t + 2), sid: uid, parent: sid }], t + 100)
+  syncPeers(b, peerPage('working'), t + 100)
+  assert.equal(summaryOf(b, t + 100).active, 2)
+  assert.equal(row(b, t + 100).active.length, 3)
+  assert.equal(row(b, t + 100, a.group).active.length, 2)
+  assert.equal(row(b, t + 100, a.group).today, 100)
+})
+test('child activity when parent is done needs no fictitious start', () => {
+  const b = empty()
+  local(b, [], t)
+  const page = peerPage()
+  page.rows[0].agents[0].childWorking = true
+  syncPeers(b, page, t)
+  assert.equal(summaryOf(b, t).active, 1)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t).today, 0)
+  syncPeers(b, peerPage(), t + 100)
+  assert.equal(summaryOf(b, t + 100).active, 0)
+})
+test('bounded backoff, panel burst and concurrent open request coalescing', async () => {
+  assert.deepEqual(
+    [1, 2, 3, 4, 5, 6, 7].map((n) => peerDelay(n, true, true, 1)),
+    [4000, 8000, 16000, 32000, 64000, 120000, 120000]
+  )
+  assert.ok(peerDelay(0, false, true, 1) < peerDelay(0, false, false, 1))
+  let stop: () => Promise<void>,
+    now = t,
+    full = 0,
+    pulses = 0
+  let release!: () => void
+  const gate = new Promise<void>((r) => (release = r))
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => input(),
+          () => now,
+          0,
+          async () => {
+            full++
+            return peerPage()
+          },
+          async () => {
+            pulses++
+            await gate
+            return [{ workspace: 'folder:peer', sid: solo, state: 'done', updated: t }]
+          }
+        )
+      },
+      deactivate() {
+        return stop()
+      }
+    },
+    { host: mockHost() }
+  )
+  await worker.request('attendance.read')
+  await new Promise((r) => setTimeout(r, 5))
+  now += 5000
+  await Promise.all(
+    [1, 2, 3].map(() => worker.request('attendance.snapshot', { refresh: false, open: true }))
+  )
+  assert.equal(full, 1)
+  assert.equal(pulses, 1)
+  release()
+  await new Promise((r) => setTimeout(r, 5))
+  const b = await worker.request('attendance.read')
+  assert.equal(b.remoteAt, now)
+  assert.equal(b.peerPending, false)
+  await worker.deactivate()
+})
+
+test('incremental verification slows only after stability, then reopens under the stale guard', () => {
+  for (const active of [false, true]) {
+    const fresh = peerDelay(0, active, false, 1, 0)
+    const stable = peerDelay(0, active, false, 1, 3)
+    assert.ok(stable > fresh && stable <= 27000)
+    assert.equal(peerDelay(0, active, true, 1, 8), 10000)
+    assert.equal(peerDelay(2, active, true, 1, 8), 8000)
+  }
+})
+
+test('rolling 3h and 6h advance fixed records together by whole physical pixels while now stays centered', () => {
+  const b = run()
+  b.sessions = []
+  const reference = Date.parse('2026-12-16T16:19:40+08:00')
+  b.history = [
+    span(reference - 5760000, reference - 5724000),
+    span(reference - 5706000, reference - 4300000),
+    span(reference - 4100000, reference - 4099900)
+  ]
+  for (const range of ['3', '6'])
+    for (const density of [1, 2])
+      for (const width of [196, 625, 1179, 2500]) {
+        let prior: number[] = []
+        for (let sec = 0; sec <= 75; sec++) {
+          const n = reference + sec * 1000
+          const { period, dataWidth } = timeScale(range, n, width)
+          const r = row(b, n)
+          const raw = layout(r, period, dataWidth),
+            painted = layout(r, period, dataWidth, density)
+          const offsets: number[] = []
+          painted.items.forEach((s, i) => {
+            assert.ok(Math.abs(s.x - raw.items[i].x) <= 0.5 / density + 0.008)
+            assert.equal(s.w, raw.items[i].w)
+            assert.ok(s.w >= 1 && s.x >= 0 && s.x + s.w <= dataWidth)
+            assert.equal(s.x, painted.targets[i].x)
+            offsets.push(Math.round(s.x * density), Math.round((s.x + s.w) * density))
+          })
+          if (prior.length) assert.equal(new Set(offsets.map((v, i) => v - prior[i])).size, 1)
+          prior = offsets
+        }
+      }
+})
+
+test('elliptic ends soften even a 1px run and change continuously up to 3px', () => {
+  let previous = { x: 0, y: 0 }
+  for (let n = 100; n <= 3000; n++) {
+    const w = n / 100,
+      { x, y } = cap(w)
+    assert.ok(x <= Math.min(3, w / 2) && y <= 3 && y >= 2)
+    assert.ok(x >= previous.x && y >= previous.y)
+    if (n > 100) assert.ok(x - previous.x < 0.006 && y - previous.y < 0.003)
+    previous = { x, y }
+  }
+  assert.equal(cap(1).x, 0.5)
+  assert.ok(cap(12).x > 2.9)
+})
+test('closing a subpixel seam does not fill a gap or change any hit area', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t, t + 70), span(t + 74, t + 120), span(t + 130, t + 180)]
+  const r = row(b, t + 200)
+  const { items, targets } = layout(r, { from: t, to: t + 200 }, 20)
+  const groups = contours(items, 1)
+  assert.equal(groups.length, 2)
+  assert.equal(groups[0].parts.length, 2)
+  assert.equal(contours(items, 2).length, 3)
+  assert.equal(groups[0].parts[0].b, t + 70)
+  assert.equal(groups[0].parts[1].a, t + 74)
+  assert.equal(r.today, 166)
+  assert.deepEqual(
+    targets.map((v) => v.w),
+    [7, 46 * 0.1, 5]
+  )
+})
+test('coincident samples preserve all sources under one rounded silhouette', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t, t + 1), { ...span(t + 2, t + 3), result: 'working', end: 0 }]
+  const { items, targets } = layout(row(b, t + 4), { from: t, to: t + 1000 }, 100)
+  const groups = contours(items, 1)
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].parts.length, 2)
+  assert.ok(groups[0].parts.some((p) => p.kind === 'working'))
+  assert.equal(groups[0].w, 3)
+  assert.equal(targets.length, 2)
+  assert.equal(items.length, 2)
+  assert.equal(items[0].b + 1, items[1].a)
+})
+test('adjacent red blue and green use a single outside silhouette without merging sources', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t + 5, t + 10), { ...span(t + 10, t + 15), result: 'working', end: 0 }]
+  b.pauses = [{ ...span(t, t + 5), result: 'blocked' }]
+  const { items, targets } = layout(row(b, t + 20), { from: t, to: t + 20 }, 100)
+  const joined = contours(items, 2)
+  assert.equal(joined.length, 1)
+  assert.deepEqual(
+    joined[0].parts.map((v) => v.kind),
+    ['pause', 'finished', 'working']
+  )
+  assert.equal(joined[0].w, 75)
+  assert.equal(targets.length, 3)
+})
+
+test('3px minimum is centered, clips at both limits and grows left from now', () => {
+  for (const w of [1, 2, 3, 4, 6, 8, 12, 33]) {
+    const p = {
+      x: 12,
+      w,
+      kind: 'finished' as const,
+      a: t,
+      b: t + 1,
+      startRadius: cap(w).x,
+      endRadius: cap(w).x
+    }
+    const [v] = contours([p], 2, 0, 0, 100)
+    assert.equal(v.w, Math.max(w, 3))
+    assert.equal(v.x + v.w / 2, p.x + p.w / 2)
+    assert.ok(v.startRadius >= 1.48 && v.startRadius <= 3)
+    assert.equal(contours([{ ...p, x: 0 }], 1, 0, 0, 100)[0].x, 0)
+    const [end] = contours([{ ...p, x: 100 - w }], 1, 0, 0, 100)
+    assert.equal(end.x + end.w, 100)
+    const [live] = contours([{ ...p, kind: 'working' }], 1, 0, 0, 100)
+    assert.equal(live.x + live.w, p.x + p.w)
+    assert.equal(fitPiece(p, v).w, v.w)
+  }
+})
+test('3px join chains follow the pre-expansion grid; zoom splits them and leaves time untouched', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [10, 14, 18, 23].map((n) => span(t + n * 100, t + n * 100 + 2))
+  const r = row(b, t + 9999)
+  const period = { from: t, to: t + 10000 }
+  for (const dpr of [1, 1.5, 2, 3]) {
+    const { items, targets } = layout(r, period, 100)
+    const off = contours(items, dpr)
+    const on = contours(items, dpr, MERGE_GAP)
+    assert.equal(off.length, 4)
+    assert.deepEqual(
+      on.map((g) => g.parts.length),
+      [3, 1]
+    )
+    assert.deepEqual(
+      on.map((g) => [g.x, g.w]),
+      [
+        [10, 9],
+        [22, 3]
+      ]
+    )
+    assert.equal(contours(layout(r, period, 200).items, dpr, MERGE_GAP).length, 4)
+    assert.equal(targets.length, 4)
+    assert.equal(r.today, 8)
+  }
+})
+test('a shared clock grid keeps near-threshold gaps stable across sliding windows', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [0, 4.1, 9.11, 13.2, 18.3].map((n) => span(t + n * 1000, t + n * 1000 + 1000))
+  const r = row(b, t + 40000)
+  for (const density of [1, 2]) {
+    for (let ms = 0; ms < 4000; ms += 31) {
+      const from = t - 50000 + ms
+      const { items, gridOrigin } = layout(r, { from, to: from + 100000 }, 100, density)
+      const clusters = contours(items, density, MERGE_GAP, gridOrigin)
+      assert.deepEqual(
+        clusters.map((g) => g.parts.length),
+        [2, 2, 1]
+      )
+    }
+  }
+})
+test('the far endpoint survives nested fractional coordinates in both views', () => {
+  const items = [404.40392, 405.34916, 408.5116].map((x, i) => ({
+    x,
+    w: 1,
+    kind: 'finished' as const,
+    a: t + i * 2,
+    b: t + i * 2 + 1,
+    startRadius: 0.5,
+    endRadius: 0.5
+  }))
+  for (const dpr of [1, 2]) {
+    const off = contours(items, dpr),
+      on = contours(items, dpr, MERGE_GAP)
+    assert.equal(off.length, 2)
+    assert.equal(on.length, 1)
+    const right = on[0].x + on[0].w
+    assert.equal(right, 409.5)
+    for (const g of [on[0], off.at(-1)!]) assert.ok(g.x + g.w >= 409.5)
+  }
+})
+
+test('outer contours at both time boundaries stay rounded across 3px without moving the cut', () => {
+  const b = run()
+  b.sessions = []
+  b.history = [span(t - 5000, t + 3328), span(t + 93000, t + 110000)]
+  const r = row(b, t + 120000)
+  for (const delta of [-1000, 0, 329, 1328, 2328, 3327]) {
+    const period = { from: t + delta, to: t + delta + 100000 }
+    const { items, targets } = layout(r, period, 100)
+    for (const density of [1, 2])
+      for (const gap of [0, MERGE_GAP]) {
+        const [left, right] = contours(items, density, gap, 0, 100)
+        assert.equal(left.x, 0)
+        assert.ok(Math.abs(right.x + right.w - 100) <= 1 / 64)
+        assert.ok(left.w >= 2 && left.startRadius === cap(left.w).x)
+        assert.equal(right.endRadius, cap(right.w).x)
+        assert.equal(targets[0].start, t - 5000)
+        assert.equal(targets[1].end, t + 110000)
+      }
+  }
+})

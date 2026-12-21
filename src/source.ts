@@ -1,0 +1,632 @@
+// macOS adapter for Orca. Child stdout is projected BEFORE it reaches Node.
+// No shell interpolation, credentials, CLI output buffers or database rows in logs.
+import { execFile } from 'node:child_process'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { jqPath, orcaPaths } from './entry.ts'
+import { RETENTION, validTime, type Bot, type Group, type Point, type Sample, type Signal } from './model.ts'
+
+const root = join(homedir(), 'Library/Application Support/orca')
+const env = { HOME: homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'en_US.UTF-8' }
+function select<T>(file: string, args: string[]): Promise<T> {
+  return new Promise((resolve, reject) =>
+    execFile(file, args, { env, timeout: 8500, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (err, out) => {
+      if (err) return reject(new Error('metadata unavailable'))
+      try {
+        resolve(JSON.parse(out.trim() || '[]') as T)
+      } catch {
+        reject(new Error('invalid metadata'))
+      }
+    })
+  )
+}
+const sql = <T>(db: string, query: string) =>
+  select<T[]>('/usr/bin/sqlite3', [
+    '-init',
+    '/dev/null',
+    '-readonly',
+    '-json',
+    '-cmd',
+    '.timeout 500',
+    join(root, db),
+    query
+  ])
+type Roster = { id: string; name: string; workspace: string; home: string; agent: string }
+type Member = { gid: string; name: string; bot: string; sid: string; foreignCount: number; former: number }
+export type LocalTurn = {
+  parent?: string
+  uid?: string
+  submitted?: number
+  requested?: number
+  current?: number
+  activity?: number
+  pending?: string
+  pendingAt?: number
+  retries?: number
+  workspace: string
+  sid: string
+  start: number
+  end: number
+  result: string
+  phase: string
+  last: string
+  at: number
+}
+type Agent = Point & { childWorking?: boolean; parent?: string; sid: string; pane: string; agent: string }
+type Workspace = { host: string; id: string; home: boolean; bot: string; group: string; agents: Agent[] }
+type Page = {
+  ownershipIncomplete?: boolean
+  outside?: (Agent & { workspace: string; host: string })[]
+  hosts: string[]
+  omitted: string[]
+  partial: boolean
+  rows: Workspace[]
+}
+export type Inputs = {
+  roster: Roster[] | null
+  members: Member[] | null
+  turns: LocalTurn[] | null
+  page: Page | null
+}
+
+async function roster() {
+  const index = JSON.parse(await readFile(join(root, 'orca-profile-index.json'), 'utf8'))
+  const id = index.activeProfileId
+  if (typeof id !== 'string' || !/^[-a-zA-Z0-9_]{1,96}$/.test(id)) throw new Error('profile')
+  return sql<Roster>(
+    'profiles/' + id + '/profile-state.db',
+    `
+    SELECT b.value->>'id' id,b.value->>'name' name,'folder:'||(b.value->>'folderWorkspaceId') workspace,
+           b.value->>'agent' agent,b.value->>'chatSessionId' home
+    FROM profile_state_documents d,json_each(d.payload) b
+    WHERE d.domain='bots' AND b.value->>'hostId'='local'`
+  )
+}
+function groups() {
+  return sql<Member>(
+    'orchestration.db',
+    `
+    SELECT g.id gid,record->>'name' name,m.value->>'botId' bot,m.value->>'sessionId' sid,
+           json_array_length(record,'$.remoteMembers') foreignCount,0 former
+    FROM bot_groups g LEFT JOIN json_each(g.record,'$.members') m WHERE record->>'hostId'='local'
+    UNION ALL
+    SELECT g.id,record->>'name',NULL,f.value,0,1 FROM bot_groups g,json_each(g.record,'$.formerSessionIds') f
+    WHERE record->>'hostId'='local'`
+  )
+}
+async function turns(list: Roster[], since = 0) {
+  if (!list.length) return []
+  // Interpolated IDs must be folder UUIDs. Turn rows alone expose lifecycle timestamps.
+  const ids = list
+    .map((b) => {
+      if (!/^folder:[a-f0-9-]{36}$/i.test(b.workspace)) throw new Error('workspace')
+      return "'" + b.workspace + "'"
+    })
+    .join(',')
+  // Only resolve workers reached from an exact host dispatch, and only when
+  // the creator belongs to a Bot workspace. Never scan unrelated chat turns.
+  const bound = localBindings.filter(
+    (x) =>
+      sidPattern.test(x.parent) && sidPattern.test(x.sid) && /^[a-zA-Z0-9:._/ -]{1,550}$/.test(x.workspace)
+  )
+  const links = bound
+    .map(
+      (x) =>
+        "SELECT '" +
+        x.sid +
+        "' sid, '" +
+        x.parent +
+        "' parent, '" +
+        x.workspace +
+        "' ws, " +
+        x.from +
+        ' since, ' +
+        (x.until ?? Number.MAX_SAFE_INTEGER) +
+        ' until'
+    )
+    .join(' UNION ALL ')
+  const joinLinks = links
+    ? 'LEFT JOIN (' +
+      links +
+      ') w ON w.sid=c.session_id AND c.workspace_id=w.ws LEFT JOIN journal_chat_state owner ON owner.session_id=w.parent'
+    : ''
+  const columns = links
+    ? 'COALESCE(owner.workspace_id,c.workspace_id) workspace,w.parent parent'
+    : 'c.workspace_id workspace'
+  const condition = links
+    ? '(c.workspace_id IN (' +
+      ids +
+      ') OR (owner.workspace_id IN (' +
+      ids +
+      ") AND i.payload_json->>'$.body.startedAt' BETWEEN w.since AND w.until))"
+    : 'c.workspace_id IN (' + ids + ')'
+  return sql<LocalTurn>(
+    'agent-session-domain.db',
+    `
+    SELECT ${columns},i.session_id sid,i.payload_json->>'$.body.startedAt' start,
+      cast(i.epoch as text)||'/'||cast(i.ordinal as text) uid,
+      i.payload_json->>'$.body.requestedAt' requested, i.owner_fence=c.highest_fence current,
+      c.last_activity_at activity,
+      (SELECT a.submitted_at FROM journal_submission_attempts a
+        WHERE a.session_id=i.session_id AND a.epoch=i.epoch AND a.item_id=i.opener_item_id
+          AND a.dispatch_state='accepted' AND a.dispatch_fence=i.owner_fence
+        ORDER BY a.submitted_at DESC LIMIT 1) submitted,
+      CASE WHEN i.lifecycle_state='running' THEN
+        (SELECT q.kind FROM journal_items q INDEXED BY journal_items_status_pending
+          WHERE q.session_id=i.session_id AND q.epoch=i.epoch AND q.turn_item_id=i.item_id
+            AND q.hidden=0 AND q.kind IN ('approval','question') AND q.lifecycle_state='pending'
+          ORDER BY q.ordinal LIMIT 1) END pending,
+      CASE WHEN i.lifecycle_state='running' THEN
+        (SELECT q.payload_json->>'$.observedAt' FROM journal_items q INDEXED BY journal_items_status_pending
+          WHERE q.session_id=i.session_id AND q.epoch=i.epoch AND q.turn_item_id=i.item_id
+            AND q.hidden=0 AND q.kind IN ('approval','question') AND q.lifecycle_state='pending'
+          ORDER BY q.ordinal LIMIT 1) END pendingAt,
+      (SELECT count(*) FROM journal_items st INDEXED BY journal_items_kind
+          WHERE st.session_id=i.session_id AND st.epoch=i.epoch AND st.turn_item_id=i.item_id
+            AND st.hidden=0 AND st.kind='status' AND st.payload_json->>'$.body.failure.kind'='providerRetrying') retries,
+      i.turn_completed_at end,i.lifecycle_state phase,i.payload_json->>'$.body.outcome' result,
+      r.record_json->>'$.lastTurn.state' last,r.record_json->>'$.lastTurn.at' at
+    FROM journal_chat_state c JOIN agent_session_records r ON r.session_id=c.session_id
+    JOIN journal_items i INDEXED BY journal_items_turn_marker ON i.session_id=c.session_id AND i.epoch=c.epoch
+    ${joinLinks}
+    WHERE ${condition} AND r.record_json->>'$.location.executionHostId'='local'
+      AND r.record_json->>'$.location.workspaceId'=c.workspace_id
+      AND i.turn_marker=1 AND i.hidden=0 AND i.subagent_row=0 AND i.kind='turn'
+      AND i.turn_scope_kind='thread' AND i.unverified_end=0
+      AND (i.turn_completed_at IS NULL OR i.turn_completed_at>=${Math.max(Date.now() - RETENTION, since)})
+    ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT 1801`
+  )
+}
+
+// Keep the CLI's mixed response inside an OS pipe. Filter away unrelated workspaces,
+// paths, prompts, replies, previews and titles. jq emits only this closed schema.
+const projection = String.raw`
+  select(.ok==true) | .result | select(.worktrees|type=="array") |
+  {hosts:.hostScope.hostIds,omitted:.hostScope.omittedHostIds,
+   partial:(.truncated!=false or .totalCount>(.worktrees|length)),
+   outside:[.worktrees[]|select((.bot//"")=="") | . as $w |
+     .agents[]? | select(.orcaSessionId and (.paneKey|strings|startswith("structured-agent-session-"))) |
+        {host:$w.hostId,workspace:$w.worktreeId,sid:.orcaSessionId,pane:.paneKey,agent:.agentType,
+         childWorking:any(.children[]?;.state=="working"),state:(.mainAgent.state//.state),at:(.mainAgent.stateStartedAt//.stateStartedAt),outcome:(.mainAgent.outcome//"")}],
+   rows:[.worktrees[] |
+     (if (.workspaceKind=="folder-workspace" and (.path|gsub("\\\\";"/")|test("/\\.orca/bots/group-[^/]+$"))) then .displayName else "" end) as $group |
+     select(.bot or ($group!="")) |
+     {host:.hostId,id:(if (.botHome or ($group!="")) then .worktreeId else "" end),
+      home:(.botHome==true),bot:(.bot//""),group:$group,
+      agents:[.agents[]? | select(.orcaSessionId and (.paneKey|strings|startswith("structured-agent-session-"))) |
+        {sid:.orcaSessionId,pane:.paneKey,agent:.agentType,
+         childWorking:any(.children[]?;.state=="working"),state:(.mainAgent.state//.state),at:(.mainAgent.stateStartedAt//.stateStartedAt),outcome:(.mainAgent.outcome//"")}]}]}`
+export async function page() {
+  const data = await select<Page>('/bin/bash', [
+    '--noprofile',
+    '--norc',
+    '-o',
+    'pipefail',
+    '-c',
+    '"$1" worktree ps --since 365d --limit 250 --json 2>/dev/null | "$2" -ce "$3"',
+    'attendance',
+    orcaPaths().cli,
+    jqPath(),
+    projection
+  ])
+  if (!Array.isArray(data?.hosts) || !Array.isArray(data?.rows)) throw Error('bad host list')
+  await resolveOutside(data)
+  return data
+}
+type Binding = {
+  parent: string
+  sid: string
+  workspace: string
+  from: number
+  dispatch: string
+  until?: number
+}
+const dispatchCache = new Map<string, Binding>()
+let localBindings: Binding[] = []
+const outsideSeen = new Map<string, Set<string>>()
+const peerBindings = new Map<string, Binding[]>()
+const checkedBindings = new Map<string, { at: number; signature: string }>()
+export const dispatchFile = join(root, 'orchestration.db')
+const selector = (host: string) =>
+  host === 'local' ? 'local' : /^runtime:[a-f0-9-]{36}$/i.test(host) ? host.slice(8) : ''
+function metadata<T>(host: string, filter: string, flags: string[]) {
+  if (!selector(host)) throw Error('unknown host')
+  return select<T>('/bin/bash', [
+    '--noprofile',
+    '--norc',
+    '-o',
+    'pipefail',
+    '-c',
+    'cli=$1; jq=$2; projection=$3; shift 3; "$cli" --environment "$@" --json 2>/dev/null | "$jq" -ce "$projection"',
+    'attendance',
+    orcaPaths().cli,
+    jqPath(),
+    filter,
+    selector(host),
+    'orchestration',
+    ...flags
+  ])
+}
+async function bindings(host: string) {
+  const rows = await metadata<{ id: string; task: string; workspace: string }[]>(
+    host,
+    `
+    select(.ok==true)|.result|select(.scope.source=="all" and .page.hasMore==false and (.workers|type=="array")) |
+    [.workers[] | select(.dispatchStatus=="dispatched" and .projection.host.kind=="local" and .projection.liveness.verdict=="live") |
+      {id:.dispatchId,task:.taskId,workspace:.projection.workspace.id}]
+ `,
+    ['worker-list', '--terminal-state', 'active', '--full']
+  )
+  if (!Array.isArray(rows) || rows.length > 24) throw Error('incomplete workers')
+  const result: Binding[] = []
+  for (const row of rows) {
+    if (!/^task_[a-zA-Z0-9_-]+$/.test(row.task) || !row.workspace) throw Error('invalid task')
+    const key = host + '/' + row.id
+    let link = dispatchCache.get(key)
+    if (!link) {
+      const d = await metadata<{
+        id: string
+        task: string
+        parent: string
+        sid: string
+        from: string
+        status: string
+      }>(
+        host,
+        `
+      select(.ok==true)|.result.dispatch|{id,task:.task_id,parent:.creator_orca_session_id,sid:.assignee_orca_session_id,from:.dispatched_at,status}
+     `,
+        ['dispatch-show', '--task', row.task]
+      )
+      const from = Date.parse(d.from?.replace(' ', 'T') + 'Z')
+      if (
+        d.id !== row.id ||
+        d.task !== row.task ||
+        d.status !== 'dispatched' ||
+        !sidPattern.test(d.sid) ||
+        !sidPattern.test(d.parent) ||
+        !Number.isSafeInteger(from)
+      )
+        throw Error('unverified dispatch')
+      link = { parent: d.parent, sid: d.sid, workspace: row.workspace, from, dispatch: row.id }
+      if (dispatchCache.size >= 128) dispatchCache.clear()
+      dispatchCache.set(key, link)
+    }
+    if (link.workspace !== row.workspace) throw Error('workspace changed')
+    result.push(link)
+  }
+  return result
+}
+let discovering: Promise<boolean> | undefined
+export function discoverLocal() {
+  if (discovering) return discovering
+  discovering = bindings('local')
+    .then((next) => {
+      // Keep the identity available for a final journal read after settlement.
+      const previous = localBindings
+      const all = [
+        ...next,
+        ...previous
+          .filter((p) => !next.some((n) => n.sid === p.sid))
+          .map((p) => ({ ...p, until: p.until ?? Date.now() }))
+      ].slice(0, 48)
+      localBindings = all
+      return JSON.stringify(previous) !== JSON.stringify(all)
+    })
+    .finally(() => {
+      discovering = undefined
+    })
+  return discovering
+}
+// Match the full dispatch chain by host and BOTH session ids. A workspace,
+// display name, close timestamps or a live terminal alone never prove ownership.
+export function attachWorkers(data: Page, host: string, links: Binding[]) {
+  const candidates = data.outside?.filter((a) => a.host === host && sessionFromPane(a.pane) === a.sid) ?? []
+  const rows = data.rows.filter((r) => r.host === host && r.bot && !r.group)
+  const used = new Set<string>()
+  for (const a of candidates) {
+    if (rows.some((r) => r.agents.some((v) => v.sid === a.sid))) continue
+    const owners = links.filter((x) => x.sid === a.sid && x.workspace === a.workspace)
+    if (owners.length !== 1) continue
+    const link = owners[0]
+    if (a.at && a.at < link.from) continue
+    let id = link.parent
+    const visited = new Set([a.sid])
+    while (!visited.has(id)) {
+      visited.add(id)
+      const ancestors = links.filter((x) => x.sid === id)
+      if (ancestors.length !== 1) break
+      id = ancestors[0].parent
+    }
+    const matches = rows.filter((r) => r.agents.some((v) => v.sid === id && !v.parent))
+    if (matches.length !== 1 || id === a.sid) continue
+    matches[0].agents.push({
+      sid: a.sid,
+      pane: a.pane,
+      agent: a.agent,
+      state: a.state,
+      at: a.at,
+      outcome: a.outcome,
+      childWorking: a.childWorking,
+      parent: id
+    })
+    used.add(a.sid)
+  }
+  return used
+}
+async function resolveOutside(data: Page) {
+  const outside = data.outside ?? []
+  for (const host of data.hosts.filter((h) => h !== 'local')) {
+    const candidates = outside.filter((a) => a.host === host)
+    const active = candidates.filter((a) => a.state !== 'done')
+    const previous = peerBindings.get(host) ?? []
+    let links: Binding[] = []
+    const signature = JSON.stringify(active.map((a) => [a.sid, a.workspace, a.at]).sort())
+    const checked = checkedBindings.get(host)
+    if (active.length) {
+      if (
+        checked &&
+        signature === checked.signature &&
+        Date.now() >= checked.at &&
+        Date.now() - checked.at < (previous.length ? 210_000 : 30_000)
+      )
+        links = previous
+      else
+        try {
+          links = await bindings(host)
+          checkedBindings.set(host, { signature, at: Date.now() })
+        } catch {
+          data.ownershipIncomplete = true
+          checkedBindings.delete(host)
+        }
+    } else checkedBindings.delete(host)
+    if (!data.ownershipIncomplete) peerBindings.set(host, links)
+    // A final, exactly linked agent timestamp can outlive the worker's resource.
+    const ended = previous.filter(
+      (x) =>
+        candidates.some((a) => a.sid === x.sid && a.state === 'done') && !links.some((n) => n.sid === x.sid)
+    )
+    attachWorkers(data, host, [...links, ...ended])
+    outsideSeen.set(host, new Set(active.map((a) => a.sid)))
+  }
+  delete data.outside
+}
+export const knownOutside = (host: string, sid: string) => !!outsideSeen.get(host)?.has(sid)
+const optional = async <T>(p: Promise<T>) => p.catch(() => null)
+export const journalFile = join(root, 'agent-session-domain.db')
+export function localReader() {
+  let lastNames = 0,
+    lastRead = 0,
+    full = 0
+  let names: Roster[] | null = null,
+    members: Member[] | null = null
+  return async (force = false): Promise<Inputs> => {
+    const now = Date.now()
+    const refresh = force || !names || !members || now - lastNames >= 60_000 || now < lastNames
+    if (refresh) {
+      ;[names, members] = await Promise.all([optional(roster()), optional(groups())])
+      lastNames = now
+    }
+    // Always include unfinished turns. Replay the last minute on incremental reads,
+    // periodically recheck older corrections, and reconcile all on wake or startup.
+    const all = refresh || now - full >= 300_000 || now - lastRead > 60_000 || now < lastRead
+    const history = names ? await optional(turns(names, all ? 0 : lastRead - 60_000)) : null
+    if (history) {
+      lastRead = now
+      if (all) full = now
+    }
+    return { roster: names, members, turns: history, page: null }
+  }
+}
+
+export async function collect(): Promise<Inputs> {
+  const list = optional(roster())
+  const [bots, members, history, snapshot] = await Promise.all([
+    list,
+    optional(groups()),
+    list.then((b) => (b ? optional(turns(b)) : null)),
+    optional(page())
+  ])
+  return { roster: bots, members, turns: history, page: snapshot }
+}
+export const key = (host: string, id: string) => host + '/' + id
+const sidPattern = /^(?:bot-group-member-)?[0-9a-f-]{36}$/i
+const outcomes = new Set(['success', 'failure', 'cancellation', 'superseded', 'interruption', 'unconfirmed'])
+export const outcome = (value: string) => (outcomes.has(value) ? value : '')
+export const sessionFromPane = (pane: string) => {
+  const id = /^structured-agent-session-([^:]+):[^:]+$/.exec(pane)?.[1] || ''
+  return sidPattern.test(id) ? id : ''
+}
+
+export function assemble(input: Inputs, now: number): Sample {
+  const { page, roster, members, turns } = input
+  const warnings: string[] = []
+  const hosts = new Set(page?.hosts ?? [])
+  const rows = page?.rows ?? []
+  const bots: Bot[] = [],
+    groups: Group[] = []
+  const liveOnly: import('./model.ts').Identity[] = []
+  const signals: Signal[] = [],
+    history: Sample['turns'] = []
+  if (!page || !hosts.size) warnings.push('主机状态不可用')
+  if (page?.partial) warnings.push('工作区列表已截断')
+  if (page?.ownershipIncomplete) warnings.push('子会话归属待核实')
+  if (page?.omitted?.length) warnings.push(page.omitted.length + ' 台主机未覆盖')
+  if (!roster) warnings.push('本机 Bot 名册不可用')
+  if (!members) warnings.push('本机群名册不可用')
+  if (!turns) warnings.push('本机轮次时间不可用')
+  const covered = (host: string) => hosts.has(host) && !page?.omitted?.includes(host) && !page?.partial
+  const local = (id: string) => key('local', id)
+  for (const r of roster ?? []) {
+    bots.push({
+      id: local(r.id),
+      workspace: r.workspace,
+      name: r.name,
+      agent: r.agent,
+      host: 'local',
+      ok:
+        covered('local') && !!turns && rows.some((w) => w.host === 'local' && w.home && w.id === r.workspace)
+    })
+  }
+  const membership = new Map<string, { bot: string; group: string }>()
+  for (const m of members ?? []) {
+    const id = local(m.gid)
+    let group = groups.find((g) => g.id === id)
+    if (!group) {
+      group = { id, name: m.name, host: 'local', members: [], complete: !!roster && !m.foreignCount }
+      groups.push(group)
+    }
+    if (!m.sid) continue
+    if (!m.former) {
+      if (!bots.some((b) => b.id === local(m.bot))) group.complete = false
+      else if (!group.members.includes(local(m.bot))) group.members.push(local(m.bot))
+    }
+    membership.set(m.sid, { bot: m.former ? '' : local(m.bot), group: id })
+  }
+  for (const r of rows) {
+    if (r.group) {
+      if (r.host !== 'local')
+        groups.push({ id: key(r.host, r.id), name: r.group, host: r.host, members: [], complete: false })
+    } else if (r.home && r.bot && r.host !== 'local') {
+      bots.push({
+        id: key(r.host, r.id),
+        name: r.bot,
+        workspace: r.id,
+        host: r.host,
+        agent: r.agents[0]?.agent || '',
+        ok: covered(r.host)
+      })
+    }
+  }
+  function identify(bot: Bot, sid: string) {
+    const link = bot.host === 'local' ? membership.get(sid) : undefined
+    // Never infer a group from a shared member, a directory, or the number of groups.
+    return {
+      sid,
+      bot: bot.id,
+      group:
+        link && (!link.bot || link.bot === bot.id)
+          ? link.group
+          : sid.startsWith('bot-group-member-')
+            ? '?'
+            : ''
+    }
+  }
+  for (const row of rows) {
+    if (row.group || !hosts.has(row.host)) continue
+    if (row.host === 'local' && !roster) continue
+    const matches = bots.filter(
+      (b) => b.host === row.host && (row.home ? b.workspace === row.id : b.name === row.bot)
+    )
+    if (matches.length !== 1) {
+      if (row.agents.length) warnings.push('Bot 归属待核实')
+      continue
+    }
+    const bot = matches[0]
+    for (const a of row.agents) {
+      if (!a.sid || a.sid !== sessionFromPane(a.pane)) {
+        bot.ok = false
+        continue
+      }
+      const id = identify(bot, a.parent || a.sid)
+      if (a.parent) {
+        id.sid = a.sid
+        Object.assign(id, { worker: true })
+      }
+      if (a.childWorking && a.state !== 'working' && covered(bot.host)) liveOnly.push({ ...id, worker: true })
+      if (a.state === 'done' && a.outcome === 'unconfirmed') {
+        bot.ok = false
+        warnings.push('部分会话结束待核实')
+        continue
+      }
+      if (!['working', 'waiting', 'blocked', 'done'].includes(a.state) || !validTime(a.at, now)) {
+        bot.ok = false
+        if (
+          a.state === 'working' &&
+          covered(bot.host) &&
+          row.agents.filter((v) => v.sid === a.sid).length === 1
+        )
+          liveOnly.push(id)
+        warnings.push('部分会话状态或时间不完整')
+        continue
+      }
+      signals.push({ ...id, state: a.state, at: a.at, outcome: outcome(a.outcome) })
+    }
+  }
+  for (const t of turns ?? []) {
+    const bot = bots.find((b) => b.host === 'local' && b.workspace === t.workspace)
+    if (!bot || !sidPattern.test(t.sid)) continue
+    const id = identify(bot, t.sid)
+    if (
+      t.result !== 'unconfirmed' &&
+      ['completed', 'interrupted', 'failed', 'cancelled'].includes(t.phase) &&
+      validTime(t.end, now)
+    ) {
+      const result =
+        outcome(t.result) ||
+        (t.phase === 'interrupted' ? 'interruption' : t.phase === 'failed' ? 'failure' : 'done')
+      if (validTime(t.start, t.end)) history.push({ ...id, start: t.start, end: t.end, result })
+      if (
+        t.last === 'settled' &&
+        t.at === t.end &&
+        !signals.some((p) => p.bot === id.bot && p.sid === id.sid && p.at >= t.end)
+      ) {
+        signals.push({ ...id, at: t.end, state: 'done', outcome: result })
+      }
+    } else if (
+      t.phase === 'running' &&
+      t.last === 'open' &&
+      !signals.some((p) => p.sid === t.sid && p.bot === bot.id)
+    ) {
+      // A stale open DB record cannot prove a running, blocked or sleeping chat.
+      bot.ok = false
+    }
+  }
+  return {
+    bots,
+    groups,
+    signals,
+    liveOnly,
+    turns: history,
+    warnings: [...new Set(warnings)],
+    complete:
+      !!roster &&
+      !!members &&
+      !!turns &&
+      !!page &&
+      !page.partial &&
+      !!hosts.size &&
+      page.omitted?.length === 0
+  }
+}
+
+// The documented environment selector accepts the UUID from runtime:<uuid>.
+// The list is a change detector only: updatedAt isn't a turn start or a finish.
+// Keep the CLI response in a pipe and project just the ownership/status fields.
+export type Pulse = { sid: string; workspace: string; state: string; updated: number }[]
+export async function peerPulse(host: string): Promise<Pulse> {
+  if (!/^runtime:[a-f0-9-]{36}$/i.test(host)) throw new Error('unsupported host')
+  const filter = String.raw`
+    select(.ok==true) | .result |
+    select(.truncated==false and (.hostScope.hostIds==["local"]) and (.agents|type=="array")) |
+    [.agents[] | select(.kind=="chat" and .hostId=="local") |
+      {sid:.orcaSessionId,workspace:.worktreeId,state:.state,updated:.updatedAt,
+       pane:(.paneKey|strings)}]`
+  const rows = await select<(Pulse[number] & { pane: string })[]>('/bin/bash', [
+    '--noprofile',
+    '--norc',
+    '-o',
+    'pipefail',
+    '-c',
+    '"$1" agent list --environment "$3" --json 2>/dev/null | "$2" -ce "$4"',
+    'attendance',
+    orcaPaths().cli,
+    jqPath(),
+    host.slice('runtime:'.length),
+    filter
+  ])
+  if (!Array.isArray(rows) || rows.some((x) => !x.sid || sessionFromPane(x.pane) !== x.sid))
+    throw new Error('incomplete list')
+  return rows.map(({ sid, workspace, state, updated }) => ({ sid, workspace, state, updated }))
+}

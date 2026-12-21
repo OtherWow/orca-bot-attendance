@@ -1,0 +1,405 @@
+// All instants are Unix milliseconds. A missing endpoint never becomes the sample time.
+export const GAP = 32_000
+// The original threshold only applies to legacy observations. Native turns survive
+// a quiet event stream and are checked against the journal, independently of peers.
+export const LOCAL_TTL = 90_000
+export const PEER_TTL = 155_000
+export const PEER_OFFLINE_TTL = 10 * 60_000
+export const RETENTION = 30 * 86400_000
+export type Bot = { id: string; host: string; name: string; workspace: string; agent: string; ok: boolean }
+export type Group = { id: string; name: string; host: string; members: string[]; complete: boolean }
+export type State = 'working' | 'done' | 'waiting' | 'blocked'
+export type Point = { state: State; at: number; outcome: string }
+export type Identity = { worker?: boolean; bot: string; sid: string; group: string }
+export type Signal = Identity & Point
+export type Interval = [number, number]
+export type Evidence = {
+  uid?: string
+  gaps?: Interval[]
+  waits?: Interval[]
+  retries?: number
+}
+export type Session = Signal &
+  Evidence & {
+    nativeStart?: number
+    requested?: number
+    pendingDB?: boolean
+    evidenceAt?: number
+    seen: number
+    lost: boolean
+    since: number
+    recheck?: boolean
+    absent?: boolean
+  }
+export type Span = Identity &
+  Evidence & { start: number; end: number; until: number; result: string; resume?: number }
+export type Turn = Identity & { start: number; end: number; result: string }
+export type Sample = {
+  bots: Bot[]
+  groups: Group[]
+  liveOnly?: Identity[]
+  signals: Signal[]
+  turns: Turn[]
+  warnings: string[]
+  complete: boolean
+}
+export type Book = {
+  v: 1
+  native?: boolean
+  localAt?: number
+  remoteAt?: number
+  peerSeenAt?: Record<string, number>
+  peerPending?: boolean
+  remotePageAt?: number
+  liveOnly?: (Identity & { seen: number })[]
+  dispatchIssue?: boolean
+  localWarnings?: string[]
+  remoteWarnings?: string[]
+  bots: Bot[]
+  groups: Group[]
+  sessions: Session[]
+  history: Span[]
+  pauses?: Span[]
+  at: number
+  warnings: string[]
+}
+export const empty = (): Book => ({
+  v: 1,
+  bots: [],
+  groups: [],
+  sessions: [],
+  history: [],
+  at: 0,
+  warnings: []
+})
+export const same = (a: Identity, b: Identity) => a.bot === b.bot && a.sid === b.sid
+export const isWait = (s: string) => s === 'waiting' || s === 'blocked'
+export const validTime = (n: number, now: number) => Number.isSafeInteger(n) && n > 0 && n <= now
+export const origin = ({ bot, sid, group, worker }: Identity) => ({
+  bot,
+  sid,
+  group,
+  ...(worker ? { worker: true } : {})
+})
+const priority = { working: 0, waiting: 1, blocked: 1, done: 2 }
+export const ttl = (b: Book, bot: string) =>
+  !b.native ? GAP : bot.startsWith('local/') ? LOCAL_TTL : PEER_TTL
+export function observe(book: Book, p: Signal, now: number) {
+  if (!validTime(p.at, now) || !Object.hasOwn(priority, p.state)) return false
+  if (p.state === 'done' && p.outcome === 'unconfirmed') return false
+  const old = book.sessions.find((x) => same(x, p))
+  if (old) {
+    if (p.at < old.at || now < old.seen) return false
+    if (p.group === '?' && old.group) p = { ...p, group: old.group }
+    if (old.group === '?' && p.group !== '?') {
+      old.group = p.group
+      for (const h of book.history) if (same(h, p) && h.group === '?') h.group = p.group
+    }
+    if (old.group !== p.group) return false
+    const repeat = old.at === p.at && old.state === p.state
+    if (old.at === p.at && !repeat && priority[p.state] <= priority[old.state]) return false
+    const gap = old.lost || now - old.seen > ttl(book, old.bot)
+    if (repeat && (!gap || p.state === 'done')) {
+      old.seen = now
+      old.lost = false
+      return true
+    }
+    if (isWait(old.state)) {
+      const end = !gap && p.at >= old.since ? p.at : 0
+      const pauses = book.pauses ?? (book.pauses = [])
+      pauses.push({
+        ...origin(old),
+        start: old.at === old.since ? old.at : 0,
+        resume: old.since,
+        end,
+        until: end || old.seen,
+        result: old.state
+      })
+    }
+    if (old.state === 'working') {
+      // Missing observations freeze at the last confirmed instant. Never synthesize a checkout.
+      const close = p.state !== 'working' && !gap && p.at >= old.since
+      const end = close ? p.at : 0
+      book.history.push({
+        ...origin(old),
+        start: old.since === old.at ? old.at : 0,
+        end,
+        until: end || old.seen,
+        result: close ? (p.state === 'done' ? p.outcome || 'done' : p.state) : 'lost',
+        ...(old.since !== old.at ? { resume: old.since } : {})
+      })
+    }
+    Object.assign(old, p, { seen: now, lost: false, since: repeat ? now : p.at })
+  } else {
+    if (isWait(p.state))
+      book.history.push({ ...origin(p), start: 0, end: p.at, until: p.at, result: p.state })
+    book.sessions.push({ ...p, seen: now, lost: false, since: p.at })
+  }
+  return true
+}
+
+// A native completed turn can recover a short chat fully missed between polls.
+// Preserve observed pauses and unobserved gaps instead of filling them from a wall-clock turn.
+function reconcile(book: Book, t: Turn, now: number) {
+  if (!validTime(t.end, now) || !validTime(t.start, t.end) || t.start === t.end) return
+  const existing = book.history.filter((h) => same(h, t))
+  if (t.group !== '?') for (const h of existing) if (h.group === '?') h.group = t.group
+  if (
+    existing.some(
+      (h) =>
+        h.end === t.end ||
+        ((isWait(h.result) || h.result === 'lost') &&
+          h.until > t.start &&
+          (h.start || h.resume || h.until) < t.end)
+    )
+  )
+    return
+  if (book.pauses?.some((h) => same(h, t) && h.until > t.start && (h.start || h.resume || h.until) < t.end))
+    return
+  const s = book.sessions.find((x) => same(x, t))
+  if (s && ((isWait(s.state) && s.at >= t.start && s.at < t.end) || (s.state === 'working' && s.at < t.end)))
+    return
+  book.history.push({ ...t, until: t.end })
+}
+
+export function apply(book: Book, data: Sample, now: number) {
+  if (now < book.at) return
+  const missing = book.bots.filter((b) => !data.bots.some((n) => n.id === b.id))
+  const keep = (host: string) => !data.complete || !data.bots.some((b) => b.host === host)
+  book.bots = [
+    ...data.bots,
+    ...missing
+      .filter((b) => keep(b.host) || book.sessions.some((s) => s.bot === b.id && s.state !== 'done'))
+      .map((b) => ({ ...b, ok: false }))
+  ]
+  book.groups = [
+    ...data.groups,
+    ...book.groups
+      .filter((g) => keep(g.host) && !data.groups.some((n) => n.id === g.id))
+      .map((g) => ({ ...g, complete: false }))
+  ]
+  const found = new Set<Session>()
+  for (const p of data.signals) {
+    const prev = book.sessions.find((s) => same(s, p))
+    if (observe(book, p, now)) found.add(prev ?? book.sessions[book.sessions.length - 1])
+    else if (prev && prev.at >= p.at && !prev.lost && now - prev.seen <= ttl(book, prev.bot)) found.add(prev)
+  }
+  for (const s of book.sessions) {
+    if (!found.has(s) && s.state !== 'done') s.lost = true
+  }
+  for (const t of data.turns) reconcile(book, t, now)
+  const cutoff = now - RETENTION
+  book.sessions = book.sessions.filter((s) => s.at > cutoff || s.seen > cutoff)
+  book.history = book.history
+    .filter((h) => h.until > cutoff)
+    .sort((a, b) => b.until - a.until)
+    .slice(0, 1800)
+  if (book.pauses) book.pauses = book.pauses.filter((h) => h.until > cutoff).slice(-600)
+  book.at = now
+  book.warnings = data.warnings.slice()
+  if (book.history.length === 1800) book.warnings.push('仅保留最近 1,800 条记录')
+}
+
+export function counted(s: Span): Interval[] {
+  const ranges: Interval[] = []
+  let through = s.start || s.resume || 0
+  if (!through || through >= s.until) return ranges
+  for (const [l, r] of [...(s.gaps ?? []), ...(s.waits ?? [])].sort((a, b) => a[0] - b[0])) {
+    if (l >= r || r <= through) continue
+    if (l > through) ranges.push([through, Math.min(l, s.until)])
+    through = Math.max(r, through)
+    if (through >= s.until) return ranges
+  }
+  if (through < s.until) ranges.push([through, s.until])
+  return ranges
+}
+export function total(spans: Span[], from: number, to: number) {
+  let sum = 0,
+    through = from
+  const ranges = spans.flatMap(counted)
+  for (const [l, r] of ranges.sort((a, b) => a[0] - b[0])) {
+    const end = Math.min(to, r)
+    sum += Math.max(0, end - Math.max(through, l))
+    through = Math.max(through, end)
+  }
+  return sum
+}
+// Orca hosts and viewer may have different time zones. Today's boundary is UTC+08.
+export const HOUR = 3_600_000
+export const midnightBJ = (ms: number) => Math.floor((ms + 8 * HOUR) / (24 * HOUR)) * 24 * HOUR - 8 * HOUR
+export function describe(book: Book, bot: Bot, group: string, now: number) {
+  const scoped = (x: Identity) => x.bot === bot.id && (!group || x.group === group)
+  const sessions = book.sessions.filter((s) => s.bot === bot.id)
+  const alive = (s: Session) => !s.lost && s.seen <= now && now - s.seen <= ttl(book, bot.id)
+  const here = sessions.filter(scoped)
+  const timed = here.filter((s) => s.state === 'working' && alive(s))
+  const unclocked = (book.liveOnly ?? []).filter(
+    (s) => scoped(s) && now >= s.seen && now - s.seen <= 30_000 && !timed.some((t) => same(t, s))
+  )
+  const active: Identity[] = [...timed, ...unclocked]
+  const waiting = here.filter((s) => isWait(s.state) && alive(s))
+  const elsewhere = sessions.filter((s) => !scoped(s) && s.state === 'working' && alive(s))
+  const stamp = book.native ? (bot.host === 'local' ? book.localAt : book.remoteAt) : book.at
+  const unknown =
+    !bot.ok ||
+    !stamp ||
+    now - stamp > ttl(book, bot.id) ||
+    now < stamp ||
+    here.some((s) => s.state !== 'done' && !(s.lost && s.absent) && !alive(s))
+  const state = active.length ? 'working' : waiting.length ? 'waiting' : unknown ? 'unknown' : 'idle'
+  const spans = book.history.filter(scoped)
+  for (const s of here) {
+    if (s.nativeStart && s.state !== 'done') {
+      const until = alive(s) ? now : s.seen
+      const waits: Interval[] = [...(s.waits ?? [])]
+      if (isWait(s.state)) waits.push([s.at, until])
+      spans.push({
+        ...origin(s),
+        uid: s.uid,
+        start: s.nativeStart,
+        end: 0,
+        until,
+        gaps: s.gaps,
+        waits,
+        retries: s.retries,
+        result: !alive(s) ? 'lost' : isWait(s.state) ? 'suspended' : 'working'
+      })
+    } else if (s.state === 'working') {
+      spans.push({
+        ...origin(s),
+        start: s.since === s.at ? s.at : 0,
+        resume: s.since,
+        end: 0,
+        until: alive(s) ? now : s.seen,
+        result: alive(s) ? 'working' : 'lost'
+      })
+    } else if (
+      s.state === 'done' &&
+      s.at >= now - RETENTION &&
+      !spans.some((h) => same(h, s) && h.end === s.at)
+    ) {
+      // A terminal snapshot with no observed start has no billable duration.
+      spans.push({ ...origin(s), start: 0, end: s.at, until: s.at, result: s.outcome || 'done' })
+    }
+  }
+  spans.sort((a, b) => b.until - a.until)
+  const midnight = midnightBJ(now)
+  const pauses = (book.pauses ?? []).filter(scoped)
+  for (const s of here.filter((s) => isWait(s.state))) {
+    pauses.push({
+      ...origin(s),
+      start: s.at === s.since ? s.at : 0,
+      resume: s.since,
+      end: 0,
+      until: alive(s) ? now : s.seen,
+      result: s.state
+    })
+  }
+  return {
+    bot,
+    state,
+    unknown,
+    active,
+    timed,
+    unclocked,
+    waiting,
+    elsewhere,
+    spans,
+    pauses,
+    elapsed: total(
+      spans.filter((h) => h.result === 'working'),
+      0,
+      now
+    ),
+    today: total(spans, midnight, now)
+  }
+}
+export type Row = ReturnType<typeof describe>
+
+// Both surfaces report the same lower bound. Never infer zero work from
+// unverified sessions or from a newer sample of the other machine.
+export function activity(
+  book: Book,
+  rows: Row[],
+  now: number,
+  extras: { failed?: boolean; partial?: boolean; pending?: boolean; host?: string } = {}
+) {
+  const active = rows.filter((r) => r.active.length > 0).length
+  const waiting = rows.filter((r) => r.waiting.length > 0).length
+  const unverified = rows.filter((r) => r.unknown).length
+  const local = !extras.host || extras.host === 'local'
+  const remote = extras.host
+    ? !local
+    : extras.pending || book.bots.some((b) => b.host !== 'local') || !!book.remoteWarnings?.length
+  const outdated = (at: number | undefined, ttl: number) => !at || now < at || now - at > ttl
+  const stale =
+    book.native &&
+    ((local && (outdated(book.localAt, LOCAL_TTL) || !!book.localWarnings?.length || !!book.dispatchIssue)) ||
+      (remote && (outdated(book.remoteAt, 30_000) || !!book.remoteWarnings?.length)))
+  const pending = !book.at || !!(remote && extras.pending)
+  const partial = !!(
+    unverified ||
+    stale ||
+    extras.failed ||
+    extras.partial ||
+    (!book.native && book.warnings.length)
+  )
+  const uncertain = partial || pending
+  const state = pending ? '同步中' : '待核实'
+  const label = active || !uncertain ? '进行中 ' + (uncertain ? '≥' : '') + active : state
+  const short = active || !uncertain ? (uncertain ? '≥' : '') + active + ' 进行中' : state
+  return { active, waiting, unverified, uncertain, label, short }
+}
+
+export function hostName(host: string) {
+  return host === 'local' ? '本机' : '配对 · ' + host.replace(/^runtime:/, '').slice(0, 8)
+}
+const peerStamp = (book: Book, host: string) => book.peerSeenAt?.[host] ?? book.remoteAt ?? 0
+function longOffline(book: Book, host: string, now: number, pending: boolean) {
+  const seen = peerStamp(book, host)
+  if (seen > 0 ? now < seen || now - seen <= PEER_OFFLINE_TTL : pending) return false
+  if (book.bots.some((b) => b.host === host && b.ok)) return false
+  const recent = (s: { bot: string; seen: number }, limit: number) =>
+    s.bot.startsWith(host + '/') && now >= s.seen && now - s.seen <= limit
+  return (
+    !book.sessions.some((s) => !s.lost && s.state !== 'done' && recent(s, PEER_TTL)) &&
+    !book.liveOnly?.some((s) => recent(s, 30_000))
+  )
+}
+
+// Only the status bar may omit dormant hosts. Keep the ledger intact for all panel views.
+export function statusBarSummary(
+  book: Book,
+  now: number,
+  options: { host?: string; pending?: boolean; failed?: boolean } = {}
+) {
+  const { host: selected = '', pending = !!book.peerPending, failed = false } = options
+  const peers = new Set([...book.bots, ...book.groups].map((b) => b.host))
+  const host = peers.has(selected) ? selected : ''
+  peers.delete('local')
+  const offline = new Set<string>()
+  if (!host && book.native === true && book.bots.some((b) => b.host === 'local')) {
+    for (const h of peers) if (longOffline(book, h, now, pending)) offline.add(h)
+  }
+  const bots = book.bots.filter((b) => (host ? b.host === host : !offline.has(b.host)))
+  const scope = host || (offline.size && offline.size === peers.size ? 'local' : '')
+  let view = book
+  if (scope !== 'local' && (host || offline.size)) {
+    const included = host ? [host] : [...peers].filter((h) => !offline.has(h))
+    // A missing peer prevents remoteAt advancing even for hosts covered by the latest page.
+    view = {
+      ...book,
+      bots,
+      remoteAt: Math.min(...included.map((h) => peerStamp(book, h))),
+      remoteWarnings:
+        offline.size || bots.some((b) => b.ok)
+          ? book.remoteWarnings?.filter((w) => w !== '配对主机未覆盖')
+          : book.remoteWarnings
+    }
+  }
+  const rows = bots.map((b) => describe(view, b, '', now))
+  const summary = activity(view, rows, now, { host: scope, failed, pending })
+  const warning =
+    summary.uncertain || (!scope && book.warnings.some((w) => !offline.size || w !== '配对主机未覆盖'))
+  return { ...summary, host, total: rows.length, offlineCount: offline.size, warning }
+}

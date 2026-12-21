@@ -1,0 +1,1326 @@
+import {
+  activity,
+  describe,
+  empty,
+  hostName,
+  LOCAL_TTL,
+  total,
+  type Book,
+  type Row,
+  type Span,
+  type Identity
+} from './model.ts'
+
+import {
+  layout,
+  cap,
+  contours,
+  fitPiece,
+  MERGE_GAP,
+  incomplete,
+  timeScale,
+  description,
+  dateBJ,
+  clock,
+  duration,
+  rolling,
+  timeAt,
+  probeTime,
+  type Period,
+  type RecordPart
+} from './timeline.ts'
+const icons: Record<string, string> = {
+  grid: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
+  list: 'M8 5h13M8 12h13M8 19h13M3 5h.4M3 12h.4M3 19h.4',
+  bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
+  search: 'M17 17l5 5M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
+  down: 'M7 10l5 5 5-5',
+  undo: 'M4 5v5h5 M4 10a8 8 0 1 1 2 8',
+  next: 'M9 6l6 6-6 6',
+  close: 'M6 6l12 12M18 6L6 18'
+}
+const icon = (name: string) => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[name]}"/></svg>`
+const esc = (s: string) =>
+  s
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;')
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
+const search = $<HTMLInputElement>('search'),
+  group = $<HTMLSelectElement>('group'),
+  host = $<HTMLSelectElement>('host'),
+  sort = $<HTMLSelectElement>('sort')
+const drawer = document.querySelector('dialog')!
+const views = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-view]'))
+const labels: Record<string, string> = {
+  all: '全部',
+  working: '进行中',
+  waiting: '受阻',
+  idle: '空闲',
+  unknown: '待核实'
+}
+const results: Record<string, string> = {
+  working: '进行中',
+  suspended: '受阻 · 已暂停计时',
+  paused: '受阻 · 不计时',
+  awaiting: '等待 · 不计时',
+  done: '已结束',
+  success: '已完成',
+  waiting: '等待输入',
+  blocked: '等待确认',
+  lost: '结束未确认',
+  failure: '失败',
+  interruption: '已中断',
+  cancellation: '已取消',
+  superseded: '已替换',
+  unconfirmed: '结果待核实'
+}
+let book: Book = empty(),
+  view = 'timeline',
+  range = 'day',
+  zoom = 1,
+  selected = '',
+  limit = 30,
+  failed = false
+let now = Date.now(),
+  revision = 0
+const day = (n: number) => dateBJ(n).slice(5).replace('-', '/')
+const state = $<HTMLSelectElement>('state')
+const chart = $('chart'),
+  viewport = $('viewport')
+let visibleRows: Row[] = []
+let previousScope = ''
+let reviewing = false
+let partialRecords: { row: Row; part: RecordPart }[] = []
+function review() {
+  const entries = partialRecords.slice(0, limit)
+  const left = partialRecords.length - entries.length
+  const html =
+    '<p class="sub">当前范围 ' +
+    partialRecords.length +
+    ' 条 · 仅确认结束的记录不计时</p>' +
+    entries
+      .map(
+        ({ row, part }) =>
+          '<h3>' +
+          esc(row.bot.name) +
+          ' <small>· ' +
+          esc(hostName(row.bot.host)) +
+          '</small></h3>' +
+          event(part.span)
+      )
+      .join('') +
+    (left > 0 ? '<button id="more">查看更多 · 还有 ' + left + ' 条</button>' : '')
+  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+}
+function openDrawer(title: string) {
+  clearProbe()
+  $('drawer-title').textContent = title
+  drawer.setAttribute('aria-label', title)
+  drawer.showModal()
+  drawer.scrollTop = 0
+}
+$('incomplete').onclick = () => {
+  dismiss()
+  reviewing = true
+  limit = 60
+  review()
+  openDrawer('记录不完整')
+}
+function source(g: string) {
+  if (!g) return '单独会话'
+  return book.groups.find((x) => x.id === g)?.name || '群组待核实'
+}
+function tag(g: string, mode = '') {
+  return `<span class="tag ${g ? '' : 'single'} ${mode}" title="${esc(source(g))}">${esc(source(g))}</span>`
+}
+function identity(r: Row) {
+  const { name, host, agent } = r.bot
+  const kind =
+    agent === 'antigravity' ? 'AGY' : agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent
+  const sub = hostName(host) + (kind ? ' · ' + kind : '')
+  return `<div class="identity"><i class="avatar ${['codex', 'claude'].includes(agent) ? agent : ''}">${icon('bot')}</i><div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
+}
+function status(r: Row) {
+  const label =
+    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked') ? '等待确认' : labels[r.state]
+  return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + r.active.length : ''}</span>`
+}
+function sources(r: Row) {
+  const live: Identity[] = [...r.active, ...r.waiting]
+  const last = r.spans[0]
+  const groups = [...new Set(live.map((s) => s.group))]
+  const tags =
+    groups
+      .slice(0, 2)
+      .map((g) => tag(g))
+      .join('') + (groups.length > 2 ? '<small>+' + (groups.length - 2) + '</small>' : '')
+  const other = r.elsewhere.length
+    ? `<span class="tag other" title="${esc(r.elsewhere.map((s) => source(s.group)).join('、'))}">其他来源进行中</span>`
+    : ''
+  const past = last
+    ? tag(last.group, 'past') + '<small>' + (last.result === 'lost' ? '结束未确认' : '上次') + '</small>'
+    : '<small>暂无记录</small>'
+  return `<span class="source">${tags || other ? '' : past}${tags}${other}${r.active.length && r.waiting.length ? '<small class="warn">另有等待</small>' : ''}</span>`
+}
+function timeCell(t: number, finish = false) {
+  const label = finish ? '结束' : '开始'
+  const stamp = t ? day(t) + ' ' + clock(t) : '未确认'
+  return `<span class="time ${finish ? 'finish' : ''}" title="${stamp}"><span class="field">${label}</span><time>${t ? clock(t) : '—'}</time>${t && day(t) !== day(now) ? '<span class="sub">' + day(t) + '</span>' : ''}</span>`
+}
+function row(r: Row, max: number) {
+  const s = r.spans[0]
+  const start = r.timed.length
+    ? Math.min(...r.timed.map((x) => x.nativeStart || x.at))
+    : r.active.length
+      ? 0
+      : s?.start
+  const n = (r.today / max) * 100
+  return `<button class="item columns" data-bot="${esc(r.bot.id)}" aria-label="查看 ${esc(r.bot.name)} 详情">
+    ${identity(r)}${status(r)}${sources(r)}${timeCell(start)}${timeCell(r.active.length ? 0 : s?.end, true)}
+    <span class="elapsed"><span class="field">进行中</span><time class="${r.active.length ? 'ok' : 'idle'}">${r.timed.length ? duration(r.elapsed) : '—'}</time></span>
+    <span class="hours"><span class="field">今日</span>${duration(r.today)}<div class="bar" title="相对当前列表最长时长"><b style="width:${n}%"></b></div></span>
+    <i class="chev">${icon('next')}</i></button>`
+}
+function event(s: Span) {
+  const when = (t: number) => (t ? day(t) + ' ' + clock(t) : '未确认')
+  const end =
+    s.result === 'suspended'
+      ? '受阻'
+      : s.result === 'working'
+        ? '进行中'
+        : !s.end && ['paused', 'awaiting'].includes(s.result)
+          ? '观测至 ' + when(s.until)
+          : when(s.end)
+  const partial = !s.start || (!s.end && s.result !== 'working' && s.result !== 'suspended')
+  const start = s.start || s.resume || 0
+  const len = start ? (partial ? '≥ ' : '') + duration(total([s], 0, s.until)) : '—'
+  return `<div class="event"><div class="event-top">${tag(s.group)}${s.worker ? '<small>子会话</small>' : ''}
+    <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${results[s.result] || '已结束'}</span><span class="mono">${len}</span></div>
+    <time>${when(s.start)} → ${end}</time>${s.resume && !s.start ? '<small>恢复观测于 ' + when(s.resume) + '</small>' : ''}
+    ${!start && s.end ? '<small>仅确认结束 · 未计时</small>' : ''}
+    ${s.gaps?.length ? '<small class="warn">记录不完整 · ' + s.gaps.length + ' 个缺口未计时</small><small>' + s.gaps.map(([a, z]) => clock(a) + '–' + clock(z)).join(' · ') + '</small>' : ''}
+    ${s.retries ? '<small>模型重试 ' + s.retries + ' 次</small>' : ''}
+    ${s.result === 'lost' ? '<small>最后确认于 ' + when(s.until) + '</small>' : ''}</div>`
+}
+function detail(r: Row) {
+  const g = group.value
+  const memberships = book.groups.filter((x) => x.members.includes(r.bot.id))
+  const focus = g ? '仅统计「' + esc(source(g)) + '」内的工作' : '全部来源'
+  const notes = r.waiting
+    .map(
+      (s) =>
+        '<p class="warn">' +
+        esc(source(s.group)) +
+        ' · ' +
+        results[s.state] +
+        '，自 ' +
+        clock(s.at) +
+        ' 起暂停计时</p>'
+    )
+    .join('')
+  const outside = r.elsewhere.map((s) => '<p>其他来源进行中 · ' + esc(source(s.group)) + '</p>').join('')
+  const records = [
+    ...r.spans,
+    ...r.pauses.map((p) => ({ ...p, result: p.result === 'blocked' ? 'paused' : 'awaiting' }))
+  ].sort((a, b) => b.until - a.until)
+  const remaining = records.length - limit
+  $('detail').innerHTML = `
+    <div class="summary">${identity(r)}${status(r)}</div>
+    <div class="caps"><small>所属群组</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? '无已知群组' : '成员名册未同步') + '</small>'}</div>
+    <div class="stats"><div><small>今日时长</small><time>${duration(r.today)}</time></div><div><small>进行中</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
+    <p class="sub">${focus} · 并发不重复计时</p>${notes}${outside}
+    ${r.unclocked.length ? '<p class="warn">已确认进行中，开始时间待核实，暂未计时。</p>' : ''}
+    ${r.unknown ? '<p class="warn">部分状态待核实，未确认的时段不累计。</p>' : ''}
+    <h3>工作记录 <small>· 近 30 天</small></h3>
+    ${records.slice(0, limit).map(event).join('') || '<div class="empty">暂无工作记录</div>'}
+    ${remaining > 0 ? '<button id="more">查看更多 · 还有 ' + remaining + ' 条</button>' : ''}`
+}
+type FilterPreference = { search: string; group: string; host: string; state: string; sort: string }
+const filterPreference = 'panel.filters'
+function defaultFilters(): FilterPreference {
+  return { search: '', group: '', host: '', state: 'all', sort: 'state' }
+}
+function normalizeFilters(raw: unknown): FilterPreference {
+  const next = defaultFilters()
+  if (!raw || typeof raw !== 'object' || Object.getPrototypeOf(raw) !== Object.prototype) return next
+  const value = raw as Record<string, unknown>
+  if (typeof value.search === 'string') next.search = value.search.slice(0, 200)
+  if (typeof value.group === 'string') next.group = value.group
+  if (typeof value.host === 'string') next.host = value.host
+  if (typeof value.state === 'string' && Object.hasOwn(labels, value.state)) next.state = value.state
+  if (typeof value.sort === 'string' && ['state', 'today', 'start', 'name'].includes(value.sort))
+    next.sort = value.sort
+  return next
+}
+function sameFilters(a: FilterPreference, b: FilterPreference) {
+  return (
+    a.search === b.search &&
+    a.group === b.group &&
+    a.host === b.host &&
+    a.state === b.state &&
+    a.sort === b.sort
+  )
+}
+let filters = defaultFilters()
+let composingSearch = false
+let filterRevision = 0
+let filterWrites = Promise.resolve()
+let pendingFilterWrite: FilterPreference | null = null
+let writingFilters = false
+function applyFilters(next: FilterPreference) {
+  filters = next
+  if (search.value !== next.search) search.value = next.search
+  if (state.value !== next.state) state.value = next.state
+  if (sort.value !== next.sort) sort.value = next.sort
+  dismiss()
+  render()
+}
+function saveFilters() {
+  if (!orca.storage) return
+  pendingFilterWrite = filters
+  if (writingFilters) return
+  writingFilters = true
+  filterWrites = filterWrites.then(async () => {
+    try {
+      while (pendingFilterWrite) {
+        const payload = pendingFilterWrite
+        pendingFilterWrite = null
+        await orca.storage.set(filterPreference, payload)
+      }
+    } catch {
+      // Ignore reads queued by an earlier write so this edit stays visible.
+      filterRevision++
+      pendingFilterWrite = null
+      toast('本次已切换，筛选未能保存')
+    } finally {
+      writingFilters = false
+    }
+  })
+}
+function updateFilters(next: FilterPreference) {
+  filterRevision++
+  applyFilters(normalizeFilters(next))
+  saveFilters()
+}
+function options(el: HTMLSelectElement, list: [string, string][], value = el.value) {
+  const items = [['', '全部'], ...list]
+  const html = items.map(([v, n]) => `<option value="${esc(v)}">${esc(n)}</option>`).join('')
+  if (el.dataset.items !== html) {
+    el.innerHTML = html
+    el.dataset.items = html
+  }
+  // A saved host or group may be absent until the peer snapshot arrives.
+  const next = items.some(([v]) => v === value) ? value : ''
+  if (el.value !== next) el.value = next
+  el.title = el.selectedOptions[0]?.text || ''
+  el.parentElement!.classList.toggle('selected', !!el.value)
+}
+function replace(id: string, html: string) {
+  const node = $(id)
+  if (node.innerHTML === html) return
+  const focus = document.activeElement as HTMLElement | null
+  const key = focus && node.contains(focus) ? focus.dataset.bot || focus.dataset.state : ''
+  node.innerHTML = html
+  if (key)
+    Array.from(node.querySelectorAll('button'))
+      .find((e) => (e.dataset.bot || e.dataset.state) === key)
+      ?.focus({ preventScroll: true })
+}
+function render() {
+  now = Date.now()
+  const hosts = [...new Set([...book.bots, ...book.groups].map((b) => b.host))]
+  options(
+    host,
+    hosts.map((h) => [h, hostName(h)]),
+    filters.host
+  )
+  options(
+    group,
+    book.groups
+      .filter((g) => !host.value || host.value === g.host)
+      .map((g) => [
+        g.id,
+        g.name + ' · ' + (g.complete ? g.members.length + ' 个 Bot' : hostName(g.host) + ' · 名册未同步')
+      ]),
+    filters.group
+  )
+  const scope = book.groups.find((g) => g.id === group.value)
+  const list = book.bots.filter(
+    (b) => (!host.value || b.host === host.value) && (!scope || scope.members.includes(b.id))
+  )
+  const q = search.value.toLowerCase().trim()
+  const items = list
+    .filter((b) =>
+      [
+        b.name,
+        b.agent,
+        hostName(b.host),
+        ...book.groups.filter((g) => g.members.includes(b.id)).map((g) => g.name)
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    )
+    .map((b) => describe(book, b, group.value, now))
+  const order = ['working', 'waiting', 'idle', 'unknown']
+  const shown = items.filter(
+    (r) =>
+      state.value === 'all' || (state.value === 'waiting' ? r.waiting.length > 0 : r.state === state.value)
+  )
+  shown.sort((a, b) => {
+    if (sort.value === 'name') return a.bot.name.localeCompare(b.bot.name, 'zh-CN')
+    if (sort.value === 'start') return (b.spans[0]?.start || 0) - (a.spans[0]?.start || 0)
+    return (
+      (sort.value === 'state' ? order.indexOf(a.state) - order.indexOf(b.state) : 0) ||
+      b.today - a.today ||
+      (b.spans[0]?.until || 0) - (a.spans[0]?.until || 0)
+    )
+  })
+  // Do not move a member under a pointer, pinned tip, keyboard focus, or
+  // a manually panned viewport when another Bot changes state mid-refresh.
+  const scopeKey = JSON.stringify([view, range, q, group.value, host.value, state.value, sort.value])
+  const browsing =
+    chart.matches(':hover') ||
+    chart.contains(document.activeElement) ||
+    pinned ||
+    viewport.scrollTop > 0 ||
+    (zoom > 1 && !!centeredView && Math.abs(centeredView.focus - 0.5) > 0.001)
+  if (view === 'timeline' && scopeKey === previousScope && browsing) {
+    const prior = new Map(visibleRows.map((r, i) => [r.bot.id, i]))
+    shown.sort((a, b) => (prior.get(a.bot.id) ?? Infinity) - (prior.get(b.bot.id) ?? Infinity))
+  }
+  previousScope = scopeKey
+  visibleRows = shown
+  const origin = scope?.host || host.value
+  const summary = activity(book, items, now, {
+    host: origin,
+    pending: book.peerPending,
+    failed,
+    partial: !!(scope && !scope.complete)
+  })
+  const blocked = summary.waiting
+  const selectedFilter = !!(q || scope || host.value || state.value !== 'all' || sort.value !== 'state')
+  $('filter').classList.toggle('selected', selectedFilter)
+  $('heading').textContent =
+    (scope?.name || (host.value ? hostName(host.value) : '全部 Bot')) + ' · 今日工作时段'
+  $('heading').title = $('heading').textContent || ''
+  $('day').textContent = dateBJ(now)
+  $('active').textContent = summary.label
+  $('active').classList.toggle('live', !summary.uncertain || summary.active > 0)
+  $('active').classList.toggle('unchecked', summary.uncertain && !summary.active)
+  $('active').title = summary.uncertain ? '仅统计已确认进行中的 Bot。尚有来源待核实。' : '按 Bot 去重'
+  $('blocked').textContent = '受阻 ' + (summary.uncertain && !blocked ? '—' : blocked)
+  $('blocked').classList.toggle('alert', blocked > 0)
+  const showPeer = origin
+    ? origin !== 'local'
+    : book.bots.some((b) => b.host !== 'local') || !!book.remoteWarnings?.length
+  const localStamp = book.native ? book.localAt : book.at
+  const peerStamp = book.native ? book.remoteAt : book.at
+  const peerOld =
+    !!showPeer && (!peerStamp || now - peerStamp > 30_000 || now < peerStamp || !!book.remoteWarnings?.length)
+  const localOld =
+    !!book.at &&
+    (!localStamp || now - localStamp > LOCAL_TTL || now < localStamp || !!book.localWarnings?.length)
+  $('localSync').hidden = !!origin && origin !== 'local'
+  $('peerSync').hidden = !showPeer
+  $('updated').textContent = localStamp ? clock(localStamp) : '—'
+  $('peerTime').textContent = book.peerPending ? '同步中' : peerStamp ? clock(peerStamp) : '待核实'
+  $('peerSync').classList.toggle('late', peerOld || failed)
+  $('localSync').classList.toggle('late', localOld || failed)
+  $('peerSync').title =
+    '上次完整核对配对端状态' + (peerStamp ? ' · ' + day(peerStamp) + ' ' + clock(peerStamp) : '尚未完成')
+  $('localSync').title =
+    '上次核对本机轮次' + (localStamp ? ' · ' + day(localStamp) + ' ' + clock(localStamp) : '尚未完成')
+  views.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === view)))
+  for (const b of ranges) b.setAttribute('aria-pressed', String(b.dataset.range === range))
+  const timeline = view === 'timeline'
+  viewport.hidden = $('tools').hidden = !timeline
+  $('list').hidden = timeline
+  const incomplete = scope && !scope.complete
+  const scopedWarnings = origin === 'local' ? book.localWarnings : book.remoteWarnings
+  const otherWarnings = origin === 'local' ? book.remoteWarnings : book.localWarnings
+  const info = book.warnings.filter(
+    (w) => !book.native || !origin || !otherWarnings?.includes(w) || scopedWarnings?.includes(w)
+  )
+  if (book.dispatchIssue && (!origin || origin === 'local')) info.push('本机子会话归属待核实')
+  if (failed) info.push('同步中断，显示上次记录')
+  else if (showPeer && peerOld && !book.peerPending && !book.remoteWarnings?.length)
+    info.push('配对端状态待核实')
+  if (!summary.active && summary.uncertain && summary.unverified && !info.length && !book.peerPending)
+    info.push(summary.unverified + ' 个 Bot 状态待核实')
+  if (incomplete) info.push(scope.name + ' · 群成员名册未同步，无法核实该群的全部成员与工作来源')
+  $('notice').textContent = info.join(' · ')
+  $('count').textContent =
+    incomplete && !list.length
+      ? '名册待核实'
+      : (shown.length === list.length ? shown.length : shown.length + ' / ' + list.length) + ' 个 Bot'
+  $('empty').hidden = shown.length > 0
+  if (!shown.length) {
+    $('empty').textContent =
+      incomplete && !list.length
+        ? '配对主机没有返回群成员名册。'
+        : !book.at && !failed
+          ? '正在同步 Bot 状态…'
+          : book.bots.length
+            ? '没有符合筛选条件的 Bot'
+            : '暂无可用的 Bot 状态'
+    if (incomplete && scope)
+      $('empty').append(
+        makeButton('查看该主机全部 Bot', () => {
+          updateFilters({ ...filters, host: scope.host, group: '', search: '', state: 'all' })
+        })
+      )
+  }
+  if (timeline) draw(shown)
+  else {
+    const max = Math.max(1, ...shown.map((r) => r.today))
+    replace('rows', shown.map((r) => row(r, max)).join(''))
+  }
+  if (reviewing) return
+  const current = book.bots.find((b) => b.id === selected)
+  if (current) detail(describe(book, current, group.value, now))
+  else if (drawer.open) drawer.close()
+}
+function makeButton(text: string, onclick: () => void) {
+  const b = document.createElement('button')
+  b.textContent = text
+  b.onclick = onclick
+  return b
+}
+const ranges = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-range]'))
+const merge = $('merge')
+const preference = 'timeline.mergeAdjacent'
+let mergeAdjacent = true
+function applyMerge(value: boolean) {
+  mergeAdjacent = value
+  merge.setAttribute('aria-checked', String(value))
+  dismiss()
+  if (view === 'timeline') draw(visibleRows)
+}
+let writes = Promise.resolve()
+let preferenceRevision = 0
+merge.onclick = () => {
+  const next = !mergeAdjacent
+  preferenceRevision++
+  applyMerge(next)
+  writes = writes
+    .then(() => orca.storage.set(preference, next))
+    .catch(() => toast('本次已切换，偏好未能保存'))
+}
+const tip = $('tip'),
+  allParts = $('allParts')
+let choices: string[] = []
+let hot = '',
+  pinned = false
+type PieceInfo = { part: RecordPart; start: number; end: number }
+type TargetInfo = PieceInfo & { name: string; host: string; cluster?: PieceInfo[] }
+let byKey = new Map<string, TargetInfo>()
+let overGap = false
+const MAX_TIP_PARTS = 6
+function tipClock(ms: number) {
+  return (dateBJ(ms) === dateBJ(now) ? '' : day(ms) + ' ') + clock(ms)
+}
+function tipPieceRange({ span, pause }: RecordPart, start: number, end: number) {
+  const from = !span.start && start === span.resume ? '恢复观测 ' : ''
+  const to =
+    span.end || end !== span.until
+      ? ''
+      : pause || span.result === 'working' || span.result === 'suspended'
+        ? '截至 '
+        : '最后确认 '
+  return from + tipClock(start) + ' → ' + to + tipClock(end)
+}
+function pieceLabel({ part }: PieceInfo, label = description(part).label) {
+  return source(part.span.group) + (part.span.worker ? ' · 子会话' : '') + ' · ' + label
+}
+function pieceDuration({ part, start, end }: PieceInfo, elapsed: string) {
+  const split = start !== (part.span.start || part.span.resume) || end !== part.span.until
+  const title = part.pause ? '暂停时长 ' : split ? '本段时长 ' : '时长 '
+  return title + (split ? duration(end - start) : elapsed) + (part.pause ? ' · 不计时' : '')
+}
+function sortedPieces(cluster: PieceInfo[]) {
+  return cluster.slice().sort((a, b) => a.start - b.start || b.end - a.end)
+}
+function showCluster({ name, cluster }: TargetInfo) {
+  if (!cluster) return
+  dismiss()
+  reviewing = true
+  const list = sortedPieces(cluster)
+  $('detail').innerHTML =
+    '<p class="sub">' +
+    list.length +
+    ' 段仅合并显示 · 间隔不计时 · 并发不重复计时</p>' +
+    list
+      .map(({ part, start, end }) => {
+        const d = description(part)
+        return (
+          '<div class="event"><div class="event-top">' +
+          tag(part.span.group) +
+          (part.span.worker ? '<small>子会话</small>' : '') +
+          '<span>' +
+          d.label +
+          '</span></div><time>' +
+          tipPieceRange(part, start, end) +
+          '</time><small>' +
+          (part.pause ? '受阻，不计时' : '本段 ' + duration(end - start)) +
+          (d.note ? ' · ' + d.note : '') +
+          '</small></div>'
+        )
+      })
+      .join('')
+  openDrawer(name + ' · 合并时段')
+}
+function dismiss() {
+  overGap = false
+  choices = []
+  hot = ''
+  pinned = false
+  tip.hidden = true
+  chart.querySelector('.picked')?.classList.remove('picked')
+}
+function tipRow({ part, start, end }: PieceInfo, label: string, current = false) {
+  const length = part.pause
+    ? '<span class="tip-len warn">受阻 · 不计时</span>'
+    : '<span class="tip-len mono">' + duration(end - start) + '</span>'
+  return `<div class="tip-part${current ? ' current' : ''}">
+    <time class="tip-time">${tipPieceRange(part, start, end)}</time>${length}
+    ${label ? '<span class="tip-meta">' + esc(label) + '</span>' : ''}</div>`
+}
+function clusterTip(data: TargetInfo, list: PieceInfo[]) {
+  const notes = new Set<string>()
+  const labels = list.map((piece) => {
+    const d = description(piece.part)
+    if (d.note) notes.add(d.note)
+    return pieceLabel(piece, d.label)
+  })
+  const shared = labels.every((label) => label === labels[0])
+  const summary = overGap ? '此处为间隔，未计时 · 邻近时段' : '仅合并显示 · 间隔不计时'
+  const count = list.length
+  const rows = list.slice(0, MAX_TIP_PARTS).map((piece, i) => {
+    const current =
+      !overGap && piece.part === data.part && piece.start === data.start && piece.end === data.end
+    return tipRow(piece, shared ? '' : labels[i], current)
+  })
+  let html = shared ? '<div>' + esc(labels[0]) + '</div>' : ''
+  html += `<div class="overlap">${summary}（共 ${count} 段）</div><div class="tip-parts">${rows.join('')}</div>`
+  if (notes.size) html += '<small>' + esc([...notes].join(' · ')) + '</small>'
+  if (count > MAX_TIP_PARTS) html += `<small>其余 ${count - MAX_TIP_PARTS} 段 · 点击后可查看全部</small>`
+  else if (!pinned) html += `<small>点击后可查看全部 ${count} 段</small>`
+  return html
+}
+function singleTip(data: TargetInfo) {
+  const { part, start, end } = data
+  const d = description(part)
+  return `<div>${esc(pieceLabel(data, d.label))}</div>
+    <time class="tip-time">${tipPieceRange(part, start, end)}</time>
+    <div>${pieceDuration(data, d.elapsed)}</div>
+    ${d.note ? '<small>' + esc(d.note) + '</small>' : ''}`
+}
+function showTip(button: HTMLElement) {
+  const key = button.dataset.key || ''
+  const data = byKey.get(key)
+  if (!data) return dismiss()
+  chart.querySelector('.picked')?.classList.remove('picked')
+  button.classList.add('picked')
+  hot = key
+  let html = `<strong>${esc(data.name)}</strong> · ${esc(data.host)}`
+  const cluster = data.cluster && data.cluster.length > 1 ? data.cluster : undefined
+  html += cluster ? clusterTip(data, sortedPieces(cluster)) : singleTip(data)
+  const selectedIndex = choices.indexOf(key)
+  if (choices.length > 1 && selectedIndex >= 0) {
+    html += `<div class="overlap">此处 ${selectedIndex + 1} / ${choices.length} · 再点切换</div>`
+    if (!cluster) {
+      for (const id of choices) {
+        const sibling = byKey.get(id)
+        if (sibling && id !== key) html += tipRow(sibling, pieceLabel(sibling))
+      }
+    }
+  }
+  allParts.hidden = !pinned || !cluster
+  if (pinned && cluster) {
+    allParts.textContent = '查看全部 ' + cluster.length + ' 段 ›'
+    allParts.onclick = () => showCluster(data)
+  }
+  $('tipText').innerHTML = html
+  tip.classList.toggle('pinned', pinned)
+  tip.hidden = false
+  tip.style.left = '0px'
+  tip.style.top = '0px'
+  const rect = button.getBoundingClientRect()
+  const width = tip.offsetWidth,
+    height = tip.offsetHeight
+  tip.style.left = Math.max(5, Math.min(innerWidth - width - 10, rect.x + rect.width / 2 - width / 2)) + 'px'
+  tip.style.top =
+    Math.max(5, rect.bottom + height + 12 > innerHeight ? rect.top - height - 6 : rect.bottom + 6) + 'px'
+}
+// Use the continuous, unrounded scale. Bars have display-only padding and
+// merged gaps, so neither their geometry nor the hit target can tell time.
+const probe = $('probe')
+const readout = probe.querySelector('time')!
+let pointer: { x: number; y: number } | undefined
+let displayPeriod: Period
+function clearProbe() {
+  pointer = undefined
+  probe.hidden = true
+  chart.style.removeProperty('--nudge')
+}
+function updateProbe() {
+  if (!pointer) return
+  const scale = chart.querySelector('.scale .rail')?.getBoundingClientRect()
+  const last = chart.querySelector('.track:last-child:not(.scale)')?.getBoundingClientRect()
+  if (!scale || !last || viewport.hidden || drawer.open) return clearProbe()
+  const { x, y } = pointer
+  const bounds = viewport.getBoundingClientRect()
+  const left = chart.querySelector('.scale .member')!.getBoundingClientRect().right
+  const right = Math.min(scale.right, bounds.left + viewport.clientWidth)
+  const bottom = Math.min(last.bottom, bounds.top + viewport.clientHeight)
+  if (x < left || x > right || y < scale.top || y >= bottom) return clearProbe()
+  // Only share the clock when the pointer lands on a physical pixel
+  // painted orange. Even one neighboring pixel uses the continuous axis.
+  const needle = chart.querySelector('.scale .needle')?.getBoundingClientRect()
+  const dpr = window.devicePixelRatio
+  const pixel = Math.floor(x * dpr)
+  const onNow = needle && pixel >= Math.round(needle.left * dpr) && pixel < Math.round(needle.right * dpr)
+  const at = onNow ? now : timeAt(displayPeriod, (x - scale.left) / scale.width)
+  const text = probeTime(at, now)
+  if (readout.textContent !== text) readout.textContent = text
+  probe.hidden = false
+  const width = readout.getBoundingClientRect().width
+  const marker = chart.querySelector<HTMLElement>('.marker:not([data-cropped])')?.getBoundingClientRect()
+  let start = Math.max(left, Math.min(x - width / 2, right - width))
+  let nudge = 0
+  if (marker) {
+    // Measure the original position, not the last pointer-induced offset.
+    // Move only the badge if we can make room on the pointer's side.
+    const origin = marker.left - (parseFloat(chart.style.getPropertyValue('--nudge')) || 0)
+    const before = origin - 5 - width
+    const after = origin + marker.width + 5
+    if (start < after && start > before) {
+      const roomLeft = before - left
+      const roomRight = right - after - width
+      const preferRight = x >= origin + marker.width / 2
+      const canShift = right - left >= width + marker.width + 5
+      const useRight = canShift
+        ? (preferRight && roomRight >= -width / 2) || roomLeft < -width / 2
+        : roomRight >= 0
+      nudge = canShift ? (useRight ? Math.min(0, roomRight) : Math.max(0, -roomLeft)) : 0
+      start = (useRight ? after : before) + nudge
+    }
+  }
+  chart.style.setProperty('--nudge', nudge + 'px')
+  readout.style.left = Math.max(bounds.left, start) + 'px'
+  probe.style.top = scale.top + 5 + 'px'
+  probe.style.height = Math.max(0, bottom - scale.top - 5) + 'px'
+  probe.style.setProperty('--x', pixel / dpr + 'px')
+  probe.toggleAttribute('data-now', !!onNow)
+}
+viewport.addEventListener('pointermove', (e) => {
+  if (e.pointerType !== 'mouse') return clearProbe()
+  pointer = { x: e.clientX, y: e.clientY }
+  updateProbe()
+})
+viewport.addEventListener('pointerleave', clearProbe)
+viewport.addEventListener('pointercancel', clearProbe)
+document.addEventListener('pointerdown', (e) => {
+  if (e.pointerType !== 'mouse') clearProbe()
+})
+window.addEventListener('blur', clearProbe)
+document.addEventListener('visibilitychange', clearProbe)
+
+// When a user pans a zoomed view, keep their chosen point on the scale.
+// Only a geometry change should move the scroller; ticks and refreshes
+// must not fight manual navigation.
+let centeredView:
+  | { width: number; visible: number; focus: number; applied: number; client: number }
+  | undefined
+// Measure text against the unobstructed viewport, keeping the tick and the
+// corresponding grid line in their true positions. Visibility retains size
+// for the next scroll event and does not move the ticks underneath.
+function clipLabels() {
+  if (zoom === 1) {
+    chart.querySelectorAll('[data-cropped]').forEach((el) => el.removeAttribute('data-cropped'))
+    return
+  }
+  const left = chart.querySelector('.scale .member')!.getBoundingClientRect().right
+  const right = viewport.getBoundingClientRect().left + viewport.clientWidth
+  const marker = chart.querySelector<HTMLElement>('.marker')
+  const needle = chart.querySelector('.scale .needle')?.getBoundingClientRect()
+  if (marker && needle) {
+    const x = needle.left + needle.width / 2
+    marker.toggleAttribute('data-cropped', x < left || x > right)
+    const center = Math.max(left + 21, Math.min(right - 21, x))
+    marker.style.left = center - chart.querySelector('.scale .rail')!.getBoundingClientRect().left + 'px'
+  }
+  const labels = Array.from(chart.querySelectorAll('.ticks time'), (el) => {
+    const rect = el.getBoundingClientRect()
+    return { el, hide: rect.left < left || rect.right > right }
+  })
+  for (const { el, hide } of labels) el.toggleAttribute('data-cropped', hide)
+}
+function placeRolling(width: number, visible: number) {
+  if (!rolling(range)) {
+    centeredView = undefined
+    return
+  }
+  if (centeredView?.width === width && centeredView.visible === visible) return
+  const focus = zoom === 1 ? 0.5 : (centeredView?.focus ?? 0.5)
+  viewport.scrollLeft = width * focus - visible / 2
+  centeredView = { width, visible, focus, applied: viewport.scrollLeft, client: viewport.clientWidth }
+}
+viewport.addEventListener('scroll', () => {
+  if (viewport.hidden) return
+  if (zoom > 1) clipLabels()
+  updateProbe()
+  const view = centeredView
+  if (!view || zoom === 1 || viewport.clientWidth !== view.client || viewport.scrollLeft === view.applied)
+    return
+  view.focus = (viewport.scrollLeft + view.visible / 2) / view.width
+  view.applied = viewport.scrollLeft
+})
+function draw(rows: Row[]) {
+  const vw = viewport.clientWidth
+  const member = vw < 450 ? Math.max(78, Math.min(108, Math.round(vw * 0.29))) : vw < 850 ? 126 : 155
+  const visible = vw - member - (vw < 510 ? 9 : 16)
+  const width = Math.max(110, visible * zoom)
+  const { period, display, pos, ticks, dataWidth } = timeScale(range, now, width, zoom)
+  displayPeriod = display
+  const paintLimit = Math.max(0, Math.min(dataWidth, (pos * width) / 100))
+  const label = (ms: number) => clock(ms).slice(0, 5)
+  $('range').textContent = label(period.from) + ' – ' + (range === 'day' ? '24:00' : label(period.to))
+  chart.style.setProperty('--member', member + 'px')
+  chart.style.setProperty('--width', width + 'px')
+  const grid = ticks
+    .map((t) => '<i class="grid' + (t.future ? ' future' : '') + '" style="left:' + t.x + '%"></i>')
+    .join('')
+  const axis = ticks
+    .map(
+      (t) =>
+        '<time class="' + (t.future ? 'future' : '') + '" style="left:' + t.x + '%">' + t.label + '</time>'
+    )
+    .join('')
+  const line = rolling(range) ? 'calc(50% - 0.5px)' : pos + '%'
+  const current = pos < 0 || pos > 100 ? '' : '<i class="needle" style="left:' + line + '"></i>'
+  const marker = current
+    ? '<time class="marker" style="left:clamp(21px,' + pos + '%,100% - 21px)">' + label(now) + '</time>'
+    : ''
+  const header =
+    '<div class="track scale"><div class="member">成员<span>（北京时间）</span></div><div class="rail"><div class="ticks">' +
+    axis +
+    '</div>' +
+    marker +
+    current +
+    '</div></div>'
+  byKey = new Map()
+  if (!reviewing)
+    partialRecords = rows
+      .flatMap((row) => incomplete(row, period).map((part) => ({ row, part })))
+      .sort((x, y) => y.part.b - x.part.b)
+  const reviewButton = $<HTMLButtonElement>('incomplete')
+  reviewButton.textContent = '不完整 ' + partialRecords.length
+  reviewButton.setAttribute('aria-label', '查看 ' + partialRecords.length + ' 条不完整记录')
+  reviewButton.disabled = !partialRecords.length
+  const barHeight = vw < 450 ? 15 : 16
+  // A fixed track per member, independent of task count, concurrency and zoom.
+  const available =
+    innerHeight - viewport.getBoundingClientRect().top - document.querySelector('footer')!.offsetHeight - 62
+  const height = Math.max(
+    25,
+    Math.min(vw < 450 ? 31 : vw < 850 ? 34 : 36, Math.floor(available / Math.max(1, rows.length)))
+  )
+  const center = (height - barHeight) / 2
+  const body = rows
+    .map((r) => {
+      const { items, targets, gridOrigin } = layout(
+        r,
+        period,
+        dataWidth,
+        rolling(range) ? window.devicePixelRatio : 0
+      )
+      const name = esc(r.bot.name),
+        host = hostName(r.bot.host)
+      const outside = r.elsewhere.length ? ' · 其他来源进行中' : ''
+      const meta =
+        name +
+        ' · ' +
+        esc(host) +
+        ' · ' +
+        labels[r.state] +
+        (r.unclocked.length ? ' · 起点待核实，未计时' : '') +
+        outside +
+        ' · 今日 ' +
+        duration(r.today)
+      type Box = Pick<(typeof items)[number], 'x' | 'w' | 'startRadius' | 'endRadius'>
+      const position = ({ x, w, startRadius, endRadius }: Box) => {
+        const ry = cap(w).y
+        const corners = (l: number, r: number) => [l, r, r, l].map((v) => v + 'px').join(' ')
+        return (
+          'left:' +
+          x +
+          'px;width:' +
+          w +
+          'px;top:' +
+          center +
+          'px;height:' +
+          barHeight +
+          'px;border-radius:' +
+          corners(startRadius, endRadius) +
+          ' / ' +
+          corners(startRadius ? ry : 0, endRadius ? ry : 0)
+        )
+      }
+      const segment = (item: (typeof items)[number], style: string) =>
+        '<i aria-hidden="true" class="segment ' + item.kind + '" style="' + style + '"></i>'
+      const groups = contours(
+        items,
+        devicePixelRatio,
+        mergeAdjacent ? MERGE_GAP : 0,
+        rolling(range) ? gridOrigin : 0,
+        paintLimit
+      )
+      const bars = groups
+        .map((group) => {
+          if (group.parts.length === 1) return segment(group.parts[0], position(group))
+          // Paint single-color silhouettes once. Repainting overlapping ends
+          // would cancel the antialiasing of the shared rounded contour.
+          if (group.parts.every((p) => p.kind === group.parts[0].kind))
+            return segment(group.parts[0], position(group))
+          const layers = group.parts
+            .filter((part) => part.kind !== 'finished')
+            .map((part) => fitPiece(part, group))
+            .map((part) => segment(part, 'left:' + (part.x - group.x) + 'px;width:' + part.w + 'px'))
+            .join('')
+          return '<i aria-hidden="true" class="contour" style="' + position(group) + '">' + layers + '</i>'
+        })
+        .join('')
+      // Map confirmed pieces (including overlapping sessions) to the
+      // display-only clusters by time, never by a button's painted width.
+      const clusters = groups.map((g) => ({ ...g, entries: g.joined ? ([] as PieceInfo[]) : undefined }))
+      function clusterAt(at: number) {
+        let lo = 0,
+          hi = clusters.length
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1
+          if (clusters[mid].b <= at) lo = mid + 1
+          else hi = mid
+        }
+        return clusters[lo]
+      }
+      // Each underlying record remains independently focusable, even when
+      // part of a longer union or wholly covered by a concurrent activity.
+      const buttons = targets
+        .map((target) => {
+          const part = target.original
+          const s = part.span
+          const key = [
+            s.bot,
+            s.sid,
+            s.uid || '',
+            s.start || s.resume || s.end,
+            part.pause ? 'p' : 'w',
+            target.piece
+          ].join('|')
+          const shape = clusterAt(target.a)
+          const cluster = shape.entries
+          const piece = { part, start: target.start, end: target.end }
+          cluster?.push(piece)
+          byKey.set(key, { name: r.bot.name, host, ...piece, cluster })
+          const d = description(part)
+          const desc = esc(
+            [
+              r.bot.name,
+              pieceLabel(piece, d.label),
+              tipPieceRange(part, piece.start, piece.end),
+              pieceDuration(piece, d.elapsed),
+              d.note,
+              cluster ? '已合并显示，间隔不计时，按回车查看全部时段' : ''
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          )
+          return (
+            '<button data-key="' +
+            esc(key) +
+            '" class="target ' +
+            target.kind +
+            '" style="' +
+            position(fitPiece(target, shape)) +
+            '" aria-label="' +
+            desc +
+            '">' +
+            '</button>'
+          )
+        })
+        .join('')
+      return (
+        '<div class="track" style="height:' +
+        height +
+        'px"><button class="member ' +
+        r.state +
+        '" title="' +
+        meta +
+        '" aria-label="' +
+        meta +
+        '" data-bot="' +
+        esc(r.bot.id) +
+        '"><span>' +
+        name +
+        '</span>' +
+        (outside ? '<em>群外</em>' : '') +
+        '</button><div class="rail">' +
+        grid +
+        bars +
+        buttons +
+        current +
+        '</div></div>'
+      )
+    })
+    .join('')
+  const focus = document.activeElement as HTMLElement | null
+  const activeKey = chart.contains(focus) ? focus?.dataset.key || focus?.dataset.bot : ''
+  // Preserve hit targets and keyboard focus across second-by-second updates.
+  const next = document.createElement('template')
+  next.innerHTML = header + body
+  function patch(parent: Element, frag: Element | DocumentFragment) {
+    const fresh = Array.from(frag.children)
+    while (parent.children.length > fresh.length) parent.lastElementChild?.remove()
+    fresh.forEach((node, i) => {
+      const old = parent.children[i]
+      if (!old) parent.append(node)
+      else if (
+        old.tagName !== node.tagName ||
+        old.getAttribute('data-key') !== node.getAttribute('data-key') ||
+        old.getAttribute('data-bot') !== node.getAttribute('data-bot')
+      )
+        old.replaceWith(node)
+      else if (!old.isEqualNode(node)) {
+        for (const a of Array.from(node.attributes))
+          if (old.getAttribute(a.name) !== a.value) old.setAttribute(a.name, a.value)
+        if (node.childElementCount) patch(old, node)
+        else if (old.childElementCount || old.textContent !== node.textContent)
+          old.textContent = node.textContent
+      }
+    })
+  }
+  patch(chart, next.content)
+  placeRolling(width, visible)
+  clipLabels()
+  updateProbe()
+  if (activeKey && !chart.contains(document.activeElement))
+    Array.from(chart.querySelectorAll('button'))
+      .find((b) => (b.dataset.key || b.dataset.bot) === activeKey)
+      ?.focus({ preventScroll: true })
+  if (hot) {
+    const btn = Array.from(chart.querySelectorAll('button')).find((b) => b.dataset.key === hot)
+    if (btn) showTip(btn)
+    else dismiss()
+  }
+}
+function segment(e: Event) {
+  return (e.target as Element).closest<HTMLButtonElement>('.target')
+}
+// Resolve the nearest bar in the current row, without transparent hit boxes
+// covering adjacent marks. On repeated taps, cycle marks sharing a pixel.
+function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
+  overGap = false
+  const target = e.target as Element
+  const direct = segment(e)
+  const rail = target.closest<HTMLElement>('.track:not(.scale) .rail')
+  if (!rail || (e.type === 'click' && e.detail === 0)) return direct
+  if (rolling(range)) {
+    const bounds = rail.getBoundingClientRect()
+    if (e.clientX > bounds.x + bounds.width / 2 && !direct) return null
+  }
+  const radius = e instanceof PointerEvent && e.pointerType === 'touch' ? 10 : 5
+  const list = Array.from(rail.querySelectorAll<HTMLButtonElement>('.target'))
+    .map((button) => {
+      const r = button.getBoundingClientRect()
+      const dx = Math.max(r.left - e.clientX, 0, e.clientX - r.right)
+      const dy = Math.max(r.top - e.clientY, 0, e.clientY - r.bottom)
+      return { button, r, dx, dy, distance: dx * dx + dy * dy * 4 }
+    })
+    .filter((c) => c.button === direct || (c.dx <= radius && c.dy <= 3))
+    .sort((a, b) => a.distance - b.distance)
+  const pick = list.find((c) => c.button === direct) ?? list[0]
+  choices = []
+  if (!pick) return null
+  // Use actual screen-space coverage here only. A tiny turn inside a long
+  // turn must be reachable from the same pixel, independent of DOM order.
+  const px = Math.max(Math.round(pick.r.left), Math.min(Math.round(pick.r.right) - 1, Math.floor(e.clientX)))
+  const seen = new Set<Span>()
+  const matches = list
+    .filter((c) => c === pick || (Math.round(c.r.left) <= px && Math.round(c.r.right) > px))
+    .sort((a, b) => a.r.width - b.r.width)
+    .filter(({ button }) => {
+      const key = button.dataset.key!
+      const record = byKey.get(key)?.part.span
+      if (!record || seen.has(record)) return false
+      seen.add(record)
+      choices.push(key)
+      return true
+    })
+  if (byKey.get(pick.button.dataset.key!)?.cluster) {
+    const pixel = Math.floor(e.clientX * devicePixelRatio)
+    overGap = !list.some(
+      ({ r }) =>
+        Math.round(r.left * devicePixelRatio) <= pixel && Math.round(r.right * devicePixelRatio) > pixel
+    )
+  }
+  const i = choices.indexOf(previous)
+  return matches.length ? matches[(i + 1) % matches.length].button : pick.button
+}
+function hover(e: PointerEvent) {
+  if (pinned || e.pointerType !== 'mouse') return
+  const old = choices,
+    wasGap = overGap
+  const b = hit(e)
+  if (
+    b &&
+    (b.dataset.key !== hot ||
+      wasGap !== overGap ||
+      old.length !== choices.length ||
+      old.some((k, i) => choices[i] !== k))
+  )
+    showTip(b)
+  else if (!b && hot && !segmentFocused()) dismiss()
+}
+const segmentFocused = () => document.activeElement?.matches('.target:focus-visible')
+chart.addEventListener('pointerover', hover)
+chart.addEventListener('pointermove', hover)
+chart.addEventListener('pointerleave', () => {
+  if (!pinned && !segmentFocused()) dismiss()
+})
+let pressed = ''
+chart.addEventListener('focusin', (e) => {
+  const b = segment(e)
+  if (b) {
+    pinned = false
+    if (b.matches(':focus-visible')) {
+      choices = []
+      overGap = false
+    }
+    showTip(b)
+  }
+})
+chart.addEventListener('focusout', () => {
+  if (!pinned) dismiss()
+})
+document.addEventListener('pointerdown', (e) => {
+  if (tip.contains(e.target as Node)) return
+  pressed = pinned ? hot : ''
+  if (!hit(e)) dismiss()
+})
+document.addEventListener('keydown', (e) => {
+  const data = e.key === 'Enter' && segment(e) ? byKey.get(segment(e)!.dataset.key!) : undefined
+  if (data?.cluster) {
+    e.preventDefault()
+    showCluster(data)
+  }
+  if (e.key === 'Escape') {
+    dismiss()
+    if (!drawer.open) openFilters(false)
+  }
+})
+viewport.addEventListener('scroll', dismiss)
+document.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => (el.innerHTML = icon(el.dataset.i!)))
+function showMember(e: MouseEvent) {
+  const btn = hit(e, pressed) ?? (e.target as Element).closest('button')
+  pressed = ''
+  if (!btn) return
+  if (btn.dataset.key) {
+    if (pinned && hot === btn.dataset.key && choices.length < 2) dismiss()
+    else {
+      pinned = true
+      showTip(btn)
+    }
+  } else if (btn.dataset.bot) {
+    dismiss()
+    selected = btn.dataset.bot
+    limit = 30
+    render()
+    openDrawer('Bot 详情')
+  }
+}
+chart.onclick = $('rows').onclick = showMember
+$('close').onclick = () => drawer.close()
+drawer.onclose = () => {
+  const refreshReview = reviewing
+  reviewing = false
+  selected = ''
+  if (refreshReview) render()
+}
+drawer.onclick = (e) => {
+  if (e.clientX < drawer.getBoundingClientRect().left && e.target === drawer) drawer.close()
+}
+$('detail').onclick = (e) => {
+  if ((e.target as HTMLElement).id === 'more') {
+    limit += 30
+    if (reviewing) review()
+    else render()
+  }
+}
+function openFilters(open: boolean) {
+  $('filters').hidden = !open
+  $('filter').setAttribute('aria-expanded', String(open))
+}
+$('filter').onclick = () => openFilters($('filters').hidden)
+views.forEach(
+  (b) =>
+    (b.onclick = () => {
+      clearProbe()
+      view = b.dataset.view!
+      dismiss()
+      render()
+    })
+)
+ranges.forEach(
+  (b) =>
+    (b.onclick = () => {
+      range = b.dataset.range!
+      zoomTo(1)
+    })
+)
+function zoomTo(value: number) {
+  zoom = value
+  $('zoom').textContent = zoom + '×'
+  $('zoom').setAttribute('aria-label', zoom === 4 ? '还原时间轴' : '放大时间轴')
+  dismiss()
+  render()
+  if (rolling(range)) return
+  const pos = chart.querySelector('.needle')?.getBoundingClientRect()
+  if (zoom > 1 && pos) viewport.scrollLeft += pos.left - viewport.clientWidth * 0.6
+  else viewport.scrollLeft = 0
+}
+$('zoom').onclick = () => zoomTo(zoom === 4 ? 1 : zoom * 2)
+search.addEventListener('compositionstart', () => (composingSearch = true))
+search.addEventListener('compositionend', () => {
+  composingSearch = false
+  updateFilters({ ...filters, search: search.value })
+})
+search.oninput = (e) => {
+  if (composingSearch || (e as InputEvent).isComposing) {
+    filterRevision++
+    filters = { ...filters, search: search.value }
+    render()
+  } else updateFilters({ ...filters, search: search.value })
+}
+host.onchange = () => {
+  const nextHost = host.value
+  const keepGroup =
+    !filters.group || book.groups.some((g) => g.id === filters.group && (!nextHost || g.host === nextHost))
+  updateFilters({ ...filters, host: nextHost, group: keepGroup ? filters.group : '' })
+}
+group.onchange = () => {
+  const nextGroup = group.value
+  const scope = book.groups.find((g) => g.id === nextGroup)
+  const staleHost = filters.host && scope && scope.host !== filters.host
+  updateFilters({ ...filters, group: nextGroup, host: staleHost ? host.value : filters.host })
+}
+state.onchange = () => updateFilters({ ...filters, state: state.value })
+sort.onchange = () => updateFilters({ ...filters, sort: sort.value })
+$('reset').onclick = () => updateFilters(defaultFilters())
+let hide: number
+function toast(s: string) {
+  $('toast').textContent = s
+  $('toast').hidden = false
+  clearTimeout(hide)
+  hide = window.setTimeout(() => ($('toast').hidden = true), 3000)
+}
+async function unpack(value: unknown): Promise<Book> {
+  if (typeof value !== 'string') throw Error('invalid snapshot')
+  const bytes = Uint8Array.from(atob(value), (ch) => ch.charCodeAt(0))
+  const plain = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
+  const data = await new Response(plain).json()
+  if (data?.v !== 1 || !Array.isArray(data.bots) || !Array.isArray(data.history))
+    throw Error('invalid snapshot')
+  return data
+}
+async function sync(manual = false, open = false) {
+  const n = ++revision
+  try {
+    const next = await unpack(await orca.plugin.request('attendance.snapshot', { refresh: manual, open }))
+    if (n !== revision) return
+    book = next
+    failed = false
+  } catch {
+    // Do not disguise an offline copy as a live response.
+    try {
+      const saved = await unpack(await orca.storage.get('attendance.v1'))
+      if (n === revision && saved.at >= book.at) book = saved
+    } catch {
+      /* preserve last good view */
+    }
+    if (n === revision) failed = true
+  }
+  render()
+}
+const refresh = $<HTMLButtonElement>('refresh')
+refresh.onclick = async () => {
+  refresh.disabled = true
+  refresh.textContent = '同步中'
+  await sync(true)
+  refresh.disabled = false
+  refresh.textContent = '刷新'
+}
+let frame = 0
+function scheduleLayout() {
+  cancelAnimationFrame(frame)
+  frame = requestAnimationFrame(() => {
+    if (view === 'timeline') draw(visibleRows)
+  })
+}
+// The dedicated blank editor is only a host for this live view. No document
+// content is consumed or modified. Relayout when Orca attaches the editor.
+orca.document?.onDidChange(scheduleLayout)
+// A resize observer fires before paint. Deferring this particular redraw by
+// another frame exposes the previous ruler width in the new viewport.
+new ResizeObserver(() => {
+  if (view === 'timeline' && viewport.clientWidth) draw(visibleRows)
+}).observe(viewport)
+window.addEventListener('resize', scheduleLayout)
+async function readPreference() {
+  const current = ++preferenceRevision
+  try {
+    await writes
+    const enabled = (await orca.storage.get(preference)) !== false
+    if (current === preferenceRevision && mergeAdjacent !== enabled) applyMerge(enabled)
+  } catch {
+    /* Keep the current session usable without storage. */
+  }
+}
+async function readFilters() {
+  const current = ++filterRevision
+  try {
+    await filterWrites
+    const saved = normalizeFilters(await orca.storage.get(filterPreference))
+    if (current === filterRevision && !composingSearch && !sameFilters(filters, saved)) applyFilters(saved)
+  } catch {
+    /* Keep the current filters if storage is unavailable. */
+  }
+}
+render()
+if (orca.storage) {
+  void readPreference()
+  void readFilters()
+  orca.storage.onDidChange?.(({ key }) => {
+    if (key === preference) void readPreference()
+    if (key === filterPreference) void readFilters()
+  })
+}
+orca.plugin.on('attendance.update', () => void sync())
+void sync(false, true)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return
+  void sync(false, true)
+  if (orca.storage) {
+    void readPreference()
+    void readFilters()
+  }
+})
+setInterval(() => {
+  if (document.hidden) return
+  if (failed || !book.at || Date.now() - book.at > LOCAL_TTL) void sync()
+  else render()
+}, 1000)
