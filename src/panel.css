@@ -113,7 +113,6 @@ footer {
 }
 .mono,
 time,
-.hours,
 .num {
   font:
     12px/1.5 'SF Mono',
@@ -140,7 +139,6 @@ footer,
 .identity,
 .tag,
 .state,
-.source,
 .caps,
 .event-top,
 .indicator {
@@ -161,44 +159,6 @@ footer,
 }
 #board {
   margin-top: 16px;
-}
-.columns {
-  display: grid;
-  grid-template-columns:
-    minmax(156px, 1.45fr) minmax(88px, 0.9fr) minmax(130px, 1.45fr)
-    1fr 1fr 0.85fr minmax(106px, 1fr) 30px;
-  align-items: center;
-  gap: 12px;
-  padding: 0 14px;
-}
-.columns > * {
-  min-width: 0;
-}
-.header {
-  height: 38px;
-  color: var(--soft);
-  border-bottom: 1px solid var(--edge);
-}
-.header span:last-child {
-  text-align: right;
-}
-.item {
-  text-align: left;
-  width: 100%;
-  cursor: pointer;
-  color: var(--dim);
-  position: relative;
-  transition: background 0.12s;
-}
-.list .item {
-  min-height: 65px;
-  padding-block: 10px;
-}
-.list .item + .item {
-  border-top: 1px solid var(--rule);
-}
-#rows .item:hover {
-  background: var(--lift);
 }
 .identity {
   gap: 10px;
@@ -280,10 +240,6 @@ footer,
 .idle {
   color: var(--soft);
 }
-.source {
-  gap: 5px;
-  flex-wrap: wrap;
-}
 .tag {
   font-size: 11px;
   line-height: 18px;
@@ -297,46 +253,6 @@ footer,
 .tag.single {
   color: var(--blue);
 }
-.tag.past {
-  color: var(--dim);
-}
-.tag.other {
-  color: var(--purple);
-}
-.time {
-  line-height: 1.4;
-}
-.time .sub {
-  font-size: 11px;
-  margin-top: 1px;
-}
-.hours,
-.elapsed {
-  color: var(--text);
-}
-.bar {
-  width: 86px;
-  max-width: 100%;
-  height: 3px;
-  background: color-mix(in srgb, var(--text) 8%, transparent);
-  border-radius: 5px;
-  margin-top: 6px;
-  overflow: hidden;
-}
-.bar b {
-  display: block;
-  background: var(--mint);
-  height: 100%;
-  border-radius: 5px;
-}
-.chev {
-  justify-self: end;
-  color: var(--soft);
-}
-.chev svg {
-  width: 16px;
-  height: 16px;
-}
 .empty {
   padding: 48px 16px;
   color: var(--dim);
@@ -349,9 +265,6 @@ footer {
   margin: 10px 4px;
   gap: 6px;
   flex-wrap: wrap;
-}
-.field {
-  display: none;
 }
 dialog {
   inset: 0 0 0 auto;
@@ -467,11 +380,6 @@ h3 {
   background: var(--lift);
 }
 @media (max-width: 1040px) {
-  .columns {
-    grid-template-columns: 1.55fr 0.9fr 1.25fr 1fr 1fr 0.9fr 1fr 24px;
-    gap: 7px;
-    padding-inline: 10px;
-  }
   .avatar {
     width: 27px;
     height: 27px;
@@ -486,66 +394,6 @@ h3 {
   }
   .line {
     padding-inline: 10px;
-  }
-  .header {
-    display: none;
-  }
-  .list .columns.item {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto auto;
-    gap: 9px 10px;
-    padding: 13px 12px;
-  }
-  .list .identity {
-    grid-column: 1/2;
-  }
-  .list .state {
-    grid-row: 1;
-    grid-column: 2;
-  }
-  .list .chev {
-    grid-row: 1;
-    grid-column: 3;
-  }
-  .list .source {
-    grid-column: 1/-1;
-    grid-row: 2;
-  }
-  .list .time,
-  .list .hours,
-  .list .elapsed {
-    grid-row: 3;
-    display: flex;
-    align-items: baseline;
-    gap: 6px;
-  }
-  .list .time {
-    grid-column: 1/2;
-  }
-  .list .time.finish {
-    grid-row: 4;
-  }
-  .list .elapsed,
-  .list .hours {
-    grid-column: 2/4;
-    justify-content: end;
-  }
-  .list .hours {
-    grid-row: 4;
-  }
-  .list .time .sub,
-  .list .bar {
-    display: none;
-  }
-  .list .time time,
-  .list .hours,
-  .list .elapsed time {
-    font-size: 11.5px;
-  }
-  .list .field {
-    display: inline;
-    color: var(--soft);
-    font: 11px/1.5 var(--font);
   }
 }
 [hidden] {
@@ -655,11 +503,6 @@ h1 {
   color: var(--mint);
   background: color-mix(in srgb, var(--mint) 10%, transparent);
   border: 1px solid color-mix(in srgb, var(--mint) 20%, transparent);
-}
-.pill.alert {
-  color: var(--paused);
-  border-color: color-mix(in srgb, var(--paused) 30%, transparent);
-  background: color-mix(in srgb, var(--paused) 8%, transparent);
 }
 .fresh {
   gap: 6px;
@@ -853,7 +696,6 @@ button:disabled {
 .segment.working {
   background: var(--running);
 }
-.legend .pause,
 .segment.pause {
   background: var(--paused);
 }
@@ -887,8 +729,7 @@ button:disabled {
   padding: 0 7px;
   min-width: 32px;
 }
-.viewport,
-.list {
+.viewport {
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
@@ -1359,9 +1200,9 @@ footer {
     justify-content: space-between;
   }
   .actions {
-    margin-left: 0;
-    flex: 1 0 100%;
-    justify-content: space-between;
+    margin-left: auto;
+    flex: none;
+    justify-content: flex-end;
   }
   .overview,
   .signal {
@@ -1373,8 +1214,7 @@ footer {
     justify-content: space-between;
     flex: 1 0 100%;
   }
-  .range .toggle,
-  .actions .toggle {
+  .range .toggle {
     flex: 1;
   }
   .toggle button {

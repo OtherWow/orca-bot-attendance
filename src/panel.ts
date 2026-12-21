@@ -8,8 +8,7 @@ import {
   total,
   type Book,
   type Row,
-  type Span,
-  type Identity
+  type Span
 } from './model.ts'
 
 import {
@@ -31,13 +30,9 @@ import {
   type RecordPart
 } from './timeline.ts'
 const icons: Record<string, string> = {
-  grid: 'M4 4h6v6H4z M14 4h6v6h-6z M4 14h6v6H4z M14 14h6v6h-6z',
-  list: 'M8 5h13M8 12h13M8 19h13M3 5h.4M3 12h.4M3 19h.4',
   bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
   search: 'M17 17l5 5M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
   down: 'M7 10l5 5 5-5',
-  undo: 'M4 5v5h5 M4 10a8 8 0 1 1 2 8',
-  next: 'M9 6l6 6-6 6',
   close: 'M6 6l12 12M18 6L6 18'
 }
 const icon = (name: string) => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[name]}"/></svg>`
@@ -55,11 +50,11 @@ const search = $<HTMLInputElement>('search'),
   sort = $<HTMLSelectElement>('sort')
 const drawer = document.querySelector('dialog')!
 const upgrade = $<HTMLDialogElement>('upgrade')
-const views = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-view]'))
+const filterStates = new Set(['all', 'working', 'idle', 'unknown'])
 const labels: Record<string, string> = {
   all: '全部',
   working: '进行中',
-  waiting: '受阻',
+  waiting: '等待中',
   idle: '空闲',
   unknown: '待核实'
 }
@@ -80,7 +75,6 @@ const results: Record<string, string> = {
   unconfirmed: '结果待核实'
 }
 let book: Book = empty(),
-  view = 'timeline',
   range = 'day',
   zoom = 1,
   selected = '',
@@ -136,8 +130,8 @@ function source(g: string) {
   if (!g) return '单独会话'
   return book.groups.find((x) => x.id === g)?.name || '群组待核实'
 }
-function tag(g: string, mode = '') {
-  return `<span class="tag ${g ? '' : 'single'} ${mode}" title="${esc(source(g))}">${esc(source(g))}</span>`
+function tag(g: string) {
+  return `<span class="tag ${g ? '' : 'single'}" title="${esc(source(g))}">${esc(source(g))}</span>`
 }
 function identity(r: Row) {
   const { name, host, agent } = r.bot
@@ -150,42 +144,6 @@ function status(r: Row) {
   const label =
     r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked') ? '等待确认' : labels[r.state]
   return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + r.active.length : ''}</span>`
-}
-function sources(r: Row) {
-  const live: Identity[] = [...r.active, ...r.waiting]
-  const last = r.spans[0]
-  const groups = [...new Set(live.map((s) => s.group))]
-  const tags =
-    groups
-      .slice(0, 2)
-      .map((g) => tag(g))
-      .join('') + (groups.length > 2 ? '<small>+' + (groups.length - 2) + '</small>' : '')
-  const other = r.elsewhere.length
-    ? `<span class="tag other" title="${esc(r.elsewhere.map((s) => source(s.group)).join('、'))}">其他来源进行中</span>`
-    : ''
-  const past = last
-    ? tag(last.group, 'past') + '<small>' + (last.result === 'lost' ? '结束未确认' : '上次') + '</small>'
-    : '<small>暂无记录</small>'
-  return `<span class="source">${tags || other ? '' : past}${tags}${other}${r.active.length && r.waiting.length ? '<small class="warn">另有等待</small>' : ''}</span>`
-}
-function timeCell(t: number, finish = false) {
-  const label = finish ? '结束' : '开始'
-  const stamp = t ? day(t) + ' ' + clock(t) : '未确认'
-  return `<span class="time ${finish ? 'finish' : ''}" title="${stamp}"><span class="field">${label}</span><time>${t ? clock(t) : '—'}</time>${t && day(t) !== day(now) ? '<span class="sub">' + day(t) + '</span>' : ''}</span>`
-}
-function row(r: Row, max: number) {
-  const s = r.spans[0]
-  const start = r.timed.length
-    ? Math.min(...r.timed.map((x) => x.nativeStart || x.at))
-    : r.active.length
-      ? 0
-      : s?.start
-  const n = (r.today / max) * 100
-  return `<button class="item columns" data-bot="${esc(r.bot.id)}" aria-label="查看 ${esc(r.bot.name)} 详情">
-    ${identity(r)}${status(r)}${sources(r)}${timeCell(start)}${timeCell(r.active.length ? 0 : s?.end, true)}
-    <span class="elapsed"><span class="field">进行中</span><time class="${r.active.length ? 'ok' : 'idle'}">${r.timed.length ? duration(r.elapsed) : '—'}</time></span>
-    <span class="hours"><span class="field">今日</span>${duration(r.today)}<div class="bar" title="相对当前列表最长时长"><b style="width:${n}%"></b></div></span>
-    <i class="chev">${icon('next')}</i></button>`
 }
 function event(s: Span) {
   const when = (t: number) => (t ? day(t) + ' ' + clock(t) : '未确认')
@@ -253,7 +211,7 @@ function normalizeFilters(raw: unknown): FilterPreference {
   if (typeof value.search === 'string') next.search = value.search.slice(0, 200)
   if (typeof value.group === 'string') next.group = value.group
   if (typeof value.host === 'string') next.host = value.host
-  if (typeof value.state === 'string' && Object.hasOwn(labels, value.state)) next.state = value.state
+  if (typeof value.state === 'string' && filterStates.has(value.state)) next.state = value.state
   if (typeof value.sort === 'string' && ['state', 'today', 'start', 'name'].includes(value.sort))
     next.sort = value.sort
   return next
@@ -321,17 +279,6 @@ function options(el: HTMLSelectElement, list: [string, string][], value = el.val
   el.title = el.selectedOptions[0]?.text || ''
   el.parentElement!.classList.toggle('selected', !!el.value)
 }
-function replace(id: string, html: string) {
-  const node = $(id)
-  if (node.innerHTML === html) return
-  const focus = document.activeElement as HTMLElement | null
-  const key = focus && node.contains(focus) ? focus.dataset.bot || focus.dataset.state : ''
-  node.innerHTML = html
-  if (key)
-    Array.from(node.querySelectorAll('button'))
-      .find((e) => (e.dataset.bot || e.dataset.state) === key)
-      ?.focus({ preventScroll: true })
-}
 function render() {
   now = Date.now()
   const hosts = [...new Set([...book.bots, ...book.groups].map((b) => b.host))]
@@ -369,10 +316,7 @@ function render() {
     )
     .map((b) => describe(book, b, group.value, now))
   const order = ['working', 'waiting', 'idle', 'unknown']
-  const shown = items.filter(
-    (r) =>
-      state.value === 'all' || (state.value === 'waiting' ? r.waiting.length > 0 : r.state === state.value)
-  )
+  const shown = items.filter((r) => state.value === 'all' || r.state === state.value)
   shown.sort((a, b) => {
     if (sort.value === 'name') return a.bot.name.localeCompare(b.bot.name, 'zh-CN')
     if (sort.value === 'start') return (b.spans[0]?.start || 0) - (a.spans[0]?.start || 0)
@@ -384,14 +328,14 @@ function render() {
   })
   // Do not move a member under a pointer, pinned tip, keyboard focus, or
   // a manually panned viewport when another Bot changes state mid-refresh.
-  const scopeKey = JSON.stringify([view, range, q, group.value, host.value, state.value, sort.value])
+  const scopeKey = JSON.stringify([range, q, group.value, host.value, state.value, sort.value])
   const browsing =
     chart.matches(':hover') ||
     chart.contains(document.activeElement) ||
     pinned ||
     viewport.scrollTop > 0 ||
     (zoom > 1 && !!centeredView && Math.abs(centeredView.focus - 0.5) > 0.001)
-  if (view === 'timeline' && scopeKey === previousScope && browsing) {
+  if (scopeKey === previousScope && browsing) {
     const prior = new Map(visibleRows.map((r, i) => [r.bot.id, i]))
     shown.sort((a, b) => (prior.get(a.bot.id) ?? Infinity) - (prior.get(b.bot.id) ?? Infinity))
   }
@@ -404,7 +348,6 @@ function render() {
     failed,
     partial: !!(scope && !scope.complete)
   })
-  const blocked = summary.waiting
   const selectedFilter = !!(q || scope || host.value || state.value !== 'all' || sort.value !== 'state')
   $('filter').classList.toggle('selected', selectedFilter)
   $('clearFilters').hidden = !selectedFilter
@@ -416,8 +359,6 @@ function render() {
   $('active').classList.toggle('live', !summary.uncertain || summary.active > 0)
   $('active').classList.toggle('unchecked', summary.uncertain && !summary.active)
   $('active').title = summary.uncertain ? '仅统计已确认进行中的 Bot。尚有来源待核实。' : '按 Bot 去重'
-  $('blocked').textContent = '受阻 ' + (summary.uncertain && !blocked ? '—' : blocked)
-  $('blocked').classList.toggle('alert', blocked > 0)
   const showPeer = origin
     ? origin !== 'local'
     : book.bots.some((b) => b.host !== 'local') || !!book.remoteWarnings?.length
@@ -438,11 +379,7 @@ function render() {
     '上次完整核对配对端状态' + (peerStamp ? ' · ' + day(peerStamp) + ' ' + clock(peerStamp) : '尚未完成')
   $('localSync').title =
     '上次核对本机轮次' + (localStamp ? ' · ' + day(localStamp) + ' ' + clock(localStamp) : '尚未完成')
-  views.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.view === view)))
   for (const b of ranges) b.setAttribute('aria-pressed', String(b.dataset.range === range))
-  const timeline = view === 'timeline'
-  viewport.hidden = $('tools').hidden = !timeline
-  $('list').hidden = timeline
   const incomplete = scope && !scope.complete
   const scopedWarnings = origin === 'local' ? book.localWarnings : book.remoteWarnings
   const otherWarnings = origin === 'local' ? book.remoteWarnings : book.localWarnings
@@ -478,11 +415,7 @@ function render() {
         })
       )
   }
-  if (timeline) draw(shown)
-  else {
-    const max = Math.max(1, ...shown.map((r) => r.today))
-    replace('rows', shown.map((r) => row(r, max)).join(''))
-  }
+  draw(shown)
   if (reviewing) return
   const current = book.bots.find((b) => b.id === selected)
   if (current) detail(describe(book, current, group.value, now))
@@ -502,7 +435,7 @@ function applyMerge(value: boolean) {
   mergeAdjacent = value
   merge.setAttribute('aria-checked', String(value))
   dismiss()
-  if (view === 'timeline') draw(visibleRows)
+  draw(visibleRows)
 }
 let writes = Promise.resolve()
 let preferenceRevision = 0
@@ -1147,7 +1080,7 @@ function showMember(e: MouseEvent) {
     openDrawer('Bot 详情')
   }
 }
-chart.onclick = $('rows').onclick = showMember
+chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
   const refreshReview = reviewing
@@ -1236,15 +1169,6 @@ function openFilters(open: boolean) {
   $('filter').setAttribute('aria-expanded', String(open))
 }
 $('filter').onclick = () => openFilters($('filters').hidden)
-views.forEach(
-  (b) =>
-    (b.onclick = () => {
-      clearProbe()
-      view = b.dataset.view!
-      dismiss()
-      render()
-    })
-)
 ranges.forEach(
   (b) =>
     (b.onclick = () => {
@@ -1338,9 +1262,7 @@ refresh.onclick = async () => {
 let frame = 0
 function scheduleLayout() {
   cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(() => {
-    if (view === 'timeline') draw(visibleRows)
-  })
+  frame = requestAnimationFrame(() => draw(visibleRows))
 }
 // The dedicated blank editor is only a host for this live view. No document
 // content is consumed or modified. Relayout when Orca attaches the editor.
@@ -1348,7 +1270,7 @@ orca.document?.onDidChange(scheduleLayout)
 // A resize observer fires before paint. Deferring this particular redraw by
 // another frame exposes the previous ruler width in the new viewport.
 new ResizeObserver(() => {
-  if (view === 'timeline' && viewport.clientWidth) draw(visibleRows)
+  if (viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
 window.addEventListener('resize', scheduleLayout)
 async function readPreference() {

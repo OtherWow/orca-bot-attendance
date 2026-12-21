@@ -8,9 +8,8 @@
 <main>
  <header>
   <div class="overview"><h1 id="heading">全部 Bot · 今日工作时段</h1><span class="date">北京时间 <time id="day"></time></span></div>
-  <div class="signal"><span class="pill live" id="active"></span><span class="pill" id="blocked"></span><span class="fresh"><span id="localSync">本机 <time id="updated"></time></span><span id="peerSync" hidden>配对 <time id="peerTime"></time></span></span></div>
+  <div class="signal"><span class="pill live" id="active"></span><span class="fresh"><span id="localSync">本机 <time id="updated"></time></span><span id="peerSync" hidden>配对 <time id="peerTime"></time></span></span></div>
   <div class="actions">
-   <div class="toggle"><button data-view="timeline">时间条</button><button data-view="list">明细表</button></div>
    <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false">筛选 <i data-i="down"></i></button><button id="clearFilters" hidden aria-label="清除筛选条件" title="清除筛选条件"><i data-i="close"></i></button></div>
    <button id="refresh">刷新</button>
   </div>
@@ -18,7 +17,7 @@
    <label class="search"><i data-i="search"></i><input id="search" type="search" placeholder="搜索 Bot、群组或主机" aria-label="搜索 Bot、群组或主机"></label>
    <label>群组<select id="group"><option value="">全部</option></select></label>
    <label>主机<select id="host"><option value="">全部</option></select></label>
-   <label>状态<select id="state"><option value="all">全部</option><option value="working">进行中</option><option value="waiting">受阻</option><option value="idle">空闲</option><option value="unknown">待核实</option></select></label>
+   <label>状态<select id="state"><option value="all">全部</option><option value="working">进行中</option><option value="idle">空闲</option><option value="unknown">待核实</option></select></label>
    <label>排序<select id="sort"><option value="state">工作状态</option><option value="today">今日时长</option><option value="start">最近开始</option><option value="name">Bot 名称</option></select></label>
    <button id="reset">重置筛选</button>
   </div>
@@ -26,19 +25,15 @@
  <div id="notice" role="status"></div>
  <section id="board">
   <div id="tools">
-   <div class="legend"><span title="已确认的历史时段，含结束待核实的记录"><b></b>已记录</span><span><b class="working"></b>进行中</span><span title="等待输入、等待确认，不计时"><b class="pause"></b>受阻</span><span><b class="current"></b>当前</span><button id="incomplete" aria-haspopup="dialog" title="查看当前时间范围内不完整的原始记录"></button></div>
+   <div class="legend"><span title="已确认的历史时段，含结束待核实的记录"><b></b>已记录</span><span><b class="working"></b>进行中</span><span><b class="current"></b>当前</span><button id="incomplete" aria-haspopup="dialog" title="查看当前时间范围内不完整的原始记录"></button></div>
    <button id="merge" role="switch" aria-checked="true" title="将间距不超过 3 像素的相邻时段连起来显示，间隔不计时"><i aria-hidden="true"></i>合并相邻</button>
    <div class="range"><time id="range"></time><div class="toggle"><button data-range="day">全天 24h</button><button data-range="work" title="08:00 – 20:00">工作时段</button><button data-range="3">近 3h</button><button data-range="6">近 6h</button></div><button id="zoom" aria-label="放大时间轴" title="切换 1、2、4 倍缩放">1×</button></div>
   </div>
   <div class="viewport" id="viewport"><div id="chart" aria-label="北京时间工作时间轴"></div></div>
-  <div class="list" id="list" hidden>
-   <div class="columns header"><span>Bot / 主机</span><span>工作状态</span><span>工作来源</span><span>开始时间</span><span>结束时间</span><span>进行中</span><span>今日时长</span><span>详情</span></div>
-   <div id="rows"></div>
-  </div>
   <div id="empty" hidden></div>
   <footer>
-   <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段，受阻不计时</span>
-   <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.4.2</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>
+   <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段</span>
+   <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.4.3</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>
   </footer>
  </section>
 </main>
@@ -49,7 +44,7 @@
 <dialog id="upgrade" aria-labelledby="upgradeTitle">
  <div class="line detail-head"><strong id="upgradeTitle">工作面板更新</strong><button id="dismissUpgrade" aria-label="关闭更新"><i data-i="close"></i></button></div>
  <section>
-  <div id="currentVersion">当前版本 v1.4.2</div>
+  <div id="currentVersion">当前版本 v1.4.3</div>
   <p id="updateMessage" role="status"></p>
   <p id="releaseNotes"></p>
   <div class="update-actions"><button id="getRelease">重新检查</button><button id="applyRelease" hidden></button></div>

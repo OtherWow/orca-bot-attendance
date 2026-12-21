@@ -46,7 +46,6 @@ export async function checkProbe(page) {
     if (!m.snap && ms > m.at + 2500) assert.match(m.text, /未来/, context)
   }
   const probe = page.locator('#probe time')
-  await page.click('[data-view="timeline"]')
   for (const width of [300, 390, 766, 797, 1380]) {
     await page.setViewportSize({ width, height: 646 })
     for (const range of ['day', 'work', '3', '6']) {
@@ -109,8 +108,6 @@ export async function checkProbe(page) {
   await bar.tap()
   assert.ok(await probe.isHidden())
   await page.keyboard.press('Escape')
-  await page.click('[data-view="list"]')
-  assert.ok(await probe.isHidden())
-  assert.equal(await page.locator('#save').count(), 0)
+  assert.equal(await page.locator('#save, [data-view], #list, #blocked').count(), 0)
   console.log('Pointer clock and collision checks passed at 5 widths, 4 ranges and 3 zooms')
 }

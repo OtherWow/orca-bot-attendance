@@ -53,9 +53,7 @@ function panelFilters(raw: JsonValue) {
     group: typeof f.group === 'string' ? f.group : '',
     host: typeof f.host === 'string' ? f.host : '',
     state:
-      typeof f.state === 'string' && ['working', 'waiting', 'idle', 'unknown'].includes(f.state)
-        ? f.state
-        : 'all',
+      typeof f.state === 'string' && ['working', 'idle', 'unknown'].includes(f.state) ? f.state : 'all',
     sort: typeof f.sort === 'string' && ['today', 'start', 'name'].includes(f.sort) ? f.sort : 'state'
   }
 }
@@ -193,7 +191,6 @@ export function start(
     if (stopped) return
     const {
       active: count,
-      waiting,
       unverified,
       uncertain,
       short,
@@ -208,8 +205,6 @@ export function start(
       (host ? hostName(host, book.hostNames) + ' · ' : '') +
       total +
       ' 个 Bot · ' +
-      waiting +
-      ' 个受阻 · ' +
       unverified +
       ' 个待核实' +
       (uncertain ? ' · 仅显示已确认的进行中数量' : '') +

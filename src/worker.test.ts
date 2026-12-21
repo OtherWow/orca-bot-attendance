@@ -1241,7 +1241,8 @@ test('first startup seeds a missing panel preference only for a specific sidebar
       assert.equal(s.writes('panel.filters'), host ? 1 : 0)
       if (host) {
         assert.deepEqual(s.filters(), { ...defaults, host })
-        assert.match(s.bar(), /本机 · 2 个 Bot/)
+        assert.equal(s.bar().includes('受阻'), false)
+        assert.match(s.bar(), /本机 · 2 个 Bot · 0 个待核实/)
       }
     } finally {
       await s.worker.deactivate()
@@ -1257,7 +1258,8 @@ test('only a sidebar change updates filters, preserves compatible groups and sco
     left = 'local'
     await s.open()
     assert.deepEqual(s.filters(), { ...scoped, host: left })
-    assert.match(s.bar(), /本机 · 2 个 Bot/)
+    assert.equal(s.bar().includes('受阻'), false)
+    assert.match(s.bar(), /本机 · 2 个 Bot · 0 个待核实/)
     left = remoteHost
     await s.open()
     assert.deepEqual(s.filters(), { ...scoped, host: left, group: '' })
@@ -1272,6 +1274,18 @@ test('only a sidebar change updates filters, preserves compatible groups and sco
     assert.equal(s.writes('attendance.v1'), saves)
     assert.equal(s.worker.posts.length, posts)
     assert.deepEqual(s.worker.refusals, [])
+  } finally {
+    await s.worker.deactivate()
+  }
+})
+test('sidebar sync normalizes legacy waiting state filter to all', async () => {
+  let left = ''
+  const legacy = { ...defaults, state: 'waiting' }
+  const s = await sidebarWorker(async () => left, mockHost({ storage: { 'panel.filters': legacy } }))
+  try {
+    left = 'local'
+    await s.open()
+    assert.deepEqual(s.filters(), { ...defaults, host: 'local', state: 'all' })
   } finally {
     await s.worker.deactivate()
   }
@@ -2719,11 +2733,16 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.2')
+  assert.equal(VERSION, '1.4.3')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
   assert.equal(updater().request('status').current, VERSION)
+  assert.equal(html.includes('data-view="list"'), false)
+  assert.equal(html.includes('id="list"'), false)
+  assert.equal(html.includes('id="blocked"'), false)
+  assert.equal(html.includes('value="waiting"'), false)
+  assert.equal(html.includes('受阻'), false)
 })
 
 test('strict stable tags compare numerically, independently of ordering or integer precision', () => {
@@ -3156,14 +3175,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.3']) {
+    for (const after of [VERSION, '1.4.4']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.3')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.4')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3213,13 +3232,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.3' })
+  const partial = releaseFixture({ after: '1.4.4' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.3')
+  assert.equal(result.current, '1.4.4')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.3')
+  assert.equal(result.message, '已更新至 v1.4.4')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
