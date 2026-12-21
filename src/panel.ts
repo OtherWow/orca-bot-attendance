@@ -53,6 +53,7 @@ const search = $<HTMLInputElement>('search'),
   host = $<HTMLSelectElement>('host'),
   sort = $<HTMLSelectElement>('sort')
 const drawer = document.querySelector('dialog')!
+const upgrade = $<HTMLDialogElement>('upgrade')
 const views = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-view]'))
 const labels: Record<string, string> = {
   all: '全部',
@@ -673,7 +674,7 @@ function updateProbe() {
   if (!pointer) return
   const scale = chart.querySelector('.scale .rail')?.getBoundingClientRect()
   const last = chart.querySelector('.track:last-child:not(.scale)')?.getBoundingClientRect()
-  if (!scale || !last || viewport.hidden || drawer.open) return clearProbe()
+  if (!scale || !last || viewport.hidden || drawer.open || upgrade.open) return clearProbe()
   const { x, y } = pointer
   const bounds = viewport.getBoundingClientRect()
   const left = chart.querySelector('.scale .member')!.getBoundingClientRect().right
@@ -1120,7 +1121,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault()
     showCluster(data)
   }
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !upgrade.open) {
     dismiss()
     if (!drawer.open) openFilters(false)
   }
@@ -1156,6 +1157,62 @@ drawer.onclose = () => {
 drawer.onclick = (e) => {
   if (e.clientX < drawer.getBoundingClientRect().left && e.target === drawer) drawer.close()
 }
+
+const checkRelease = $<HTMLButtonElement>('getRelease')
+const applyRelease = $<HTMLButtonElement>('applyRelease')
+let releasePoll = 0
+let releaseRevision = 0
+async function releaseAction(action: 'check' | 'install' | 'status') {
+  if (!upgrade.open) return
+  const revision = ++releaseRevision
+  clearTimeout(releasePoll)
+  checkRelease.disabled = applyRelease.disabled = true
+  if (action !== 'status') {
+    applyRelease.hidden = true
+    $('updateMessage').textContent = action === 'check' ? '正在检查更新…' : '正在通过 Orca 安装更新…'
+    $('releaseNotes').textContent = ''
+  }
+  try {
+    const result = await orca.plugin.request('attendance.release', { action })
+    if (!upgrade.open || revision !== releaseRevision) return
+    $('version').textContent = 'v' + result.current
+    $('currentVersion').textContent = '当前版本 v' + result.current
+    $('updateMessage').textContent = result.message
+    $('releaseNotes').textContent = result.notes
+    applyRelease.hidden = result.stage !== 'available'
+    if (!applyRelease.hidden) applyRelease.textContent = '更新至 v' + result.version
+    const busy = result.stage === 'checking' || result.stage === 'installing'
+    checkRelease.disabled = applyRelease.disabled = busy
+    if (busy) releasePoll = window.setTimeout(() => void releaseAction('status'), 650)
+  } catch {
+    if (!upgrade.open || revision !== releaseRevision) return
+    $('updateMessage').textContent = '未连接到工作面板，请稍后重试'
+    $('releaseNotes').textContent = ''
+    applyRelease.hidden = true
+    checkRelease.disabled = false
+  }
+}
+$('updates').onclick = () => {
+  clearProbe()
+  dismiss()
+  upgrade.showModal()
+  void releaseAction('check')
+}
+checkRelease.onclick = () => void releaseAction('check')
+applyRelease.onclick = () => void releaseAction('install')
+$('dismissUpgrade').onclick = () => upgrade.close()
+upgrade.onclick = (e) => {
+  if (e.target !== upgrade) return
+  const r = upgrade.getBoundingClientRect()
+  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
+    upgrade.close()
+}
+upgrade.addEventListener('close', () => {
+  if (upgrade.open) return
+  releaseRevision++
+  clearTimeout(releasePoll)
+})
+
 $('detail').onclick = (e) => {
   if ((e.target as HTMLElement).id === 'more') {
     limit += 30

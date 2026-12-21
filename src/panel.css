@@ -379,7 +379,8 @@ dialog::backdrop {
 .detail-head strong {
   font-size: 13px;
 }
-#close {
+#close,
+#dismissUpgrade {
   width: 28px;
   height: 28px;
   border: 1px solid var(--edge);
@@ -1186,6 +1187,83 @@ footer {
 }
 #count {
   color: var(--dim);
+}
+.footer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex: none;
+  white-space: nowrap;
+}
+#version {
+  font-size: 11px;
+  color: var(--dim);
+  background: var(--toolbar);
+}
+#updates {
+  color: var(--blue);
+  background: var(--toolbar);
+  font-weight: 600;
+}
+#updates:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#upgrade {
+  inset: 0;
+  margin: auto;
+  width: min(368px, calc(100% - 24px));
+  height: fit-content;
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  border-radius: 12px;
+  box-shadow: 0 12px 36px #0003;
+}
+#upgrade section {
+  padding: 16px;
+  overflow-wrap: anywhere;
+}
+#currentVersion {
+  font-size: 11px;
+  color: var(--dim);
+}
+#updateMessage {
+  margin-top: 4px;
+  font-size: 14px;
+  font-weight: 600;
+}
+#releaseNotes {
+  color: var(--dim);
+  line-height: 1.65;
+  margin-top: 6px;
+}
+.update-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 18px;
+}
+.update-actions button {
+  min-height: 30px;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--lift);
+  border: 1px solid var(--edge);
+}
+.update-actions button:disabled {
+  cursor: wait;
+}
+#applyRelease {
+  background: var(--blue);
+  border-color: var(--blue);
+  color: var(--surface);
+  font-weight: 600;
+}
+.update-actions button:enabled:hover,
+#dismissUpgrade:hover {
+  border-color: currentColor;
 }
 @media (max-width: 1080px) {
   header {

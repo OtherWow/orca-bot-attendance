@@ -108,7 +108,7 @@ export type Discovery = {
   run?: ProbeFn
 }
 
-function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
+export function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
   if (env[name] !== undefined) return env[name]
   const lower = name.toLowerCase()
   for (const [k, v] of Object.entries(env)) {
@@ -516,9 +516,18 @@ export async function boardFile(parent: string) {
   return target
 }
 
-type InstalledPlugin = {
+export type InstalledPlugin = {
   pluginKey: string
-  source?: { reference?: string }
+  version?: string
+  isDev?: boolean
+  repository?: string
+  source?: {
+    reference?: string
+    kind?: string
+    url?: string
+    authorRepository?: string
+    marketplace?: { reference?: string; ref?: string | null }
+  }
   status?: string
   panels?: { id: string }[]
   customEditors?: { id: string }[]
@@ -570,7 +579,7 @@ export function pickPluginKey(
   return folder.endsWith(suffix) ? folder : 'local' + suffix
 }
 
-const pluginRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
+export const pluginRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const exec = promisify(execFile)
 async function pluginCommand(...args: string[]) {
   const { stdout } = await exec(orcaPaths().cli, ['plugin', ...args, '--environment', 'local', '--json'], {

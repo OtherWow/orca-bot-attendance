@@ -1,6 +1,7 @@
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
+import { updater, type UpdateState } from './update.ts'
 import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
@@ -34,6 +35,7 @@ declare module 'orca' {
     'attendance.snapshot': { input: { refresh: boolean; open?: boolean }; output: string }
     'attendance.read': { output: Book }
     'attendance.refresh': { output: Book }
+    'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
   }
   interface PluginPanelEvents {
     'attendance.update': { at: number }
@@ -126,7 +128,8 @@ export function start(
   period: number,
   peerRead?: () => Promise<Inputs['page']>,
   pulse?: (host: string) => Promise<Pulse>,
-  sidebarHost?: () => Promise<string | null>
+  sidebarHost?: () => Promise<string | null>,
+  release = updater()
 ) {
   let book = empty(),
     stopped = false,
@@ -521,6 +524,7 @@ export function start(
     }, period)
   }
   const command = orca.commands.register('openBoard', openCommand())
+  const releases = orca.panels.handle('attendance.release', ({ action }) => release.request(action))
   // Serialize a complete snapshot before crossing the JSON-only bridge:
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {
@@ -616,6 +620,7 @@ export function start(
     clearTimeout(debounce)
     clearTimeout(peerTimer)
     command.dispose()
+    releases.dispose()
     packed.dispose()
     handle.dispose()
     manual.dispose()

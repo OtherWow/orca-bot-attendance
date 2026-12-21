@@ -91,6 +91,8 @@ try {
       sessionStorage.removeItem('mode')
       const mock = {
         writes: [],
+        releases: [],
+        releaseCalls: [],
         partial: mode === 'pending',
         hold(action) {
           mock[action] = new Promise((resolve) => (mock.resume = resolve))
@@ -124,7 +126,13 @@ try {
           on(name, listener) {
             if (name === 'attendance.update') mock.update = listener
           },
-          async request(name) {
+          async request(name, opts) {
+            if (name === 'attendance.release') {
+              mock.releaseCalls.push(opts.action)
+              const next = mock.releases.shift()
+              if (!next) throw Error('unexpected update request')
+              return { current: '1.4.1', version: '1.4.2', notes: '', ...next }
+            }
             if (name !== 'attendance.snapshot') throw Error('unexpected request')
             if (mock.snapshot) await mock.snapshot
             return mock.partial ? pending : full
@@ -162,6 +170,9 @@ try {
     if (mode !== 'snapshot' && mode !== 'pending') await ready()
   }
   await page.goto('https://attendance.invalid/panel.html')
+  assert.equal(await page.innerText('footer #version'), 'v1.4.1')
+  assert.ok(await page.isHidden('#upgrade'))
+  assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
   await ready()
   await check(defaults)
   assert.equal(await page.innerText('#notice'), book.warnings.join(' · '))
@@ -177,6 +188,106 @@ try {
   await check({ ...defaults, sort: 'name' })
   await page.click('#filter')
 
+  async function checkContrast(locator) {
+    for (const hover of [false, true]) {
+      if (hover) await locator.hover()
+      else await page.mouse.move(0, 0)
+      const ratio = await locator.evaluate((button) => {
+        const luminance = (rgb) => {
+          const [r, g, b] = rgb.match(/\d+/g).map((c) => {
+            const v = Number(c) / 255
+            return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+          })
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        const icon = button.querySelector('svg')
+        const fg = luminance(icon ? getComputedStyle(icon).stroke : getComputedStyle(button).color)
+        const bg = luminance(getComputedStyle(button).backgroundColor)
+        return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05)
+      })
+      assert.ok(ratio >= 4.5, locator + ' contrast ' + ratio)
+    }
+  }
+
+  async function checkUpdateDialog() {
+    const calls = () => page.evaluate(() => window.mock.releaseCalls)
+    const queue = (...states) => page.evaluate((values) => window.mock.releases.push(...values), states)
+    assert.deepEqual(await calls(), [])
+    await page.click('#filter')
+    await queue(
+      { stage: 'checking', message: '正在检查更新…' },
+      { stage: 'available', message: '发现新版本 v1.4.2', notes: '通过 Orca 更新' },
+      { stage: 'installing', message: '正在通过 Orca 安装更新…' },
+      { stage: 'updated', current: '1.4.2', message: '已更新至 v1.4.2，等待面板重新加载' }
+    )
+    await page.click('#updates')
+    const dialog = page.getByRole('dialog', { name: '工作面板更新' })
+    await dialog.waitFor()
+    assert.ok(await page.isHidden('#probe'))
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.1')
+    assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
+    assert.ok(await page.isDisabled('#getRelease'))
+    assert.ok(await page.isHidden('#applyRelease'))
+    await page.locator('#applyRelease').waitFor()
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.4.2')
+    assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
+    assert.ok(await page.isEnabled('#getRelease'))
+    for (const light of [false, true]) {
+      await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 800 })
+        assert.ok(
+          await dialog.evaluate((el) => {
+            const r = el.getBoundingClientRect()
+            return r.left >= 0 && r.right <= innerWidth && el.scrollWidth <= el.clientWidth
+          }),
+          'dialog overflow at ' + width
+        )
+      }
+      await checkContrast(page.locator('#applyRelease'))
+    }
+    assert.deepEqual(await calls(), ['check', 'status'])
+    await page.click('#applyRelease')
+    assert.ok(await page.isHidden('#applyRelease'))
+    assert.ok(await page.isDisabled('#getRelease'))
+    assert.equal(await page.innerText('#updateMessage'), '正在通过 Orca 安装更新…')
+    await page.locator('#getRelease:enabled').waitFor()
+    assert.deepEqual(await calls(), ['check', 'status', 'install', 'status'])
+    assert.equal(await page.innerText('#version'), 'v1.4.2')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.2')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.4.2，等待面板重新加载')
+
+    for (const [stage, message, notes] of [
+      ['manual', '新版本需要重新授权', '请在 Orca 中审核。'],
+      ['latest', '当前已是最新版本', ''],
+      ['failed', '检查更新失败，请检查网络后重试', '']
+    ]) {
+      await queue({ stage, message, notes, current: '1.4.2' })
+      await page.click('#getRelease')
+      assert.equal(await page.innerText('#updateMessage'), message)
+      assert.equal(await page.textContent('#releaseNotes'), notes)
+      assert.ok(await page.isHidden('#applyRelease'))
+      assert.ok(await page.isEnabled('#getRelease'))
+    }
+    assert.deepEqual((await calls()).slice(4), ['check', 'check', 'check'])
+    await page.keyboard.press('Escape')
+    await dialog.waitFor({ state: 'hidden' })
+    assert.ok(await page.isVisible('#filters'))
+    await queue({ stage: 'checking', message: '正在检查更新…' })
+    await page.click('#updates')
+    await page.mouse.click(2, 2)
+    await dialog.waitFor({ state: 'hidden' })
+    const before = await calls()
+    await page.waitForTimeout(750)
+    assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
+    await queue({ stage: 'latest', message: '当前已是最新版本' })
+    await page.click('#updates')
+    await page.click('#dismissUpgrade')
+    await dialog.waitFor({ state: 'hidden' })
+    await page.click('#filter')
+    console.log('PASS on-demand checks, update dialog lifecycle, close behavior and contrast in both themes')
+  }
+
   const clear = page.getByRole('button', { name: '清除筛选条件' })
   const widths = [
     280, 300, 304, 320, 335, 390, 450, 499, 625, 650, 651, 673, 700, 768, 790, 791, 880, 1080, 1440
@@ -190,34 +301,32 @@ try {
       for (const width of widths) {
         await page.setViewportSize({ width, height: 800 })
         const overflow = await page.evaluate(() =>
-          ['html', 'header', '.actions', '.filter-group', '#filters'].filter((selector) => {
+          [
+            'html',
+            'header',
+            '.actions',
+            '.filter-group',
+            '#filters',
+            'footer',
+            '.footer-meta',
+            '#updates',
+            '#version'
+          ].filter((selector) => {
             const el = document.querySelector(selector)
             return el.scrollWidth > el.clientWidth
           })
         )
         assert.deepEqual(overflow, [], 'overflow at ' + width + 'px')
+        assert.ok((await page.isVisible('#version')) && (await page.isVisible('#updates')))
         assert.ok(await clear.locator('svg').isVisible())
       }
       if (open) await page.selectOption('#host', '')
     }
-    for (const hover of [false, true]) {
-      if (hover) await clear.hover()
-      else await page.mouse.move(0, 0)
-      const ratio = await clear.evaluate((button) => {
-        const luminance = (rgb) => {
-          const [r, g, b] = rgb.match(/\d+/g).map((c) => {
-            const v = Number(c) / 255
-            return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
-          })
-          return 0.2126 * r + 0.7152 * g + 0.0722 * b
-        }
-        const fg = luminance(getComputedStyle(button.querySelector('svg')).stroke)
-        const bg = luminance(getComputedStyle(button).backgroundColor)
-        return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05)
-      })
-      assert.ok(ratio >= 4.5, 'clear button contrast ' + ratio)
-    }
+    await checkContrast(clear)
+    await checkContrast(page.locator('#version'))
+    await checkContrast(page.locator('#updates'))
   }
+  await checkUpdateDialog()
   await clear.click()
   await check(defaults)
   assert.deepEqual(await saved(), defaults)

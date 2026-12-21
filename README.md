@@ -12,7 +12,9 @@
 orca plugin install OtherWow/orca-bot-attendance
 ```
 
-如果 Orca 要求授权，请先阅读下方的权限说明，再按终端提示执行带有 `--approve` 的命令。
+如果 Orca 要求授权，请先阅读下方的权限说明，再按提示审核。
+
+面板右下角显示当前版本。只有点击「检查更新」或「重新检查」时，插件才会查询 GitHub 版本标签，不会在后台轮询。通过社区市场或 Git 安装时，点击「更新至 v…」即可交给 Orca 更新。插件不申请额外权限，遇到权限变化时需在 Orca 中手动审核。
 
 后续版本通过 Orca 管理。可在插件页更新，或运行 `orca plugin list` 查看本机的插件键，再用 `orca plugin update` 更新。下面的命令以列表中的插件键为 `otherwow.bot-attendance` 为例，请保留实际显示的大小写。
 

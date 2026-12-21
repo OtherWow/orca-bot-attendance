@@ -58,6 +58,16 @@ try {
         plugin: {
           on() {},
           request: async (name, opts) => {
+            if (name === 'attendance.release') {
+              window.releaseCalls.push(opts.action)
+              return {
+                stage: 'available',
+                current: '1.4.1',
+                version: '1.4.2',
+                message: '发现新版本 v1.4.2',
+                notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
+              }
+            }
             if (name !== 'attendance.snapshot') throw Error('unexpected request')
             if (opts.refresh) window.refreshCalls++
             return book
@@ -65,11 +75,13 @@ try {
         }
       }
       window.refreshCalls = 0
+      window.releaseCalls = []
     },
     deflateRawSync(JSON.stringify(book)).toString('base64')
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
+  assert.equal(await page.innerText('#version'), 'v1.4.1')
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')
   await rows.first().waitFor()
@@ -176,6 +188,21 @@ try {
   }
   for (const range of ['3', '6']) await checkRolling(page, range)
   await checkProbe(page)
+  assert.deepEqual(await page.evaluate(() => window.releaseCalls), [])
+  for (const width of [280, 390, 673, 1440]) {
+    await page.setViewportSize({ width, height: 650 })
+    await page.click('#updates')
+    await page.locator('#applyRelease').waitFor()
+    for (const selector of ['footer', '#upgrade']) {
+      const fits = await page.locator(selector).evaluate((el) => {
+        const rect = el.getBoundingClientRect()
+        return rect.left >= 0 && rect.right <= innerWidth && el.scrollWidth <= el.clientWidth
+      })
+      assert.ok(fits, selector + ' overflow at ' + width)
+    }
+    await page.click('#dismissUpgrade')
+  }
+  assert.deepEqual(await page.evaluate(() => window.releaseCalls), Array(4).fill('check'))
   assert.deepEqual(errors, [])
   console.log('Browser checks passed')
 } finally {

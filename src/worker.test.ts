@@ -1394,7 +1394,7 @@ import { pathToFileURL } from 'node:url'
 // source.ts captures the data directory at import time. Load fresh modules for
 // each temporary profile and restore env before starting any worker.
 async function loadProfileModules(home: string, dataDir: string) {
-  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts'])
+  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts'])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
   const prevData = process.env.ORCA_USER_DATA_PATH
@@ -2056,8 +2056,8 @@ function makeFakeMacOrca(dir: string) {
 
 test('orcaDataDir, boardParentDir and childEnv cover darwin, win32 and posix without leaking secrets', () => {
   assert.equal(
-    orcaDataDir({}, '/Users/demo', 'darwin'),
-    '/Users/demo/Library/Application Support/orca'
+    orcaDataDir({}, '/home/demo', 'darwin'),
+    '/home/demo/Library/Application Support/orca'
   )
   assert.equal(
     orcaDataDir({ APPDATA: 'C:\\Users\\demo\\AppData\\Roaming' }, 'C:\\Users\\demo', 'win32'),
@@ -2076,7 +2076,7 @@ test('orcaDataDir, boardParentDir and childEnv cover darwin, win32 and posix wit
     '/home/demo/.cfg/orca'
   )
 
-  assert.equal(boardParentDir({}, '/Users/demo', 'darwin'), '/Users/demo/Library/Application Support')
+  assert.equal(boardParentDir({}, '/home/demo', 'darwin'), '/home/demo/Library/Application Support')
   assert.equal(
     boardParentDir({ APPDATA: 'C:\\Users\\demo\\AppData\\Roaming' }, 'C:\\Users\\demo', 'win32'),
     'C:\\Users\\demo\\AppData\\Roaming'
@@ -2102,11 +2102,11 @@ test('orcaDataDir, boardParentDir and childEnv cover darwin, win32 and posix wit
   assert.equal(winEnv.GITHUB_TOKEN, undefined)
 
   const macEnv = childEnv('darwin', {
-    HOME: '/Users/demo',
+    HOME: '/home/demo',
     ORCA_USER_DATA_PATH: '/tmp/orca',
     SECRET_API_KEY: 'must-never-leak'
   })
-  assert.equal(macEnv.HOME, '/Users/demo')
+  assert.equal(macEnv.HOME, '/home/demo')
   assert.equal(macEnv.PATH, '/usr/bin:/bin:/usr/sbin:/sbin')
   assert.equal(macEnv.ORCA_USER_DATA_PATH, '/tmp/orca')
   assert.equal(macEnv.SECRET_API_KEY, undefined)
@@ -2286,10 +2286,10 @@ test('win32 and darwin orcaFromPath and findOrcaApp enforce signatures, publishe
 test('pickPluginKey normalizes Windows paths case-insensitively while preserving macOS exact match', () => {
   const plugins = [
     { pluginKey: 'OtherWow.bot-attendance', status: 'running' },
-    { pluginKey: 'local.bot-attendance', source: { reference: 'C:\\Users\\Demo\\Plugins\\Bot-Attendance\\' } }
+    { pluginKey: 'local.bot-attendance', source: { reference: 'C:\\Profiles\\Demo\\Plugins\\Bot-Attendance\\' } }
   ]
   assert.equal(
-    pickPluginKey(plugins, 'c:/users/demo/plugins/bot-attendance', 'win32'),
+    pickPluginKey(plugins, 'c:/profiles/demo/plugins/bot-attendance', 'win32'),
     'local.bot-attendance'
   )
   assert.equal(
@@ -2298,8 +2298,8 @@ test('pickPluginKey normalizes Windows paths case-insensitively while preserving
   )
   assert.equal(
     pickPluginKey(
-      [{ pluginKey: 'local.bot-attendance', source: { reference: '/Users/Demo/Plugin' } }],
-      '/Users/Demo/Plugin',
+      [{ pluginKey: 'local.bot-attendance', source: { reference: '/home/Demo/Plugin' } }],
+      '/home/Demo/Plugin',
       'darwin'
     ),
     'local.bot-attendance'
@@ -2699,4 +2699,483 @@ test('profileStateFile and readSidebarHost resolve Windows/POSIX paths and read 
     assert.equal(await profileStateFile(tmp), null)
     assert.equal(await readSidebarHost(tmp), null)
   })
+})
+
+import { type InstalledPlugin, pluginRoot } from './entry.ts'
+import {
+  VERSION,
+  compareVersion,
+  isSafeGitRef,
+  isSafeHttpsUrl,
+  latestSemverTag,
+  parseGithubRepo,
+  parseGitTags,
+  resolveGit,
+  updater
+} from './update.ts'
+
+test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
+  const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
+  const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
+  assert.equal(VERSION, '1.4.1')
+  assert.equal(manifest.version, VERSION)
+  assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
+  assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
+  assert.equal(updater().request('status').current, VERSION)
+})
+
+test('strict stable tags compare numerically, independently of ordering or integer precision', () => {
+  assert.equal(compareVersion('1.4.1', '1.4.1'), 0)
+  assert.equal(compareVersion('1.10.1', '1.9.9'), 1)
+  assert.equal(compareVersion('1.10.100', '2.0.0'), -1)
+  assert.equal(compareVersion('1.4.9007199254740993', '1.4.9007199254740992'), 1)
+  const invalid = [
+    'V2.0.0',
+    '2.0.0',
+    'v01.2.3',
+    'v1.02.3',
+    'v1.2.03',
+    'v2.0.0-rc.1',
+    'v2.0.0+build',
+    'v2.0',
+    ' v3.0.0'
+  ]
+  assert.equal(latestSemverTag(invalid), null)
+  assert.equal(
+    latestSemverTag([...invalid, { name: 'v0.0.0' }, { name: 'v1.4.11' }, 'v1.4.9', null]),
+    '1.4.11'
+  )
+  const output = [
+    'a1b2\trefs/tags/v1.0.0',
+    'abcdef\trefs/tags/v1.0.0^{}',
+    '1234\trefs/heads/v5.0.0',
+    'a1b2\trefs/tags/v1.1.0',
+    ...invalid.map((tag) => 'c0de\trefs/tags/' + tag)
+  ].join('\r\n')
+  assert.deepEqual(parseGitTags(output), ['v1.0.0', 'v1.1.0'])
+})
+
+test('GitHub repository validation rejects credentials, lookalike hosts and normalized traversal', () => {
+  assert.equal(parseGithubRepo('https://github.com/Fork-Dev/board_1.2.git'), 'Fork-Dev/board_1.2')
+  assert.equal(
+    parseGithubRepo('https://github.com/OtherWow/orca-bot-attendance/'),
+    'OtherWow/orca-bot-attendance'
+  )
+  for (const value of [
+    null,
+    'org/repo',
+    'http://github.com/a/b',
+    'https://github.com.evil.example/a/b',
+    'https://user:pass@github.com/a/b',
+    'https://@github.com/a/b',
+    'https://github.com:8443/a/b',
+    'https://github.com/a/b#v2',
+    'https://github.com/a/b?ref=x',
+    'https://github.com/a/../x/y',
+    'https://github.com/a/%2e%2e',
+    'https://github.com/a/..',
+    'https://github.com/a/b/c',
+    'https://github.com/bad_org/name',
+    'https://github.com/-org/b',
+    'https://github.com/a/b c'
+  ])
+    assert.equal(parseGithubRepo(value), null)
+})
+
+test('catalog references are HTTPS URLs and refs cannot be options or traversal paths', () => {
+  assert.equal(isSafeHttpsUrl('https://catalog.example/org/index.git'), true)
+  for (const url of [
+    null,
+    '-x',
+    'http://example.com',
+    'https://',
+    'https://a@b.org',
+    'https://@b.org',
+    'https://a.org/a b',
+    'https://a.org/\nx'
+  ])
+    assert.equal(isSafeHttpsUrl(url), false)
+  for (const ref of ['main', 'release/1.4.x', 'ref_2-dev']) assert.equal(isSafeGitRef(ref), true)
+  for (const ref of ['', '-x', '../main', 'a..b', 'two words', 'main;echo', 'a:b', 'a\\b'])
+    assert.equal(isSafeGitRef(ref), false)
+})
+
+test('Git discovery considers only absolute directories and uses Windows executables on Windows', () => {
+  const win = { ProgramFiles: 'D:\\Apps', LOCALAPPDATA: 'D:\\Local', Path: 'relative;"D:\\Tools"' }
+  const dirs: string[] = []
+  const git = resolveGit(win, 'win32', (file) => {
+    dirs.push(file)
+    return file === 'D:\\Tools\\git.exe'
+  })
+  assert.equal(git, 'D:\\Tools\\git.exe')
+  assert.deepEqual(dirs, [
+    'D:\\Apps\\Git\\cmd\\git.exe',
+    'D:\\Apps\\Git\\bin\\git.exe',
+    'D:\\Local\\Programs\\Git\\cmd\\git.exe',
+    'D:\\Tools\\git.exe'
+  ])
+  assert.equal(
+    resolveGit({}, 'darwin', () => true),
+    '/usr/bin/git'
+  )
+  assert.equal(
+    resolveGit({}, 'darwin', (file) => file.startsWith('/opt/')),
+    '/opt/homebrew/bin/git'
+  )
+  assert.equal(
+    resolveGit({ PATH: 'relative:/custom' }, 'darwin', (file) => file === '/custom/git'),
+    '/custom/git'
+  )
+  assert.equal(
+    resolveGit({}, 'win32', () => false),
+    undefined
+  )
+})
+
+const releaseKey = 'Fork.bot-attendance'
+const catalog = { reference: 'https://github.com/example/catalog.git', ref: 'release/main' }
+const marketPlugin: InstalledPlugin = {
+  pluginKey: releaseKey,
+  version: VERSION,
+  repository: 'https://github.com/example/secondary',
+  source: {
+    kind: 'marketplace',
+    authorRepository: 'https://github.com/Fork/board',
+    url: 'https://github.com/example/mirror.git',
+    marketplace: catalog
+  }
+}
+const localArgs = ['--environment', 'local', '--json']
+const listArgs = ['plugin', 'list', ...localArgs]
+const installArgs = ['plugin', 'update', releaseKey, ...localArgs]
+const catalogArgs = ['plugin', 'catalog', 'add', catalog.reference, '--ref', catalog.ref, ...localArgs]
+
+function releaseFixture(
+  options: {
+    plugin?: InstalledPlugin
+    tags?: string[]
+    api?: () => Promise<Response>
+    gitOutput?: string
+    after?: string | null
+    catalogError?: 'unavailable' | 'refused'
+    updateError?: string
+    exit?: number
+  } = {}
+) {
+  const plugin = options.plugin ?? marketPlugin
+  const commands: { file: string; args: string[]; timeout: number; hidden: boolean }[] = []
+  const requests: { url: string; headers?: HeadersInit; signal?: AbortSignal | null }[] = []
+  let gitEnv: NodeJS.ProcessEnv = {}
+  let lists = 0
+  const engine = updater({
+    cli: () => 'orca',
+    git: () => 'git',
+    async fetch(url, init) {
+      requests.push({ url: String(url), headers: init?.headers, signal: init?.signal })
+      if (options.api) return options.api()
+      return Response.json((options.tags ?? ['v1.5.0']).map((name) => ({ name })))
+    },
+    async exec(file, args, opts) {
+      commands.push({ file, args, timeout: opts.timeout, hidden: opts.windowsHide })
+      if (file === 'git') {
+        gitEnv = opts.env
+        if (options.gitOutput == null) throw Error('offline')
+        return { stdout: options.gitOutput }
+      }
+      if (args[1] === 'list') {
+        if (lists && options.after === null) throw Error('worker reloading')
+        const version = lists++ ? (options.after ?? '1.5.0') : plugin.version
+        const plugins = [{ pluginKey: 'other.plugin' }, { ...plugin, version }]
+        return { stdout: JSON.stringify({ ok: true, result: { plugins } }) }
+      }
+      if (args[1] === 'catalog' && options.catalogError) {
+        if (options.catalogError === 'unavailable') throw Error('catalog unavailable')
+        return { stdout: '{"ok":false,"error":{"code":"approval_required"}}' }
+      }
+      if (args[1] === 'update' && options.updateError) {
+        const stdout = JSON.stringify({ ok: false, error: { code: options.updateError } })
+        if (options.exit) throw Object.assign(Error('command failed'), { code: options.exit, stdout })
+        return { stdout }
+      }
+      return { stdout: '{"ok":true}' }
+    }
+  })
+  async function settle() {
+    // All I/O here is mocked. Let pending promise callbacks finish before checking status.
+    await delay(0)
+    const result = engine.request('status')
+    assert.ok(result.stage !== 'checking' && result.stage !== 'installing')
+    return result
+  }
+  return {
+    engine,
+    requests,
+    commands,
+    settle,
+    gitEnv: () => gitEnv,
+    async check() {
+      assert.equal(engine.request('check').stage, 'checking')
+      return settle()
+    },
+    async install() {
+      assert.equal(engine.request('install').stage, 'installing')
+      return settle()
+    }
+  }
+}
+
+test('checks are on demand, coalesce and prefer the author repository to the catalog mirror', async () => {
+  const f = releaseFixture()
+  assert.equal(f.engine.request('status').stage, 'idle')
+  assert.equal(f.engine.request('install').stage, 'idle')
+  assert.equal(f.commands.length, 0)
+  assert.equal(f.requests.length, 0)
+  const checking = f.engine.request('check')
+  assert.equal(checking.stage, 'checking')
+  assert.equal(f.engine.request('check'), checking)
+  assert.equal(f.engine.request('install'), checking)
+  const available = await f.settle()
+  assert.equal(available.stage, 'available')
+  assert.equal(available.version, '1.5.0')
+  assert.equal(available.message, '发现新版本 v1.5.0')
+  assert.deepEqual(
+    f.commands.map((c) => c.args),
+    [listArgs]
+  )
+  assert.equal(f.requests.length, 1)
+  assert.equal(f.requests[0].url, 'https://api.github.com/repos/Fork/board/tags?per_page=100')
+  assert.deepEqual(f.requests[0].headers, {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'orca-bot-attendance/' + VERSION
+  })
+  assert.ok(f.requests[0].signal instanceof AbortSignal)
+  const installing = f.engine.request('install')
+  assert.equal(installing.message, '正在刷新 Orca 市场目录…')
+  assert.equal(f.engine.request('check'), installing)
+  assert.equal(f.engine.request('install'), installing)
+  const updated = await f.settle()
+  assert.equal(updated.stage, 'updated')
+  assert.equal(updated.current, '1.5.0')
+  assert.equal(updated.version, '1.5.0')
+  assert.equal(updated.notes, '')
+  assert.equal(f.engine.request('install'), updated)
+  assert.deepEqual(
+    f.commands.map((c) => c.args),
+    [listArgs, catalogArgs, installArgs, listArgs]
+  )
+  assert.deepEqual(
+    f.commands.map((c) => c.timeout),
+    [6500, 40000, 45000, 6500]
+  )
+  assert.ok(f.commands.every((c) => c.file === 'orca' && c.hidden))
+})
+
+test('equal and older tags never offer installation, even after a previously available release', async () => {
+  const tags = ['v1.5.0']
+  const f = releaseFixture({ tags })
+  assert.equal((await f.check()).stage, 'available')
+  tags[0] = 'v' + VERSION
+  const equal = await f.check()
+  assert.equal(equal.stage, 'latest')
+  assert.equal(equal.message, '当前已是最新版本')
+  assert.equal(equal.notes, '')
+  tags[0] = 'v1.3.9'
+  const older = await f.check()
+  assert.equal(older.stage, 'latest')
+  assert.equal(older.notes, '当前本地版本高于远端标签 v1.3.9')
+  assert.equal(f.engine.request('install'), older)
+  assert.deepEqual(
+    f.commands.map((c) => c.args),
+    [listArgs, listArgs, listArgs]
+  )
+})
+
+test('development, local directories and unknown sources only provide manual instructions', async () => {
+  for (const plugin of [
+    { ...marketPlugin, isDev: true },
+    { pluginKey: releaseKey, source: { kind: 'local-path' } },
+    { pluginKey: releaseKey }
+  ]) {
+    const f = releaseFixture({ plugin })
+    const state = await f.check()
+    assert.equal(state.stage, 'manual')
+    assert.equal(
+      state.notes,
+      plugin.source
+        ? '当前为本地目录安装，请拉取最新代码后在 Orca 重载或执行 orca plugin update ' + releaseKey
+        : '请在 Orca「设置 → 插件」中更新。'
+    )
+    assert.equal(f.engine.request('install'), state)
+    assert.deepEqual(
+      f.commands.map((c) => c.args),
+      [listArgs]
+    )
+  }
+})
+
+test('timeouts, HTTP errors and missing stable tags fall back to non-interactive Git', async () => {
+  for (const api of [
+    async () => {
+      throw Error('timeout')
+    },
+    async () => new Response('', { status: 403 }),
+    async () => Response.json([{ name: 'v9.0.0-beta' }])
+  ]) {
+    const f = releaseFixture({ api, gitOutput: 'a1b2\trefs/tags/v1.6.1\n' })
+    const state = await f.check()
+    assert.equal(state.stage, 'available')
+    assert.equal(state.version, '1.6.1')
+    assert.deepEqual(f.commands[1], {
+      file: 'git',
+      args: ['ls-remote', '--tags', '--refs', 'https://github.com/Fork/board.git'],
+      timeout: 35000,
+      hidden: true
+    })
+    assert.equal(f.gitEnv().GIT_TERMINAL_PROMPT, '0')
+    assert.equal(f.gitEnv().GITHUB_TOKEN, undefined)
+  }
+  const f = releaseFixture({
+    api: async () => {
+      throw Error('offline')
+    }
+  })
+  assert.equal((await f.check()).stage, 'failed')
+  assert.equal(f.engine.request('install').stage, 'failed')
+  const bad = releaseFixture({
+    plugin: { ...marketPlugin, source: { kind: 'git', authorRepository: 'https://example.com/org/repo' } }
+  })
+  assert.equal((await bad.check()).stage, 'failed')
+  assert.deepEqual(bad.requests, [])
+})
+
+test('marketplace refresh failures are non-fatal and unsafe catalog arguments are never used', async () => {
+  for (const catalogError of ['unavailable', 'refused'] as const) {
+    const failed = releaseFixture({ catalogError })
+    await failed.check()
+    assert.equal((await failed.install()).stage, 'updated')
+    assert.deepEqual(
+      failed.commands.map((c) => c.args),
+      [listArgs, catalogArgs, installArgs, listArgs]
+    )
+  }
+  for (const marketplace of [{ ...catalog, ref: '-bad' }, { reference: 'https://a@b.example' }]) {
+    const f = releaseFixture({ plugin: { ...marketPlugin, source: { kind: 'marketplace', marketplace } } })
+    await f.check()
+    assert.equal((await f.install()).stage, 'updated')
+    assert.deepEqual(
+      f.commands.map((c) => c.args),
+      [listArgs, installArgs, listArgs]
+    )
+  }
+})
+
+test('an unavailable post-update list cannot confirm success, and catalog refs are optional', async () => {
+  const f = releaseFixture({
+    plugin: { ...marketPlugin, source: { kind: 'marketplace', marketplace: { reference: catalog.reference } } },
+    after: null
+  })
+  await f.check()
+  assert.equal(f.requests[0].url, 'https://api.github.com/repos/example/secondary/tags?per_page=100')
+  const result = await f.install()
+  assert.equal(result.stage, 'manual')
+  assert.equal(result.current, VERSION)
+  assert.equal(result.message, '无法确认更新后的版本')
+  assert.deepEqual(f.commands[1].args, ['plugin', 'catalog', 'add', catalog.reference, ...localArgs])
+})
+
+test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
+  const partial = releaseFixture({ after: '1.4.2' })
+  await partial.check()
+  const result = await partial.install()
+  assert.equal(result.stage, 'manual')
+  assert.equal(result.current, '1.4.2')
+  assert.equal(result.version, '1.5.0')
+  assert.equal(result.message, '已更新至 v1.4.2')
+  assert.match(result.notes, /30 分钟/)
+  const lag = releaseFixture({ after: VERSION })
+  await lag.check()
+  const unchanged = await lag.install()
+  assert.equal(unchanged.stage, 'manual')
+  assert.equal(unchanged.message, '社区市场暂未同步至 v1.5.0')
+  assert.equal(unchanged.version, '1.5.0')
+  assert.match(unchanged.notes, /从 Git URL 添加/)
+})
+
+test('Git updates bypass the catalog and verify the installed version even for a pinned branch', async () => {
+  const plugin = { pluginKey: releaseKey, source: { kind: 'git', url: 'https://github.com/Fork/direct.git' } }
+  for (const after of [VERSION, '1.5.1']) {
+    const f = releaseFixture({ plugin, after })
+    assert.equal((await f.check()).stage, 'available')
+    assert.equal(f.requests[0].url, 'https://api.github.com/repos/Fork/direct/tags?per_page=100')
+    const result = await f.install()
+    assert.deepEqual(
+      f.commands.map((c) => c.args),
+      [listArgs, installArgs, listArgs]
+    )
+    assert.equal(result.current, after)
+    if (after === VERSION) {
+      assert.equal(result.stage, 'manual')
+      assert.match(result.notes, /固定在特定提交或分支/)
+    } else {
+      assert.equal(result.stage, 'updated')
+      assert.equal(result.version, after)
+    }
+  }
+})
+
+test('Orca errors on nonzero exits and JSON failures never trigger an automatic retry or consent', async () => {
+  for (const [code, exit, stage, message] of [
+    ['approval_required', 3, 'manual', '新版本需要重新授权'],
+    ['approval_stale', 3, 'manual', '新版本需要重新授权'],
+    ['git_auth_failed', 1, 'failed', 'Git 凭据不可用，无法拉取更新'],
+    ['other', 0, 'failed', '更新失败，请稍后重试或在 Orca 插件页手动更新']
+  ] as const) {
+    const f = releaseFixture({ updateError: code, exit })
+    await f.check()
+    const result = await f.install()
+    assert.equal(result.stage, stage)
+    assert.equal(result.message, message)
+    if (stage === 'manual') assert.ok(result.notes.endsWith('orca plugin update ' + releaseKey))
+    assert.equal(f.engine.request('install'), result)
+    assert.deepEqual(
+      f.commands.map((c) => c.args),
+      [listArgs, catalogArgs, installArgs]
+    )
+  }
+})
+
+test('worker release requests stay idle during snapshots and ticks and are disposed on stop', async () => {
+  const f = releaseFixture()
+  let stop!: () => Promise<void>
+  const worker = await mountWorker({
+    default(orca) {
+      stop = start(
+        orca,
+        async () => input(),
+        () => t,
+        10,
+        undefined,
+        undefined,
+        undefined,
+        f.engine
+      )
+    }
+  })
+  try {
+    await worker.request('attendance.snapshot', { refresh: false, open: true })
+    await delay(35)
+    assert.equal((await worker.request('attendance.release', { action: 'status' })).stage, 'idle')
+    assert.equal(f.commands.length, 0)
+    assert.equal(f.requests.length, 0)
+    assert.equal((await worker.request('attendance.release', { action: 'check' })).stage, 'checking')
+    await f.settle()
+    assert.equal((await worker.request('attendance.release', { action: 'status' })).stage, 'available')
+  } finally {
+    await stop()
+  }
+  try {
+    await assert.rejects(worker.request('attendance.release', { action: 'status' }))
+  } finally {
+    await worker.deactivate()
+  }
 })
