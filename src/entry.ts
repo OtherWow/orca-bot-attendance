@@ -618,36 +618,148 @@ export async function openInOrca(target: string, sidebar = false) {
 }
 
 export type RightSidebarProbe = { open: boolean; revision: number }
+export type WorkspaceEntry = { id: string; path: string; hostId: string | null }
+export type BoardSidebarHooks = {
+  readRightSidebar?: () => Promise<RightSidebarProbe | null>
+  toggleRightSidebar?: () => Promise<boolean>
+  listWorkspaces?: () => Promise<WorkspaceEntry[]>
+  readWorkspaceContext?: () => Promise<{ workspaceId?: string } | null>
+  platform?: NodeJS.Platform
+}
 
-export function openCommand(
+export function pathContains(
+  dir: string,
+  target: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  if (!dir || !target) return false
+  const mod = platform === 'win32' ? path.win32 : path.posix
+  const normalize = (p: string) => {
+    const clean = platform === 'win32' ? p.replaceAll('/', '\\') : p
+    const resolved = mod.resolve(clean)
+    return platform === 'win32' ? resolved.toLowerCase() : resolved
+  }
+  const base = normalize(dir)
+  const child = normalize(target)
+  const rel = mod.relative(base, child)
+  return rel === '' || (rel !== '..' && !rel.startsWith('..' + mod.sep) && !mod.isAbsolute(rel))
+}
+
+export function isBotGroupPath(folderPath: unknown): boolean {
+  if (typeof folderPath !== 'string' || !folderPath) return false
+  return /\/\.orca\/bots\/group-[^/]+\/?$/i.test(folderPath.replaceAll('\\', '/'))
+}
+
+export function findBoardWorkspaceId(
+  workspaces: readonly WorkspaceEntry[],
+  targetFile: string,
+  platform: NodeJS.Platform = process.platform
+): string | null {
+  let best: { id: string; len: number } | null = null
+  const mod = platform === 'win32' ? path.win32 : path.posix
+  for (const ws of workspaces) {
+    if (ws.hostId !== null && ws.hostId !== 'local') continue
+    if (!ws.id || !ws.path || !pathContains(ws.path, targetFile, platform)) continue
+    const clean = platform === 'win32' ? ws.path.replaceAll('/', '\\') : ws.path
+    const norm = mod.resolve(clean)
+    if (!best || norm.length > best.len) best = { id: ws.id, len: norm.length }
+  }
+  return best?.id ?? null
+}
+
+export function createBoardController(
   getFile = () => boardFile(boardParentDir()),
   open = openInOrca,
-  readRightSidebar?: () => Promise<RightSidebarProbe | null>,
-  collapseRightSidebar?: () => Promise<boolean>
+  hooks: BoardSidebarHooks = {}
 ) {
+  const {
+    readRightSidebar,
+    toggleRightSidebar,
+    listWorkspaces,
+    readWorkspaceContext,
+    platform = process.platform
+  } = hooks
   let opening: Promise<string> | undefined
+  let sidebarQueue = Promise.resolve()
   let collapsedRevision: number | undefined
-  async function launch() {
-    let opened = false
+  let restoredRevision: number | undefined
+  let restorePending = false
+  let boardWorkspaceId: string | null = null
+  let lastWorkspaceId: string | null = null
+
+  const enqueueSidebar = (task: () => Promise<void>) => {
+    sidebarQueue = sidebarQueue.then(task, task)
+    return sidebarQueue
+  }
+
+  async function resolveBoardWorkspace(targetFile: string, beforeId: string | null) {
+    if (listWorkspaces) {
+      try {
+        const list = await listWorkspaces()
+        const matched = findBoardWorkspaceId(list, targetFile, platform)
+        if (matched) return matched
+      } catch {
+        /* Fall back to live workspace context when workspace.list is unavailable. */
+      }
+    }
+    if (readWorkspaceContext) {
+      try {
+        const ctx = await readWorkspaceContext()
+        if (ctx?.workspaceId && (ctx.workspaceId !== beforeId || beforeId === null)) return ctx.workspaceId
+      } catch {
+        /* Keep boardWorkspaceId null if live context is unavailable. */
+      }
+    }
+    return null
+  }
+
+  async function isGroupWorkspace(workspaceId: string) {
+    if (!listWorkspaces) return false
     try {
-      opened = await open(await getFile())
+      const list = await listWorkspaces()
+      const ws = list.find((item) => item.id === workspaceId)
+      return ws ? isBotGroupPath(ws.path) : false
+    } catch {
+      return false
+    }
+  }
+
+  async function launch() {
+    const beforeId = lastWorkspaceId
+    let opened = false
+    let targetFile = ''
+    try {
+      targetFile = await getFile()
+      opened = await open(targetFile)
     } catch {
       /* Never overwrite a conflicting local directory. */
     }
     if (opened) {
-      if (readRightSidebar && collapseRightSidebar) {
-        try {
-          const sidebar = await readRightSidebar()
-          if (sidebar && !sidebar.open) {
-            collapsedRevision = undefined
-          } else if (sidebar?.open && sidebar.revision !== collapsedRevision) {
-            if (await collapseRightSidebar()) {
-              collapsedRevision = sidebar.revision
+      if (readRightSidebar && toggleRightSidebar) {
+        await enqueueSidebar(async () => {
+          try {
+            const resolvedBoardId = targetFile ? await resolveBoardWorkspace(targetFile, beforeId) : null
+            if (resolvedBoardId) boardWorkspaceId = resolvedBoardId
+            const sidebar = await readRightSidebar()
+            if (sidebar) {
+              const effectivelyOpen =
+                (sidebar.open && sidebar.revision !== collapsedRevision) ||
+                (!sidebar.open && sidebar.revision === restoredRevision)
+              if (!effectivelyOpen) {
+                if (!sidebar.open) {
+                  collapsedRevision = undefined
+                  restoredRevision = undefined
+                }
+              } else if (await toggleRightSidebar()) {
+                collapsedRevision = sidebar.open ? sidebar.revision : undefined
+                restoredRevision = undefined
+                restorePending = true
+              }
             }
+          } catch {
+            /* Sidebar collapse is best-effort and must never fail board opening. */
           }
-        } catch {
-          /* Sidebar collapse is best-effort and must never fail board opening. */
-        }
+        })
       }
       return '已打开 Bot 工作面板'
     }
@@ -655,9 +767,64 @@ export function openCommand(
     if (await open('', true).catch(() => false)) return '已请求侧栏。若群聊隐藏侧栏，' + fallback
     return '未能打开独立工作区。' + fallback
   }
-  return () =>
-    opening ??
-    (opening = launch().finally(() => {
-      opening = undefined
-    }))
+
+  function runOpen() {
+    return (
+      opening ??
+      (opening = launch().finally(() => {
+        opening = undefined
+      }))
+    )
+  }
+
+  function onWorkspaceChanged(context: { workspaceId?: string; displayName?: string } | null) {
+    const nextId = context?.workspaceId ?? null
+    if (nextId) lastWorkspaceId = nextId
+    if (!readRightSidebar || !toggleRightSidebar) return Promise.resolve()
+    return enqueueSidebar(async () => {
+      if (!restorePending || !nextId) return
+      if (!boardWorkspaceId && context?.displayName === title) {
+        boardWorkspaceId = nextId
+        return
+      }
+      if (boardWorkspaceId && nextId === boardWorkspaceId) return
+      if (await isGroupWorkspace(nextId)) return
+      try {
+        const sidebar = await readRightSidebar()
+        if (!sidebar) {
+          restorePending = false
+          return
+        }
+        const alreadyOpen = sidebar.open && sidebar.revision !== collapsedRevision
+        if (alreadyOpen) {
+          collapsedRevision = undefined
+          restoredRevision = undefined
+          restorePending = false
+          return
+        }
+        const stalePreCollapse = sidebar.open && sidebar.revision === collapsedRevision
+        if (await toggleRightSidebar()) {
+          restoredRevision = stalePreCollapse ? undefined : sidebar.revision
+        }
+        collapsedRevision = undefined
+        restorePending = false
+      } catch {
+        restorePending = false
+      }
+    })
+  }
+
+  return { open: runOpen, onWorkspaceChanged }
+}
+
+export function openCommand(
+  getFile = () => boardFile(boardParentDir()),
+  open = openInOrca,
+  readRightSidebar?: () => Promise<RightSidebarProbe | null>,
+  collapseRightSidebar?: () => Promise<boolean>
+) {
+  return createBoardController(getFile, open, {
+    readRightSidebar,
+    toggleRightSidebar: collapseRightSidebar
+  }).open
 }

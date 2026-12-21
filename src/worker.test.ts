@@ -318,7 +318,14 @@ test('xlsx uses literal strings and includes two XML sheets', () => {
 })
 
 import { syncLocal, syncPeers, transition } from './native.ts'
-import { openCommand, pickPluginKey } from './entry.ts'
+import {
+  createBoardController,
+  findBoardWorkspaceId,
+  isBotGroupPath,
+  openCommand,
+  pathContains,
+  pickPluginKey
+} from './entry.ts'
 import { type LocalTurn } from './source.ts'
 function native(start = t, end = 0, uid = '1/3'): LocalTurn {
   return {
@@ -563,6 +570,189 @@ test('a simultaneous command pair shares one request and auto-collapses an open 
     ['/fixed', false],
     ['', true]
   ])
+})
+test('pathContains, isBotGroupPath and findBoardWorkspaceId work across Windows and POSIX', () => {
+  assert.equal(
+    pathContains('C:\\Users\\demo', 'C:\\Users\\demo\\AppData\\Roaming\\Bot 工作面板\\file.orca', 'win32'),
+    true
+  )
+  assert.equal(pathContains('C:\\Users\\demo', 'C:\\Users\\demo2\\file.orca', 'win32'), false)
+  assert.equal(pathContains('C:\\Users\\demo', 'D:\\Users\\demo\\file.orca', 'win32'), false)
+  assert.equal(pathContains('/Users/demo', '/Users/demo/Library/Application Support/file', 'darwin'), true)
+  assert.equal(pathContains('/Users/demo', '/Users/demo-other/file', 'darwin'), false)
+
+  assert.equal(isBotGroupPath('C:\\Users\\demo\\.orca\\bots\\group-ai\\'), true)
+  assert.equal(isBotGroupPath('/Users/demo/.orca/bots/group-team'), true)
+  assert.equal(isBotGroupPath('C:\\Users\\demo\\.orca\\bots\\bot-1'), false)
+  assert.equal(isBotGroupPath(null), false)
+
+  const targetWin = 'C:\\Users\\demo\\AppData\\Roaming\\Bot 工作面板\\Bot 工作面板.bot-attendance-orca'
+  assert.equal(
+    findBoardWorkspaceId(
+      [
+        { id: 'remote:1', path: 'C:\\Users\\demo', hostId: 'runtime:peer' },
+        { id: 'folder:home', path: 'C:\\Users\\demo', hostId: 'local' },
+        { id: 'folder:bot1', path: 'C:\\Users\\demo\\.orca\\bots\\bot-1', hostId: 'local' }
+      ],
+      targetWin,
+      'win32'
+    ),
+    'folder:home'
+  )
+  assert.equal(
+    findBoardWorkspaceId(
+      [
+        { id: 'folder:home', path: 'C:\\Users\\demo', hostId: 'local' },
+        { id: 'folder:board', path: 'C:\\Users\\demo\\AppData\\Roaming\\Bot 工作面板', hostId: null }
+      ],
+      targetWin,
+      'win32'
+    ),
+    'folder:board'
+  )
+})
+test('board controller auto-restores right sidebar after leaving standalone board, skipping board/group/manual states', async () => {
+  const workspaces = [
+    { id: 'folder:home', path: 'C:\\Users\\demo', hostId: 'local' },
+    { id: 'folder:group1', path: 'C:\\Users\\demo\\.orca\\bots\\group-1', hostId: 'local' },
+    { id: 'folder:bot1', path: 'C:\\Users\\demo\\.orca\\bots\\bot-1', hostId: 'local' },
+    { id: 'folder:bot2', path: 'C:\\Users\\demo\\.orca\\bots\\bot-2', hostId: 'local' }
+  ]
+  const boardFilePath = 'C:\\Users\\demo\\AppData\\Roaming\\Bot 工作面板\\Bot 工作面板.bot-attendance-orca'
+  let sidebar: { open: boolean; revision: number } | null = { open: true, revision: 10 }
+  let toggles = 0
+  const ctrl = createBoardController(
+    async () => boardFilePath,
+    async () => true,
+    {
+      readRightSidebar: async () => sidebar,
+      toggleRightSidebar: async () => {
+        toggles++
+        return true
+      },
+      listWorkspaces: async () => workspaces,
+      platform: 'win32'
+    }
+  )
+
+  // Initial open collapses the open right sidebar.
+  assert.equal(await ctrl.open(), '已打开 Bot 工作面板')
+  assert.equal(toggles, 1)
+  sidebar = { open: false, revision: 11 }
+
+  // Staying in board workspace, empty/id-less context, or switching to a Bot group keeps restore pending without toggling.
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:home' })
+  await ctrl.onWorkspaceChanged(null)
+  await ctrl.onWorkspaceChanged({})
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:group1' })
+  assert.equal(toggles, 1)
+
+  // Switching to a single Bot restores the right sidebar once.
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:bot1' })
+  assert.equal(toggles, 2)
+  // Stale DB revision still shows open=false right after restore: opening board again immediately collapses again.
+  assert.equal(await ctrl.open(), '已打开 Bot 工作面板')
+  assert.equal(toggles, 3)
+
+  // Fast return to single Bot before collapse flushes: DB still shows open=true at same revision -> still restores.
+  sidebar = { open: true, revision: 20 }
+  assert.equal(await ctrl.open(), '已打开 Bot 工作面板')
+  assert.equal(toggles, 4)
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:bot2' })
+  assert.equal(toggles, 5)
+  // Further workspace switches do nothing once restored.
+  sidebar = { open: false, revision: 22 }
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:bot1' })
+  assert.equal(toggles, 5)
+
+  // If user manually re-opens right sidebar while on the board (newer revision, open=true), switching away must not close it.
+  sidebar = { open: true, revision: 30 }
+  assert.equal(await ctrl.open(), '已打开 Bot 工作面板')
+  assert.equal(toggles, 6)
+  sidebar = { open: true, revision: 32 }
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:bot1' })
+  assert.equal(toggles, 6)
+
+  // If right sidebar was originally closed, opening and leaving the board must never open it.
+  sidebar = { open: false, revision: 40 }
+  assert.equal(await ctrl.open(), '已打开 Bot 工作面板')
+  await ctrl.onWorkspaceChanged({ workspaceId: 'folder:bot1' })
+  assert.equal(toggles, 6)
+})
+test('worker openBoard and workspace.changed wire commands.run collapse and auto-restore without refusals', async () => {
+  const base = path.resolve(os.tmpdir(), 'orca-attendance-demo-home')
+  const boardTarget = path.join(base, 'Bot 工作面板', 'Bot 工作面板.bot-attendance-orca')
+  const groupDir = path.join(base, '.orca', 'bots', 'group-team')
+  const botDir = path.join(base, '.orca', 'bots', 'bot-1')
+  let sidebar: { open: boolean; revision: number } = { open: true, revision: 5 }
+  const host = mockHost({
+    results: {
+      'commands.run': ({ action }: { action: string }) => {
+        if (action === 'sidebar.right.toggle') {
+          sidebar = { open: !sidebar.open, revision: sidebar.revision + 1 }
+          return { ran: true }
+        }
+        return { ran: false }
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: 'folder:home', kind: 'folder', name: '~', path: base, branch: null, hostId: 'local' },
+          { id: 'folder:grp', kind: 'folder', name: 'Team', path: groupDir, branch: null, hostId: 'local' },
+          { id: 'folder:bot', kind: 'folder', name: 'Bot', path: botDir, branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'workspace.readContext': { workspaceId: 'folder:home', branch: '', displayName: '~', terminals: [] }
+    }
+  })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({ ...input(), turns: [], page: null }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          updater,
+          {
+            getFile: async () => boardTarget,
+            open: async () => true,
+            readRightSidebar: async () => sidebar
+          }
+        )
+      },
+      deactivate: () => stop()
+    },
+    { host }
+  )
+  try {
+    assert.equal(await worker.command('openBoard'), '已打开 Bot 工作面板')
+    assert.equal(sidebar.open, false)
+    assert.equal(host.callsOf('commands.run').length, 1)
+
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'folder:home', branch: '', displayName: '~', terminals: [] }
+    })
+    assert.equal(sidebar.open, false)
+
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'folder:grp', branch: '', displayName: 'Team', terminals: [] }
+    })
+    assert.equal(sidebar.open, false)
+
+    await worker.emit('workspace.changed', {
+      context: { workspaceId: 'folder:bot', branch: '', displayName: 'Bot', terminals: [] }
+    })
+    assert.equal(sidebar.open, true)
+    assert.equal(host.callsOf('commands.run').length, 2)
+    assert.deepEqual(worker.refusals, [])
+  } finally {
+    await worker.deactivate()
+  }
 })
 test('an unavailable peer cannot delay first draw or a local native settlement', async () => {
   let now = t + 100
@@ -2890,7 +3080,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.7')
+  assert.equal(VERSION, '1.4.8')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3332,14 +3522,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.8']) {
+    for (const after of [VERSION, '1.4.9']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.8')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.9')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3389,13 +3579,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.8' })
+  const partial = releaseFixture({ after: '1.4.9' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.8')
+  assert.equal(result.current, '1.4.9')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.8')
+  assert.equal(result.message, '已更新至 v1.4.9')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
