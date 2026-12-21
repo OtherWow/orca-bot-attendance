@@ -689,6 +689,14 @@ h1 {
   margin-left: auto;
   gap: 7px;
 }
+.filter-group {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.light .filter-group {
+  --finished: var(--blue);
+}
 .toggle {
   border-radius: 6px;
   background: var(--panel);
@@ -697,6 +705,7 @@ h1 {
   gap: 1px;
 }
 .actions > button,
+.filter-group > button,
 .toggle button,
 #zoom,
 #reset,
@@ -724,9 +733,29 @@ h1 {
   font-weight: 600;
 }
 #filter.selected,
-#filter[aria-expanded='true'] {
+#filter[aria-expanded='true'],
+#clearFilters {
   color: var(--finished);
   border-color: color-mix(in srgb, var(--finished) 40%, transparent);
+}
+#filter.selected {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+#clearFilters {
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: -1px;
+  padding: 0 6px;
+}
+#clearFilters i svg {
+  width: 11px;
+  height: 11px;
+}
+#clearFilters:focus-visible,
+#filter:focus-visible {
+  position: relative;
+  z-index: 1;
 }
 #filter i svg {
   width: 11px;
@@ -1200,6 +1229,7 @@ footer {
     gap: 5px;
   }
   .actions > button,
+  .filter-group > button,
   .toggle button {
     padding: 0 7px;
     font-size: 11.5px;
@@ -1301,7 +1331,8 @@ footer {
   .ticks time {
     font-size: 10px;
   }
-  .actions > button {
+  .actions > button,
+  .filter-group > button {
     padding-inline: 9px;
   }
 }
@@ -1320,6 +1351,7 @@ footer {
     gap: 4px;
   }
   .actions > button,
+  .filter-group > button,
   .toggle button {
     font-size: 11px;
     padding: 0 6px;
@@ -1338,6 +1370,7 @@ footer {
 }
 @media (max-width: 335px) {
   .actions > button,
+  .filter-group > button,
   .toggle button,
   .range .toggle button {
     padding: 0 4px;
@@ -1379,6 +1412,7 @@ footer {
     padding-inline: 5px;
   }
   .actions > button,
+  .filter-group > button,
   .toggle button {
     padding-inline: 3px;
   }

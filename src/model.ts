@@ -49,6 +49,7 @@ export type Book = {
   localAt?: number
   remoteAt?: number
   peerSeenAt?: Record<string, number>
+  hostNames?: Record<string, string>
   peerPending?: boolean
   remotePageAt?: number
   liveOnly?: (Identity & { seen: number })[]
@@ -351,8 +352,10 @@ export function activity(
   return { active, waiting, unverified, uncertain, label, short }
 }
 
-export function hostName(host: string) {
-  return host === 'local' ? '本机' : '配对 · ' + host.replace(/^runtime:/, '').slice(0, 8)
+export function hostName(host: string, names?: Record<string, string>) {
+  if (host === 'local') return '本机'
+  const label = names?.[host]?.trim()
+  return '配对 · ' + (label ? label.slice(0, 32) : host.replace(/^runtime:/, '').slice(0, 8))
 }
 const peerStamp = (book: Book, host: string) => book.peerSeenAt?.[host] ?? book.remoteAt ?? 0
 function longOffline(book: Book, host: string, now: number, pending: boolean) {

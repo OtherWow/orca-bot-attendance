@@ -271,26 +271,44 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
 
 export function syncPeers(b: Book, page: Inputs['page'], now: number, asOf = now) {
   if (now < (b.remoteAt ?? 0)) return
+  const known = Array.isArray(page?.knownPeers)
+    ? new Set([...page.knownPeers, ...page.hosts, ...page.omitted])
+    : null
+  const paired = (host: string) => host !== 'local' && (!known || known.has(host))
   const data = assemble(
     {
-      page: page ? { ...page, rows: page.rows.filter((r) => r.host !== 'local') } : null,
+      page: page ? { ...page, rows: page.rows.filter((r) => paired(r.host)) } : null,
       roster: [],
       members: [],
       turns: []
     },
     now
   )
-  if (page && b.bots.some((bot) => bot.host !== 'local' && !page.hosts.includes(bot.host))) {
+  if (page && b.bots.some((bot) => paired(bot.host) && !page.hosts.includes(bot.host))) {
     data.warnings.push('配对主机未覆盖')
     data.complete = false
   }
   b.liveOnly = (data.liveOnly ?? []).map((id) => ({ ...id, seen: now }))
+  // Keep unpaired sessions at their last observed instant until normal retention expires.
+  const retained: Session[] = []
+  const sessions: Session[] = []
+  for (const s of b.sessions) {
+    if (local(s.bot)) retained.push(s)
+    else if (known && !known.has(s.bot.slice(0, s.bot.indexOf('/')))) {
+      if (s.state !== 'done') {
+        s.lost = true
+        s.absent = true
+        delete s.recheck
+      }
+      retained.push(s)
+    } else sessions.push(s)
+  }
   const peer = {
     ...empty(),
     native: true,
-    bots: b.bots.filter((v) => v.host !== 'local'),
-    groups: b.groups.filter((g) => g.host !== 'local'),
-    sessions: b.sessions.filter((s) => !local(s.bot)),
+    bots: b.bots.filter((v) => paired(v.host)),
+    groups: b.groups.filter((g) => paired(g.host)),
+    sessions,
     history: b.history.filter((h) => !local(h.bot)),
     pauses: b.pauses?.filter((h) => !local(h.bot))
   }
@@ -324,11 +342,12 @@ export function syncPeers(b: Book, page: Inputs['page'], now: number, asOf = now
   for (const host of page?.hosts ?? [])
     if (host !== 'local' && !page?.partial && !page?.omitted?.includes(host))
       (b.peerSeenAt ??= {})[host] = now
-  if (b.peerSeenAt) {
-    const hosts = new Set([...peer.bots, ...peer.groups].map((v) => v.host))
-    for (const host of Object.keys(b.peerSeenAt)) if (!hosts.has(host)) delete b.peerSeenAt[host]
-  }
-  b.sessions = [...b.sessions.filter((v) => local(v.bot)), ...peer.sessions]
+  if (page?.hostNames) b.hostNames = { ...b.hostNames, ...page.hostNames }
+  const hosts = new Set([...peer.bots, ...peer.groups].map((v) => v.host))
+  for (const map of [b.peerSeenAt, b.hostNames])
+    if (map) for (const host of Object.keys(map)) if (!hosts.has(host)) delete map[host]
+  if (b.hostNames && !Object.keys(b.hostNames).length) delete b.hostNames
+  b.sessions = [...retained, ...peer.sessions]
   b.history = [...b.history.filter((v) => local(v.bot)), ...peer.history]
   b.pauses = [...(b.pauses ?? []).filter((v) => local(v.bot)), ...(peer.pauses ?? [])]
   for (const row of page?.rows ?? [])

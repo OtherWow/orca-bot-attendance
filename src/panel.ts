@@ -87,6 +87,7 @@ let book: Book = empty(),
 let now = Date.now(),
   revision = 0
 const day = (n: number) => dateBJ(n).slice(5).replace('-', '/')
+const displayHost = (h: string) => hostName(h, book.hostNames)
 const state = $<HTMLSelectElement>('state')
 const chart = $('chart'),
   viewport = $('viewport')
@@ -107,7 +108,7 @@ function review() {
           '<h3>' +
           esc(row.bot.name) +
           ' <small>· ' +
-          esc(hostName(row.bot.host)) +
+          esc(displayHost(row.bot.host)) +
           '</small></h3>' +
           event(part.span)
       )
@@ -140,7 +141,7 @@ function identity(r: Row) {
   const { name, host, agent } = r.bot
   const kind =
     agent === 'antigravity' ? 'AGY' : agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent
-  const sub = hostName(host) + (kind ? ' · ' + kind : '')
+  const sub = displayHost(host) + (kind ? ' · ' + kind : '')
   return `<div class="identity"><i class="avatar ${['codex', 'claude'].includes(agent) ? agent : ''}">${icon('bot')}</i><div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
 }
 function status(r: Row) {
@@ -334,7 +335,7 @@ function render() {
   const hosts = [...new Set([...book.bots, ...book.groups].map((b) => b.host))]
   options(
     host,
-    hosts.map((h) => [h, hostName(h)]),
+    hosts.map((h) => [h, displayHost(h)]),
     filters.host
   )
   options(
@@ -343,7 +344,7 @@ function render() {
       .filter((g) => !host.value || host.value === g.host)
       .map((g) => [
         g.id,
-        g.name + ' · ' + (g.complete ? g.members.length + ' 个 Bot' : hostName(g.host) + ' · 名册未同步')
+        g.name + ' · ' + (g.complete ? g.members.length + ' 个 Bot' : displayHost(g.host) + ' · 名册未同步')
       ]),
     filters.group
   )
@@ -357,7 +358,7 @@ function render() {
       [
         b.name,
         b.agent,
-        hostName(b.host),
+        displayHost(b.host),
         ...book.groups.filter((g) => g.members.includes(b.id)).map((g) => g.name)
       ]
         .join(' ')
@@ -404,8 +405,9 @@ function render() {
   const blocked = summary.waiting
   const selectedFilter = !!(q || scope || host.value || state.value !== 'all' || sort.value !== 'state')
   $('filter').classList.toggle('selected', selectedFilter)
+  $('clearFilters').hidden = !selectedFilter
   $('heading').textContent =
-    (scope?.name || (host.value ? hostName(host.value) : '全部 Bot')) + ' · 今日工作时段'
+    (scope?.name || (host.value ? displayHost(host.value) : '全部 Bot')) + ' · 今日工作时段'
   $('heading').title = $('heading').textContent || ''
   $('day').textContent = dateBJ(now)
   $('active').textContent = summary.label
@@ -840,7 +842,7 @@ function draw(rows: Row[]) {
         rolling(range) ? window.devicePixelRatio : 0
       )
       const name = esc(r.bot.name),
-        host = hostName(r.bot.host)
+        host = displayHost(r.bot.host)
       const outside = r.elsewhere.length ? ' · 其他来源进行中' : ''
       const meta =
         name +
@@ -1221,6 +1223,7 @@ group.onchange = () => {
 state.onchange = () => updateFilters({ ...filters, state: state.value })
 sort.onchange = () => updateFilters({ ...filters, sort: sort.value })
 $('reset').onclick = () => updateFilters(defaultFilters())
+$('clearFilters').onclick = () => updateFilters(defaultFilters())
 let hide: number
 function toast(s: string) {
   $('toast').textContent = s

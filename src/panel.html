@@ -11,7 +11,7 @@
   <div class="signal"><span class="pill live" id="active"></span><span class="pill" id="blocked"></span><span class="fresh"><span id="localSync">本机 <time id="updated"></time></span><span id="peerSync" hidden>配对 <time id="peerTime"></time></span></span></div>
   <div class="actions">
    <div class="toggle"><button data-view="timeline">时间条</button><button data-view="list">明细表</button></div>
-   <button id="filter" aria-controls="filters" aria-expanded="false">筛选 <i data-i="down"></i></button>
+   <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false">筛选 <i data-i="down"></i></button><button id="clearFilters" hidden aria-label="清除筛选条件" title="清除筛选条件"><i data-i="close"></i></button></div>
    <button id="refresh">刷新</button>
   </div>
   <div id="filters" hidden>

@@ -40,6 +40,7 @@ const book = {
   ...pending,
   peerPending: false,
   native: true,
+  hostNames: { peer: 'Orchid' },
   localAt: now,
   remoteAt: now,
   localWarnings: ['本机群成员名册未同步', '共同提示'],
@@ -145,6 +146,7 @@ try {
     assert.deepEqual(controls, expected)
     const selected = Object.keys(defaults).some((key) => expected[key] !== defaults[key])
     assert.equal(await page.locator('#filter.selected').count(), selected ? 1 : 0)
+    assert.equal(await page.isVisible('#clearFilters'), selected)
   }
   async function checkTeam() {
     await page.getByText('配对组 · 今日工作时段', { exact: true }).waitFor()
@@ -162,9 +164,75 @@ try {
   await ready()
   await check(defaults)
   assert.equal(await page.innerText('#notice'), book.warnings.join(' · '))
+  assert.equal(await page.textContent('#host option[value="peer"]'), '配对 · Orchid')
+  await page.click('#filter')
+  await page.fill('#search', 'orchid')
+  assert.equal(await rows.count(), peer.length)
+  assert.equal(await page.locator('button.member[data-bot^="local/"]').count(), 0)
+  await page.click('#clearFilters')
+  await check(defaults)
+  assert.equal(await page.isVisible('#filters'), true)
+  await page.selectOption('#sort', 'name')
+  await check({ ...defaults, sort: 'name' })
+  await page.click('#filter')
+
+  const clear = page.getByRole('button', { name: '清除筛选条件' })
+  const widths = [
+    280, 300, 304, 320, 335, 390, 450, 499, 625, 650, 651, 673, 700, 768, 790, 791, 880, 1080, 1440
+  ]
+  for (const light of [false, true]) {
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    for (const open of [true, false]) {
+      await page.click('#filter')
+      assert.equal(await page.isVisible('#filters'), open)
+      if (open) await page.selectOption('#host', 'peer')
+      for (const width of widths) {
+        await page.setViewportSize({ width, height: 800 })
+        const overflow = await page.evaluate(() =>
+          ['html', 'header', '.actions', '.filter-group', '#filters'].filter((selector) => {
+            const el = document.querySelector(selector)
+            return el.scrollWidth > el.clientWidth
+          })
+        )
+        assert.deepEqual(overflow, [], 'overflow at ' + width + 'px')
+        assert.ok(await clear.locator('svg').isVisible())
+      }
+      if (open) await page.selectOption('#host', '')
+    }
+    for (const hover of [false, true]) {
+      if (hover) await clear.hover()
+      else await page.mouse.move(0, 0)
+      const ratio = await clear.evaluate((button) => {
+        const luminance = (rgb) => {
+          const [r, g, b] = rgb.match(/\d+/g).map((c) => {
+            const v = Number(c) / 255
+            return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4
+          })
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        const fg = luminance(getComputedStyle(button.querySelector('svg')).stroke)
+        const bg = luminance(getComputedStyle(button).backgroundColor)
+        return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05)
+      })
+      assert.ok(ratio >= 4.5, 'clear button contrast ' + ratio)
+    }
+  }
+  await clear.click()
+  await check(defaults)
+  assert.deepEqual(await saved(), defaults)
+  assert.equal(await page.isHidden('#filters'), true)
+  await change(team)
+  await clear.click()
+  assert.equal(await page.isHidden('#filters'), true)
+  await check(defaults)
+  assert.deepEqual(await saved(), defaults)
+  await reload()
+  await check(defaults)
+  console.log('PASS one-click filter clear, host labels, responsive layout and contrast in both themes')
   await page.click('#filter')
   await page.fill('#search', team.search)
   await page.selectOption('#host', team.host)
+  assert.equal(await page.innerText('#heading'), '配对 · Orchid · 今日工作时段')
   assert.equal(await page.innerText('#notice'), '配对主机未覆盖 · 共同提示 · 同步异常，等待重试')
   await page.selectOption('#group', team.group)
   await page.selectOption('#state', team.state)

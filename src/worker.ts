@@ -145,6 +145,7 @@ export function start(
         .map((s) => [s.sid, s.at, s.state, s.lost, s.gaps?.length, s.retries]),
       book.bots.map((s) => [s.id, s.name, s.ok]),
       book.groups,
+      book.hostNames,
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid]),
       book.warnings
@@ -182,7 +183,7 @@ export function start(
     const text = '工作面板 · ' + short + (warning && count ? ' !' : '')
     const tooltip =
       '打开 Bot 工作面板独立工作区 · ' +
-      (host ? hostName(host) + ' · ' : '') +
+      (host ? hostName(host, book.hostNames) + ' · ' : '') +
       total +
       ' 个 Bot · ' +
       waiting +

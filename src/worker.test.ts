@@ -832,10 +832,10 @@ test('rolling rulers do not change day and work scales', () => {
     }
 })
 
-import { activity, PEER_OFFLINE_TTL, PEER_TTL, statusBarSummary } from './model.ts'
+import { activity, hostName, PEER_OFFLINE_TTL, PEER_TTL, RETENTION, statusBarSummary } from './model.ts'
 import { peerDelay } from './worker.ts'
 import { checkPulse } from './native.ts'
-import { attachWorkers } from './source.ts'
+import { attachWorkers, collectPage } from './source.ts'
 
 const remoteHost = 'runtime:' + solo
 const uid = testId(7)
@@ -864,6 +864,149 @@ function peerPage(state: Signal['state'] = 'done', at = t): NonNullable<Inputs['
     ]
   }
 }
+test('saved environments supplement only missing hosts and keep nested peers out of the sample', async () => {
+  const localPage = peerPage()
+  const missing = 'runtime:' + uid
+  const omitted = testId(8)
+  localPage.omitted.push('runtime:' + omitted)
+  const env = input().page!
+  env.rows.push(...peerPage().rows)
+  env.outside = ['local', remoteHost].map((host) => ({
+    ...chat(uid, 'working', t),
+    host,
+    workspace: 'outside'
+  }))
+  const before = structuredClone([localPage, env])
+  const reads: string[] = []
+  const page = await collectPage(
+    async () => localPage,
+    async () => [
+      { id: solo, name: 'Existing' },
+      { id: uid, name: '  Office  ' },
+      { id: uid, name: '' },
+      { id: omitted, name: ' ' }
+    ],
+    async (id) => {
+      reads.push(id)
+      return env
+    }
+  )
+  assert.deepEqual(reads, [uid])
+  assert.deepEqual(page.hosts, [...localPage.hosts, missing])
+  assert.deepEqual(page.omitted, localPage.omitted)
+  assert.deepEqual(page.knownPeers, [remoteHost, missing, 'runtime:' + omitted])
+  assert.deepEqual(page.hostNames, { [remoteHost]: 'Existing', [missing]: 'Office' })
+  assert.deepEqual(page.rows, [
+    ...localPage.rows,
+    ...env.rows.slice(0, 2).map((r) => ({ ...r, host: missing }))
+  ])
+  assert.deepEqual(page.outside, [{ ...env.outside[0], host: missing }])
+  assert.deepEqual([localPage, env], before)
+})
+test('failed, partial, omitted and non-local environment pages leave healthy rows verified', async () => {
+  const ids = [1, 2, 3, 4, 5].map(testId)
+  const page = await collectPage(
+    async () => input().page!,
+    async () => ids.map((id) => ({ id, name: '' })),
+    async (id) => {
+      const env = input().page!
+      if (id === ids[0]) throw Error('offline')
+      if (id === ids[1]) env.partial = true
+      if (id === ids[2]) env.omitted.push('local')
+      if (id === ids[3]) env.hosts = ['nested']
+      return env
+    }
+  )
+  assert.equal(page.partial, false)
+  assert.deepEqual(page.hosts, ['local', 'runtime:' + ids[4]])
+  assert.deepEqual(
+    page.omitted,
+    ids.slice(0, 4).map((id) => 'runtime:' + id)
+  )
+  const sample = assemble({ ...input(), page }, t)
+  assert.equal(sample.bots.length, 4)
+  assert.ok(sample.bots.every((bot) => bot.ok))
+  assert.deepEqual(sample.warnings, ['4 台主机未覆盖'])
+})
+test('only confirmed unpairing retires the roster and freezes sessions without dropping history', async () => {
+  const b = empty()
+  local(b, [], t)
+  const active = peerPage('working')
+  active.rows.push({ host: remoteHost, id: 'g', home: false, bot: '', group: 'Group', agents: [] })
+  active.hostNames = { [remoteHost]: 'Old name' }
+  syncPeers(b, active, t)
+  const session = b.sessions.find((s) => s.bot.startsWith(remoteHost + '/'))!
+  const history = { ...span(t - 200, t - 100), bot: session.bot }
+  b.history.push(history)
+  const localOnly = async () => input().page!
+  const unsupported = await collectPage(localOnly, async () => null, localOnly)
+  assert.equal(unsupported.knownPeers, undefined)
+  syncPeers(b, unsupported, t + 1)
+  assert.ok(b.remoteWarnings?.includes('配对主机未覆盖'))
+  assert.equal(b.hostNames?.[remoteHost], 'Old name')
+  const offline = await collectPage(
+    localOnly,
+    async () => [{ id: solo, name: 'Office' }],
+    async () => null
+  )
+  syncPeers(b, offline, t + 2)
+  assert.equal(b.bots.find((bot) => bot.host === remoteHost)?.ok, false)
+  assert.ok(b.groups.some((g) => g.host === remoteHost))
+  assert.ok(b.remoteWarnings?.includes('配对主机未覆盖'))
+  assert.equal(b.hostNames?.[remoteHost], 'Office')
+  assert.ok(!session.absent)
+
+  // A successful empty inventory differs from an unavailable host list.
+  syncPeers(b, active, t + 3)
+  assert.equal(session.lost, false)
+  const unpaired = await collectPage(localOnly, async () => [], localOnly)
+  const previous = structuredClone(b.history)
+  syncPeers(b, unpaired, t + 4)
+  assert.ok(b.bots.length && b.bots.every((bot) => bot.host === 'local'))
+  assert.ok(b.groups.every((g) => g.host === 'local'))
+  assert.deepEqual(b.remoteWarnings, [])
+  assert.equal(b.hostNames, undefined)
+  assert.equal(b.peerSeenAt?.[remoteHost], undefined)
+  assert.ok(b.sessions.includes(session) && session.lost && session.absent)
+  assert.equal(session.seen, t + 3)
+  assert.deepEqual(b.history, previous)
+  assert.ok(b.history.includes(history))
+  syncPeers(b, unpaired, t + 4 + RETENTION)
+  assert.ok(!b.sessions.includes(session) && !b.history.includes(history))
+})
+test('re-pairing the same workspace keeps the old session separate from the new environment', () => {
+  const b = empty()
+  local(b, [], t)
+  const page = peerPage('working')
+  syncPeers(b, { ...page, knownPeers: [remoteHost], hostNames: { [remoteHost]: 'Old' } }, t)
+  const replacement = 'runtime:' + uid
+  const current = {
+    ...page,
+    hosts: ['local', replacement],
+    knownPeers: [replacement],
+    hostNames: { [replacement]: 'New' },
+    rows: page.rows.map((r) => ({ ...r, host: replacement }))
+  }
+  syncPeers(b, current, t + 10)
+  assert.deepEqual(b.hostNames, current.hostNames)
+  assert.deepEqual(b.remoteWarnings, [])
+  assert.ok(!b.bots.some((bot) => bot.host === remoteHost))
+  const old = b.sessions.find((s) => s.bot.startsWith(remoteHost + '/'))
+  assert.ok(old?.lost && old.absent && old.seen === t)
+  assert.equal(statusBarSummary(b, t + 10).short, '1 进行中')
+  // Host inventory and worktree scope can change between the two commands.
+  syncPeers(b, { ...current, knownPeers: [] }, t + 20)
+  assert.equal(b.sessions.find((s) => s.bot.startsWith(replacement + '/'))?.seen, t + 20)
+  syncPeers(b, { ...input().page!, knownPeers: [], omitted: [replacement] }, t + 30)
+  assert.equal(b.bots.find((bot) => bot.host === replacement)?.ok, false)
+})
+test('paired host labels trim, truncate and fall back to the short id', () => {
+  assert.equal(hostName('local', { local: 'Another' }), '本机')
+  assert.equal(hostName(remoteHost, { [remoteHost]: ' Office ' }), '配对 · Office')
+  assert.equal(hostName(remoteHost, { [remoteHost]: '字'.repeat(40) }), '配对 · ' + '字'.repeat(32))
+  assert.equal(hostName(remoteHost, { [remoteHost]: ' ' }), '配对 · ' + solo.slice(0, 8))
+  assert.equal(hostName(remoteHost), '配对 · ' + solo.slice(0, 8))
+})
 const summaryOf = (b: Book, n: number) =>
   activity(
     b,
@@ -1070,6 +1213,14 @@ test('worker follows the stored host on startup and changes only the status bar 
     assert.equal(last().text, '工作面板 · 2 进行中')
     assert.equal(writes().length, saved)
     assert.equal(worker.posts.length, posts)
+
+    page.hostNames = { [remoteHost]: 'Office' }
+    await worker.request('attendance.refresh')
+    assert.equal(restore(host.data().storage['attendance.v1']).hostNames?.[remoteHost], 'Office')
+    await save({ host: remoteHost })
+    await worker.request('attendance.read')
+    assert.match(last().tooltip, /配对 · Office · 1 个 Bot/)
+    await save(null)
 
     now += PEER_OFFLINE_TTL + 1
     page = { ...peerPage(), hosts: ['local'], rows: [] }

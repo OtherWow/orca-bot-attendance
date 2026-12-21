@@ -55,7 +55,10 @@ export type LocalTurn = {
 }
 type Agent = Point & { childWorking?: boolean; parent?: string; sid: string; pane: string; agent: string }
 type Workspace = { host: string; id: string; home: boolean; bot: string; group: string; agents: Agent[] }
+type PeerEnv = { id: string; name: string }
 type Page = {
+  knownPeers?: string[]
+  hostNames?: Record<string, string>
   ownershipIncomplete?: boolean
   outside?: (Agent & { workspace: string; host: string })[]
   hosts: string[]
@@ -197,20 +200,102 @@ const projection = String.raw`
       agents:[.agents[]? | select(.orcaSessionId and (.paneKey|strings|startswith("structured-agent-session-"))) |
         {sid:.orcaSessionId,pane:.paneKey,agent:.agentType,
          childWorking:any(.children[]?;.state=="working"),state:(.mainAgent.state//.state),at:(.mainAgent.stateStartedAt//.stateStartedAt),outcome:(.mainAgent.outcome//"")}]}]}`
-export async function page() {
+async function pairedHosts() {
+  const filter = `
+    select(.ok==true) | .result | select(.hosts|type=="array") |
+    [.hosts[] | select(.kind=="environment" and (.id|strings) and (.id|test("^[0-9a-f-]{36}$";"i"))) |
+      {id, name:(.name|strings//"")}]`
+  try {
+    return await select<PeerEnv[]>('/bin/bash', [
+      '--noprofile',
+      '--norc',
+      '-o',
+      'pipefail',
+      '-c',
+      '"$1" host list --json 2>/dev/null | "$2" -ce "$3"',
+      'attendance',
+      orcaPaths().cli,
+      jqPath(),
+      filter
+    ])
+  } catch {
+    // Only a successful inventory can establish that a pairing was removed.
+    return null
+  }
+}
+async function worktreePage(environment?: string) {
   const data = await select<Page>('/bin/bash', [
     '--noprofile',
     '--norc',
     '-o',
     'pipefail',
     '-c',
-    '"$1" worktree ps --since 365d --limit 250 --json 2>/dev/null | "$2" -ce "$3"',
+    '"$1" worktree ps "${@:4}" --since 365d --limit 250 --json 2>/dev/null | "$2" -ce "$3"',
     'attendance',
     orcaPaths().cli,
     jqPath(),
-    projection
+    projection,
+    ...(environment ? ['--environment', environment] : [])
   ])
-  if (!Array.isArray(data?.hosts) || !Array.isArray(data?.rows)) throw Error('bad host list')
+  if (!Array.isArray(data?.hosts) || !Array.isArray(data.omitted) || !Array.isArray(data.rows))
+    throw Error('bad host list')
+  return data
+}
+export async function collectPage(
+  readLocal: () => Promise<Page>,
+  readPeers: () => Promise<PeerEnv[] | null>,
+  readEnvPage: (id: string) => Promise<Page | null>
+) {
+  const [local, peers] = await Promise.all([readLocal(), readPeers()])
+  const outside = local.outside?.slice() ?? []
+  const data: Page = {
+    ...local,
+    hosts: local.hosts.slice(),
+    omitted: local.omitted.slice(),
+    rows: local.rows.slice(),
+    outside
+  }
+  if (peers === null) return data
+
+  // Older Orca versions already include paired hosts in the local snapshot.
+  const known = new Set<string>()
+  const missing: { host: string; id: string }[] = []
+  data.hostNames = {}
+  for (const { id, name } of peers) {
+    const host = 'runtime:' + id
+    if (name.trim()) data.hostNames[host] = name.trim()
+    if (known.has(host)) continue
+    known.add(host)
+    if (!data.hosts.includes(host) && !data.omitted.includes(host)) missing.push({ host, id })
+  }
+  data.knownPeers = [...known]
+  const pages = await Promise.all(
+    missing.map(async ({ host, id }) => {
+      try {
+        return { host, peer: await readEnvPage(id) }
+      } catch {
+        return { host, peer: null }
+      }
+    })
+  )
+  for (const { host, peer } of pages) {
+    if (!peer || peer.partial || !peer.hosts.includes('local') || peer.omitted.includes('local')) {
+      data.omitted.push(host)
+      continue
+    }
+    // Only this environment's own rows belong to it, never its nested peers.
+    data.hosts.push(host)
+    for (const row of peer.rows) if (row.host === 'local') data.rows.push({ ...row, host })
+    for (const agent of peer.outside ?? []) if (agent.host === 'local') outside.push({ ...agent, host })
+  }
+  return data
+}
+export async function page() {
+  const data = await collectPage(
+    () => worktreePage(),
+    pairedHosts,
+    (id) => worktreePage(id)
+  )
   await resolveOutside(data)
   return data
 }
