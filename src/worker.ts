@@ -39,6 +39,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'attendance.update': { at: number }
+    'attendance.release.changed': UpdateState
   }
 }
 
@@ -129,7 +130,7 @@ export function start(
   peerRead?: () => Promise<Inputs['page']>,
   pulse?: (host: string) => Promise<Pulse>,
   sidebarHost?: () => Promise<string | null>,
-  release = updater()
+  release: ReturnType<typeof updater> | typeof updater = updater
 ) {
   let book = empty(),
     stopped = false,
@@ -524,7 +525,11 @@ export function start(
     }, period)
   }
   const command = orca.commands.register('openBoard', openCommand())
-  const releases = orca.panels.handle('attendance.release', ({ action }) => release.request(action))
+  const onChange = (next: UpdateState) => {
+    if (!stopped) orca.panels.post('attendance.release.changed', next)
+  }
+  const updates = typeof release === 'function' ? release({ onChange }) : release
+  const releases = orca.panels.handle('attendance.release', ({ action }) => updates.request(action))
   // Serialize a complete snapshot before crossing the JSON-only bridge:
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {

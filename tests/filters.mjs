@@ -93,6 +93,9 @@ try {
         writes: [],
         releases: [],
         releaseCalls: [],
+        releaseState(next) {
+          return { current: '1.4.2', version: '1.4.3', notes: '', ...next }
+        },
         partial: mode === 'pending',
         hold(action) {
           mock[action] = new Promise((resolve) => (mock.resume = resolve))
@@ -125,13 +128,15 @@ try {
         plugin: {
           on(name, listener) {
             if (name === 'attendance.update') mock.update = listener
+            if (name === 'attendance.release.changed') mock.releaseChanged = listener
           },
           async request(name, opts) {
             if (name === 'attendance.release') {
               mock.releaseCalls.push(opts.action)
               const next = mock.releases.shift()
               if (!next) throw Error('unexpected update request')
-              return { current: '1.4.1', version: '1.4.2', notes: '', ...next }
+              if (mock.release) await mock.release
+              return mock.releaseState(next)
             }
             if (name !== 'attendance.snapshot') throw Error('unexpected request')
             if (mock.snapshot) await mock.snapshot
@@ -170,7 +175,7 @@ try {
     if (mode !== 'snapshot' && mode !== 'pending') await ready()
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.4.1')
+  assert.equal(await page.innerText('footer #version'), 'v1.4.2')
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
   await ready()
@@ -212,24 +217,37 @@ try {
   async function checkUpdateDialog() {
     const calls = () => page.evaluate(() => window.mock.releaseCalls)
     const queue = (...states) => page.evaluate((values) => window.mock.releases.push(...values), states)
+    const push = async (state) => {
+      const message = await page.evaluate((value) => {
+        window.mock.releaseChanged(window.mock.releaseState(value))
+        return document.getElementById('updateMessage').textContent
+      }, state)
+      assert.equal(message, state.message, 'the panel must render the event synchronously')
+    }
     assert.deepEqual(await calls(), [])
     await page.click('#filter')
+    await page.evaluate(() => window.mock.hold('release'))
     await queue(
       { stage: 'checking', message: '正在检查更新…' },
-      { stage: 'available', message: '发现新版本 v1.4.2', notes: '通过 Orca 更新' },
-      { stage: 'installing', message: '正在通过 Orca 安装更新…' },
-      { stage: 'updated', current: '1.4.2', message: '已更新至 v1.4.2，等待面板重新加载' }
+      { stage: 'installing', message: '正在通过 Orca 安装更新…' }
     )
     await page.click('#updates')
     const dialog = page.getByRole('dialog', { name: '工作面板更新' })
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.1')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.2')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
+    await push({ stage: 'checking', message: '正在检查更新…' })
+    await push({ stage: 'available', message: '发现新版本 v1.4.3', notes: '通过 Orca 更新' })
+    await page.evaluate(() => {
+      window.mock.resume()
+      delete window.mock.release
+    })
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.4.3', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.4.2')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.4.3')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     for (const light of [false, true]) {
@@ -246,30 +264,36 @@ try {
       }
       await checkContrast(page.locator('#applyRelease'))
     }
-    assert.deepEqual(await calls(), ['check', 'status'])
+    assert.deepEqual(await calls(), ['check'])
     await page.click('#applyRelease')
     assert.ok(await page.isHidden('#applyRelease'))
     assert.ok(await page.isDisabled('#getRelease'))
     assert.equal(await page.innerText('#updateMessage'), '正在通过 Orca 安装更新…')
+    await push({ stage: 'installing', message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…' })
+    assert.ok(await page.isDisabled('#getRelease'))
+    await push({ stage: 'installing', message: '目录已刷新，正在通过 Orca 安装更新…' })
+    await push({ stage: 'updated', current: '1.4.3', message: '已更新至 v1.4.3，等待面板重新加载' })
     await page.locator('#getRelease:enabled').waitFor()
-    assert.deepEqual(await calls(), ['check', 'status', 'install', 'status'])
-    assert.equal(await page.innerText('#version'), 'v1.4.2')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.2')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.4.2，等待面板重新加载')
+    assert.deepEqual(await calls(), ['check', 'install'])
+    assert.equal(await page.innerText('#version'), 'v1.4.3')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.3')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.4.3，等待面板重新加载')
+    await page.waitForTimeout(2150)
+    assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
     for (const [stage, message, notes] of [
       ['manual', '新版本需要重新授权', '请在 Orca 中审核。'],
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.4.2' })
+      await queue({ stage, message, notes, current: '1.4.3' })
       await page.click('#getRelease')
       assert.equal(await page.innerText('#updateMessage'), message)
       assert.equal(await page.textContent('#releaseNotes'), notes)
       assert.ok(await page.isHidden('#applyRelease'))
       assert.ok(await page.isEnabled('#getRelease'))
     }
-    assert.deepEqual((await calls()).slice(4), ['check', 'check', 'check'])
+    assert.deepEqual((await calls()).slice(2), ['check', 'check', 'check'])
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'hidden' })
     assert.ok(await page.isVisible('#filters'))
@@ -278,14 +302,34 @@ try {
     await page.mouse.click(2, 2)
     await dialog.waitFor({ state: 'hidden' })
     const before = await calls()
-    await page.waitForTimeout(750)
+    await page.evaluate(() =>
+      window.mock.releaseChanged(
+        window.mock.releaseState({
+          stage: 'checking',
+          current: '2.0.0',
+          message: '正在检查更新…'
+        })
+      )
+    )
+    assert.equal(await page.innerText('#version'), 'v1.4.2', 'ignore pushes while closed')
+    await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
-    await queue({ stage: 'latest', message: '当前已是最新版本' })
+    await queue(
+      { stage: 'checking', message: '正在检查更新…' },
+      { stage: 'latest', message: '当前已是最新版本' }
+    )
     await page.click('#updates')
+    await page.waitForTimeout(1000)
+    assert.deepEqual(await calls(), [...before, 'check'], 'no fast polling while waiting for a push')
+    await page.locator('#getRelease:enabled').waitFor()
+    assert.deepEqual(await calls(), [...before, 'check', 'status'], 'missing events use the safety poll')
+    assert.equal(await page.innerText('#updateMessage'), '当前已是最新版本')
     await page.click('#dismissUpgrade')
     await dialog.waitFor({ state: 'hidden' })
     await page.click('#filter')
-    console.log('PASS on-demand checks, update dialog lifecycle, close behavior and contrast in both themes')
+    console.log(
+      'PASS on-demand checks, instant push, fallback polling, dialog close and contrast in both themes'
+    )
   }
 
   const clear = page.getByRole('button', { name: '清除筛选条件' })

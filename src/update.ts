@@ -4,7 +4,7 @@ import { posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { childEnv, envGet, orcaPaths, pickPluginKey, pluginRoot, type InstalledPlugin } from './entry.ts'
 
-export const VERSION = '1.4.1'
+export const VERSION = '1.4.2'
 const repository = 'https://github.com/OtherWow/orca-bot-attendance'
 const tagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -46,6 +46,32 @@ export function parseGitTags(output: string) {
   const tags: string[] = []
   for (const line of output.split(/\r?\n/)) {
     const name = /^[a-f\d]+\s+refs\/tags\/(\S+)$/i.exec(line)?.[1]
+    if (name && tagPattern.test(name)) tags.push(name)
+  }
+  return tags
+}
+
+export function parseSmartHttpTags(body: string) {
+  // Pkt-line lengths include the four hex digits and count bytes, even for UTF-8 refs.
+  const bytes = Buffer.from(body)
+  const tags: string[] = []
+  let offset = 0
+  while (offset + 4 <= bytes.length) {
+    const header = bytes.toString('utf8', offset, offset + 4)
+    const size = /^[0-9a-f]{4}$/i.test(header) ? parseInt(header, 16) : NaN
+    if (size <= 2) {
+      offset += 4 // flush, delimiter or response end
+      continue
+    }
+    if (!Number.isFinite(size) || size < 4 || offset + size > bytes.length) {
+      const newline = bytes.indexOf(10, offset)
+      if (newline < 0) break
+      offset = newline + 1
+      continue
+    }
+    const line = bytes.toString('utf8', offset + 4, offset + size).split('\0', 1)[0]
+    offset += size
+    const name = /^(?:[a-f\d]{40}|[a-f\d]{64}) refs\/tags\/(\S+)\r?\n?$/i.exec(line)?.[1]
     if (name && tagPattern.test(name)) tags.push(name)
   }
   return tags
@@ -145,6 +171,7 @@ type Candidate = {
   marketplace?: NonNullable<InstalledPlugin['source']>['marketplace']
 }
 type Dependencies = {
+  onChange?: (state: UpdateState) => void
   cli?: () => string
   git?: () => string | undefined
   fetch?: typeof fetch
@@ -162,6 +189,7 @@ type Dependencies = {
 }
 
 export function updater({
+  onChange,
   cli = () => orcaPaths().cli,
   git = resolveGit,
   fetch: get = globalThis.fetch,
@@ -174,6 +202,11 @@ export function updater({
 
   function show(stage: UpdateState['stage'], message: string, notes = '', version = state.version) {
     state = { stage, current, version, message, notes }
+    try {
+      onChange?.(state)
+    } catch {
+      // A disconnected panel can still recover the latest snapshot via status.
+    }
   }
 
   const run = (file: string, args: string[], timeout: number, env = childEnv()) =>
@@ -201,30 +234,50 @@ export function updater({
     return plugins.filter((p) => typeof p?.pluginKey === 'string' && /^\w[\w.-]*$/.test(p.pluginKey))
   }
 
-  async function latestVersion(repo: string) {
-    try {
+  function httpLookup(repo: string) {
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)])
+    async function api() {
       const response = await get('https://api.github.com/repos/' + repo + '/tags?per_page=100', {
         headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'orca-bot-attendance/' + current },
-        signal: AbortSignal.timeout(15_000)
+        signal
       })
-      if (response.status === 200) {
-        const tags = await response.json()
-        const latest = Array.isArray(tags) && latestSemverTag(tags)
-        if (latest) return latest
-      }
-    } catch {
-      // Git can still read public refs if the API is unreachable or rate limited.
+      if (response.status !== 200) throw Error('GitHub tags unavailable')
+      const tags = await response.json()
+      const latest = Array.isArray(tags) && latestSemverTag(tags)
+      if (!latest) throw Error('No stable tags')
+      return latest
     }
+    async function smartHttp() {
+      const response = await get('https://github.com/' + repo + '.git/info/refs?service=git-upload-pack', {
+        headers: { 'User-Agent': 'git/2.40.0' },
+        signal
+      })
+      if (response.status !== 200) throw Error('Git refs unavailable')
+      const latest = latestSemverTag(parseSmartHttpTags(await response.text()))
+      if (!latest) throw Error('No stable tags')
+      return latest
+    }
+    const cancel = () => controller.abort()
+    const result = Promise.any([api(), smartHttp()])
+      .catch(() => null)
+      .finally(cancel)
+    return { result, cancel }
+  }
+
+  async function gitVersion(repo: string) {
     const file = git()
     if (!file) return null
     const url = 'https://github.com/' + repo + '.git'
-    const { stdout } = await run(file, ['ls-remote', '--tags', '--refs', url], 35_000, gitEnv())
+    const { stdout } = await run(file, ['ls-remote', '--tags', '--refs', url], 25_000, gitEnv())
     return latestSemverTag(parseGitTags(stdout))
   }
 
   async function check() {
     candidate = undefined
     show('checking', '正在检查更新…', '', '')
+    const defaultRepo = parseGithubRepo(manifest.repository || repository)
+    const prefetch = defaultRepo ? httpLookup(defaultRepo) : null
     const plugins = await installedPlugins().catch(() => [])
     const key = pickPluginKey(plugins, pluginRoot)
     const installed = plugins.find((p) => p.pluginKey === key)
@@ -232,8 +285,12 @@ export function updater({
     const repo = parseGithubRepo(
       source?.authorRepository || installed?.repository || source?.url || manifest.repository || repository
     )
+    const sameRepo = repo?.toLowerCase() === defaultRepo?.toLowerCase()
+    if (!sameRepo) prefetch?.cancel()
     if (!repo) return show('failed', '无法确认插件的 GitHub 仓库')
-    const latest = await latestVersion(repo)
+    // Defer the subprocess until we know which repository is actually installed.
+    const lookup = sameRepo && prefetch ? prefetch : httpLookup(repo)
+    const latest = (await lookup.result) ?? (await gitVersion(repo))
     if (!latest) return show('failed', '无法获取 GitHub 版本标签，请稍后重试')
     const order = compareVersion(current, latest)
     if (order >= 0) {
@@ -257,19 +314,8 @@ export function updater({
     show('manual', message, '请在 Orca「设置 → 插件」中更新。', latest)
   }
 
-  async function install({ pluginKey, kind, marketplace }: Candidate) {
-    candidate = undefined
-    const latest = state.version
-    const url = marketplace?.reference
-    const ref = marketplace?.ref
-    if (kind === 'marketplace' && isSafeHttpsUrl(url) && (ref == null || isSafeGitRef(ref))) {
-      show('installing', '正在刷新 Orca 市场目录…')
-      const args = ['catalog', 'add', url, ...(ref ? ['--ref', ref] : [])]
-      // A failed refresh leaves Orca's existing catalog usable.
-      await orca(args, 40_000).catch(() => {})
-    }
-    show('installing', '正在通过 Orca 安装更新…')
-    const response = await orca(['update', pluginKey], 45_000)
+  async function updateOnce(pluginKey: string) {
+    const response = await orca(['update', pluginKey], 120_000)
     if (response.ok !== true) {
       const code = response.error?.code
       if (code === 'approval_required' || code === 'approval_stale')
@@ -288,11 +334,51 @@ export function updater({
     const after = plugins.find((p) => p.pluginKey === pluginKey)?.version
     if (!validVersion(after))
       return show('manual', '无法确认更新后的版本', '请在 Orca「设置 → 插件」中查看。')
-    const advanced = compareVersion(after, current) > 0
+    return after
+  }
+
+  async function install({ pluginKey, kind, marketplace }: Candidate) {
+    candidate = undefined
+    const initial = current
+    const latest = state.version
+    show('installing', '正在通过 Orca 安装更新…')
+    let after = await updateOnce(pluginKey)
+    if (!after) return
+
+    const url = marketplace?.reference
+    const ref = marketplace?.ref
+    if (
+      kind === 'marketplace' &&
+      compareVersion(after, latest) < 0 &&
+      isSafeHttpsUrl(url) &&
+      (ref == null || isSafeGitRef(ref))
+    ) {
+      if (compareVersion(after, initial) > 0) current = after
+      show('installing', '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…')
+      const args = ['catalog', 'add', url, ...(ref ? ['--ref', ref] : [])]
+      const refresh = await orca(args, 120_000).catch(() => null)
+      if (refresh?.ok !== true) {
+        if (compareVersion(current, initial) > 0)
+          return show(
+            'manual',
+            '已更新至 v' + current,
+            '刷新 Orca 社区目录超时或失败，暂未同步至 v' + latest + '，请稍后重试。'
+          )
+        return show(
+          'failed',
+          '刷新 Orca 社区目录失败或超时',
+          '目录仓库较大，请检查网络或代理后重试，或在 Orca「插件」页点击刷新后再更新。'
+        )
+      }
+      show('installing', '目录已刷新，正在通过 Orca 安装更新…')
+      after = await updateOnce(pluginKey)
+      if (!after) return
+    }
+
     current = after
     if (compareVersion(after, latest) >= 0)
       return show('updated', '已更新至 v' + after + '，等待面板重新加载', '', after)
-    if (advanced)
+    if (compareVersion(after, initial) > 0)
       return show(
         'manual',
         '已更新至 v' + after,

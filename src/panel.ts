@@ -1,3 +1,4 @@
+import type { PluginPanelEvents } from 'orca'
 import {
   activity,
   describe,
@@ -1162,6 +1163,24 @@ const checkRelease = $<HTMLButtonElement>('getRelease')
 const applyRelease = $<HTMLButtonElement>('applyRelease')
 let releasePoll = 0
 let releaseRevision = 0
+function renderRelease(result: PluginPanelEvents['attendance.release.changed']) {
+  clearTimeout(releasePoll)
+  $('version').textContent = 'v' + result.current
+  $('currentVersion').textContent = '当前版本 v' + result.current
+  $('updateMessage').textContent = result.message
+  $('releaseNotes').textContent = result.notes
+  applyRelease.hidden = result.stage !== 'available'
+  if (!applyRelease.hidden) applyRelease.textContent = '更新至 v' + result.version
+  const busy = result.stage === 'checking' || result.stage === 'installing'
+  checkRelease.disabled = applyRelease.disabled = busy
+  if (busy) releasePoll = window.setTimeout(() => void releaseAction('status'), 2000)
+}
+orca.plugin.on('attendance.release.changed', (next) => {
+  if (!upgrade.open) return
+  // A push can arrive before the request that triggered it returns its earlier snapshot.
+  releaseRevision++
+  renderRelease(next)
+})
 async function releaseAction(action: 'check' | 'install' | 'status') {
   if (!upgrade.open) return
   const revision = ++releaseRevision
@@ -1175,15 +1194,7 @@ async function releaseAction(action: 'check' | 'install' | 'status') {
   try {
     const result = await orca.plugin.request('attendance.release', { action })
     if (!upgrade.open || revision !== releaseRevision) return
-    $('version').textContent = 'v' + result.current
-    $('currentVersion').textContent = '当前版本 v' + result.current
-    $('updateMessage').textContent = result.message
-    $('releaseNotes').textContent = result.notes
-    applyRelease.hidden = result.stage !== 'available'
-    if (!applyRelease.hidden) applyRelease.textContent = '更新至 v' + result.version
-    const busy = result.stage === 'checking' || result.stage === 'installing'
-    checkRelease.disabled = applyRelease.disabled = busy
-    if (busy) releasePoll = window.setTimeout(() => void releaseAction('status'), 650)
+    renderRelease(result)
   } catch {
     if (!upgrade.open || revision !== releaseRevision) return
     $('updateMessage').textContent = '未连接到工作面板，请稍后重试'
