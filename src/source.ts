@@ -462,27 +462,6 @@ export async function readSidebarHost(baseRoot = root): Promise<string | null> {
     return null
   }
 }
-export function isBotGroupPath(folderPath: unknown): boolean {
-  if (typeof folderPath !== 'string' || !folderPath) return false
-  return /\/\.orca\/bots\/group-[^/]+\/?$/i.test(folderPath.replaceAll('\\', '/'))
-}
-export function projectActiveIsBotGroup(raw: unknown): boolean {
-  const envelope = asObj(raw)
-  if (!envelope || envelope.ok !== true) return false
-  const res = asObj(envelope.result)
-  const wt = asObj(res?.worktree)
-  return isBotGroupPath(wt?.path)
-}
-export async function readActiveIsBotGroup(): Promise<boolean> {
-  try {
-    return await runOrcaCli(
-      ['worktree', 'show', '--worktree', 'active', '--environment', 'local', '--json'],
-      projectActiveIsBotGroup
-    )
-  } catch {
-    return false
-  }
-}
 async function roster() {
   return sql<Roster>(
     await profileStatePath(),
