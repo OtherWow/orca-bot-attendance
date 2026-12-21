@@ -62,9 +62,9 @@ try {
               window.releaseCalls.push(opts.action)
               return {
                 stage: 'available',
-                current: '1.4.6',
-                version: '1.4.7',
-                message: '发现新版本 v1.4.7',
+                current: '1.4.7',
+                version: '1.4.8',
+                message: '发现新版本 v1.4.8',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -81,7 +81,7 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.4.6')
+  assert.equal(await page.innerText('#version'), 'v1.4.7')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')

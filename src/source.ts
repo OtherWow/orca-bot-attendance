@@ -462,6 +462,34 @@ export async function readSidebarHost(baseRoot = root): Promise<string | null> {
     return null
   }
 }
+export function rightSidebarOpen(raw: unknown): boolean | null {
+  if (raw === true || raw === 1 || raw === '1' || raw === 'true') return true
+  if (raw === false || raw === 0 || raw === '0' || raw === 'false') return false
+  return null
+}
+export type RightSidebarState = { open: boolean; revision: number }
+export async function readRightSidebarState(baseRoot = root): Promise<RightSidebarState | null> {
+  try {
+    const dbPath = join(baseRoot, await profileStatePath(baseRoot))
+    const rows = await querySqlite<{ open: unknown; revision: unknown }>(
+      dbPath,
+      "SELECT payload->>'$.rightSidebarOpen' open, revision FROM profile_state_documents WHERE domain='ui'"
+    )
+    if (!rows.length) return null
+    const open = rightSidebarOpen(rows[0].open)
+    const rawRev = rows[0].revision
+    const revision =
+      typeof rawRev === 'number'
+        ? rawRev
+        : typeof rawRev === 'string' && /^\d+$/.test(rawRev.trim())
+          ? Number(rawRev.trim())
+          : Number.NaN
+    if (open === null || !Number.isSafeInteger(revision)) return null
+    return { open, revision }
+  } catch {
+    return null
+  }
+}
 async function roster() {
   return sql<Roster>(
     await profileStatePath(),

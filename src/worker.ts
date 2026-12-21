@@ -23,6 +23,7 @@ import {
   localReader,
   journalFile,
   profileStateFile,
+  readRightSidebarState,
   readSidebarHost,
   page,
   outcome,
@@ -519,7 +520,19 @@ export function start(
       previous = now
     }, period)
   }
-  const command = orca.commands.register('openBoard', openCommand())
+  const collapseRightSidebar = async () => {
+    if (!orca.host.has('commands.run')) return false
+    try {
+      const res = await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+      return res?.ran === true
+    } catch {
+      return false
+    }
+  }
+  const command = orca.commands.register(
+    'openBoard',
+    openCommand(undefined, undefined, readRightSidebarState, collapseRightSidebar)
+  )
   const onChange = (next: UpdateState) => {
     if (!stopped) orca.panels.post('attendance.release.changed', next)
   }

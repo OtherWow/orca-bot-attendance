@@ -617,16 +617,39 @@ export async function openInOrca(target: string, sidebar = false) {
   }
 }
 
+export type RightSidebarProbe = { open: boolean; revision: number }
+
 export function openCommand(
   getFile = () => boardFile(boardParentDir()),
-  open = openInOrca
+  open = openInOrca,
+  readRightSidebar?: () => Promise<RightSidebarProbe | null>,
+  collapseRightSidebar?: () => Promise<boolean>
 ) {
   let opening: Promise<string> | undefined
+  let collapsedRevision: number | undefined
   async function launch() {
+    let opened = false
     try {
-      if (await open(await getFile())) return '已打开 Bot 工作面板'
+      opened = await open(await getFile())
     } catch {
       /* Never overwrite a conflicting local directory. */
+    }
+    if (opened) {
+      if (readRightSidebar && collapseRightSidebar) {
+        try {
+          const sidebar = await readRightSidebar()
+          if (sidebar && !sidebar.open) {
+            collapsedRevision = undefined
+          } else if (sidebar?.open && sidebar.revision !== collapsedRevision) {
+            if (await collapseRightSidebar()) {
+              collapsedRevision = sidebar.revision
+            }
+          }
+        } catch {
+          /* Sidebar collapse is best-effort and must never fail board opening. */
+        }
+      }
+      return '已打开 Bot 工作面板'
     }
     const fallback = '请在普通工作区点标签栏 ＋，选择「Bot 工作面板 · 时间条」'
     if (await open('', true).catch(() => false)) return '已请求侧栏。若群聊隐藏侧栏，' + fallback

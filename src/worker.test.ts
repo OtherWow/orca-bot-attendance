@@ -459,7 +459,7 @@ test('pickPluginKey falls back to the installed folder or the local key', () => 
   const ambiguous = [{ pluginKey: 'a.bot-attendance' }, { pluginKey: 'b.bot-attendance' }]
   assert.equal(pickPluginKey(ambiguous, '/plugins/checkout'), 'local.bot-attendance')
 })
-test('a simultaneous command pair shares one request and later presses reuse the path', async () => {
+test('a simultaneous command pair shares one request and auto-collapses an open right sidebar safely', async () => {
   const calls: [string, boolean][] = []
   const open = openCommand(
     async () => '/fixed',
@@ -475,19 +475,81 @@ test('a simultaneous command pair shares one request and later presses reuse the
     ['/fixed', false],
     ['/fixed', false]
   ])
+
+  // Auto-collapse right sidebar once per UI revision so rapid re-clicks before DB flush cannot toggle it back open.
+  let uiState: { open: boolean; revision: number } | null = { open: true, revision: 10 }
+  let collapseCalls = 0
+  let collapseResult = true
+  const autoCollapse = openCommand(
+    async () => '/fixed',
+    async () => true,
+    async () => uiState,
+    async () => {
+      collapseCalls++
+      return collapseResult
+    }
+  )
+  assert.equal(await autoCollapse(), '已打开 Bot 工作面板')
+  assert.equal(collapseCalls, 1)
+  // Stale DB revision still shows open=true: must not toggle again.
+  assert.equal(await autoCollapse(), '已打开 Bot 工作面板')
+  assert.equal(collapseCalls, 1)
+  // Once DB confirms closed, subsequent manual re-open at a newer revision collapses again.
+  uiState = { open: false, revision: 11 }
+  assert.equal(await autoCollapse(), '已打开 Bot 工作面板')
+  assert.equal(collapseCalls, 1)
+  uiState = { open: true, revision: 12 }
+  collapseResult = false
+  assert.equal(await autoCollapse(), '已打开 Bot 工作面板')
+  assert.equal(collapseCalls, 2)
+  // Failed collapse must not lock out a retry on the same revision.
+  collapseResult = true
+  assert.equal(await autoCollapse(), '已打开 Bot 工作面板')
+  assert.equal(collapseCalls, 3)
+  // Unreadable state fails closed (no toggle).
+  uiState = null
+  assert.equal(await autoCollapse(), '已打开 Bot 工作面板')
+  assert.equal(collapseCalls, 3)
+  // Rejecting sidebar probe or collapse must not fail board open or fall back to --panel.
+  const throwingCalls: [string, boolean][] = []
+  const throwingOpen = openCommand(
+    async () => '/fixed',
+    async (file, sidebar = false) => {
+      throwingCalls.push([file, sidebar])
+      return true
+    },
+    async () => {
+      throw new Error('probe failed')
+    },
+    async () => {
+      throw new Error('toggle failed')
+    }
+  )
+  assert.equal(await throwingOpen(), '已打开 Bot 工作面板')
+  assert.deepEqual(throwingCalls, [['/fixed', false]])
+
+  // Editor fallback to sidebar must never collapse the sidebar.
+  let fallbackCollapse = 0
   const fallbackCalls: [string, boolean][] = []
   const fallbackOpen = openCommand(
     async () => '/fixed',
     async (file, sidebar = false) => {
       fallbackCalls.push([file, sidebar])
       return sidebar
+    },
+    async () => ({ open: true, revision: 99 }),
+    async () => {
+      fallbackCollapse++
+      return true
     }
   )
   assert.ok((await fallbackOpen()).includes('已请求侧栏'))
+  assert.equal(fallbackCollapse, 0)
   assert.deepEqual(fallbackCalls, [
     ['/fixed', false],
     ['', true]
   ])
+
   const failedCalls: [string, boolean][] = []
   const failed = openCommand(
     async () => '/fixed',
@@ -2050,7 +2112,9 @@ import {
   projectPairedHosts,
   projectWorktreePage,
   querySqlite,
-  readSidebarHost
+  readRightSidebarState,
+  readSidebarHost,
+  rightSidebarOpen
 } from './source.ts'
 
 function withTempDir<T>(fn: (dir: string) => T | Promise<T>): Promise<T> {
@@ -2736,6 +2800,75 @@ test('profileStateFile and readSidebarHost resolve Windows/POSIX paths and read 
     )
     assert.equal(await profileStateFile(tmp), null)
     assert.equal(await readSidebarHost(tmp), null)
+    assert.equal(await readRightSidebarState(tmp), null)
+  })
+})
+
+test('rightSidebarOpen and readRightSidebarState read WAL ui state and fail closed on invalid data', async () => {
+  assert.equal(rightSidebarOpen(1), true)
+  assert.equal(rightSidebarOpen(true), true)
+  assert.equal(rightSidebarOpen('true'), true)
+  assert.equal(rightSidebarOpen(0), false)
+  assert.equal(rightSidebarOpen(false), false)
+  assert.equal(rightSidebarOpen('0'), false)
+  assert.equal(rightSidebarOpen(null), null)
+  assert.equal(rightSidebarOpen(undefined), null)
+  assert.equal(rightSidebarOpen('maybe'), null)
+
+  await withTempDir(async (tmp) => {
+    const profileId = 'profile_sidebar_test'
+    const profileDir = path.join(tmp, 'profiles', profileId)
+    fs.mkdirSync(profileDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(tmp, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: profileId }),
+      'utf8'
+    )
+    const dbPath = path.join(profileDir, 'profile-state.db')
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec('PRAGMA journal_mode = WAL;')
+      db.exec('CREATE TABLE profile_state_documents (domain TEXT, payload TEXT, revision INTEGER);')
+      db.prepare('INSERT INTO profile_state_documents (domain, payload, revision) VALUES (?, ?, ?)').run(
+        'ui',
+        JSON.stringify({ rightSidebarOpen: true }),
+        42
+      )
+    } finally {
+      db.close()
+    }
+    assert.deepEqual(await readRightSidebarState(tmp), { open: true, revision: 42 })
+
+    const db2 = new DatabaseSync(dbPath)
+    try {
+      db2
+        .prepare("UPDATE profile_state_documents SET payload = ?, revision = ? WHERE domain = 'ui'")
+        .run(JSON.stringify({ rightSidebarOpen: false }), 43)
+    } finally {
+      db2.close()
+    }
+    assert.deepEqual(await readRightSidebarState(tmp), { open: false, revision: 43 })
+
+    const db3 = new DatabaseSync(dbPath)
+    try {
+      db3
+        .prepare("UPDATE profile_state_documents SET payload = ?, revision = ? WHERE domain = 'ui'")
+        .run(JSON.stringify({}), 44)
+    } finally {
+      db3.close()
+    }
+    assert.equal(await readRightSidebarState(tmp), null)
+
+    const db4 = new DatabaseSync(dbPath)
+    try {
+      db4
+        .prepare("UPDATE profile_state_documents SET payload = ?, revision = NULL WHERE domain = 'ui'")
+        .run(JSON.stringify({ rightSidebarOpen: true }))
+    } finally {
+      db4.close()
+    }
+    assert.equal(await readRightSidebarState(tmp), null)
   })
 })
 
@@ -2757,7 +2890,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.6')
+  assert.equal(VERSION, '1.4.7')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3199,14 +3332,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.7']) {
+    for (const after of [VERSION, '1.4.8']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.7')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.8')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3256,13 +3389,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.7' })
+  const partial = releaseFixture({ after: '1.4.8' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.7')
+  assert.equal(result.current, '1.4.8')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.7')
+  assert.equal(result.message, '已更新至 v1.4.8')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
