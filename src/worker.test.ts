@@ -1391,20 +1391,24 @@ import { DatabaseSync } from 'node:sqlite'
 import { setTimeout as delay } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
-// source.ts captures the home directory at import time. Load fresh modules for
-// each temporary profile and restore HOME before starting any worker.
-async function loadProfileModules(home: string) {
+// source.ts captures the data directory at import time. Load fresh modules for
+// each temporary profile and restore env before starting any worker.
+async function loadProfileModules(home: string, dataDir: string) {
   for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts'])
     await copyFile(new URL(file, import.meta.url), join(home, file))
-  const previous = process.env.HOME
+  const prevHome = process.env.HOME
+  const prevData = process.env.ORCA_USER_DATA_PATH
   try {
     process.env.HOME = home
+    process.env.ORCA_USER_DATA_PATH = dataDir
     const source: typeof import('./source.ts') = await import(pathToFileURL(join(home, 'source.ts')).href)
     const worker: typeof import('./worker.ts') = await import(pathToFileURL(join(home, 'worker.ts')).href)
     return { source, worker }
   } finally {
-    if (previous === undefined) delete process.env.HOME
-    else process.env.HOME = previous
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevData === undefined) delete process.env.ORCA_USER_DATA_PATH
+    else process.env.ORCA_USER_DATA_PATH = prevData
   }
 }
 
@@ -1413,12 +1417,12 @@ async function withProfile(
 ) {
   const home = await mkdtemp(join(tmpdir(), 'attendance-test-'))
   try {
-    const root = join(home, 'Library/Application Support/orca')
+    const root = orcaDataDir({}, home, process.platform)
     const profile = join(root, 'profiles', 'sample')
     await mkdir(profile, { recursive: true })
     await writeFile(join(root, 'orca-profile-index.json'), JSON.stringify({ activeProfileId: 'sample' }))
     const file = join(profile, 'profile-state.db')
-    const modules = await loadProfileModules(home)
+    const modules = await loadProfileModules(home, root)
     assert.equal(await modules.source.profileStateFile(), file)
     const db = new DatabaseSync(file)
     try {
@@ -1984,4 +1988,715 @@ test('outer contours at both time boundaries stay rounded across 3px without mov
         assert.equal(targets[1].end, t + 110000)
       }
   }
+})
+
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import {
+  boardFile,
+  boardParentDir,
+  childEnv,
+  findOrcaApp,
+  isTrustedWinPublisher,
+  orcaDataDir,
+  orcaFromPath,
+  type ProbeFn
+} from './entry.ts'
+import {
+  interpolateFallbackSql,
+  projectActiveWorkers,
+  projectDispatch,
+  projectPeerPulse,
+  profileStateFile,
+  projectPairedHosts,
+  projectWorktreePage,
+  querySqlite,
+  readSidebarHost
+} from './source.ts'
+
+function withTempDir<T>(fn: (dir: string) => T | Promise<T>): Promise<T> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-attendance-test-'))
+  return Promise.resolve()
+    .then(() => fn(dir))
+    .finally(() => {
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+}
+
+function makeFakeWinOrca(dir: string, yml = 'owner: stablyai\nrepo: orca\n') {
+  fs.mkdirSync(path.join(dir, 'resources', 'bin'), { recursive: true })
+  fs.writeFileSync(path.join(dir, 'Orca.exe'), 'fake-exe')
+  fs.writeFileSync(path.join(dir, 'resources', 'bin', 'orca.exe'), 'fake-cli')
+  if (yml !== null) fs.writeFileSync(path.join(dir, 'resources', 'app-update.yml'), yml, 'utf8')
+  return {
+    app: fs.realpathSync.native(dir),
+    exe: fs.realpathSync.native(path.join(dir, 'Orca.exe')),
+    cli: fs.realpathSync.native(path.join(dir, 'resources', 'bin', 'orca.exe'))
+  }
+}
+
+function makeFakeMacOrca(dir: string) {
+  const app = path.join(dir, 'Orca.app')
+  fs.mkdirSync(path.join(app, 'Contents', 'Resources', 'bin'), { recursive: true })
+  const cli = path.join(app, 'Contents', 'Resources', 'bin', 'orca')
+  fs.writeFileSync(cli, '#!/bin/sh\n')
+  try {
+    fs.chmodSync(cli, 0o755)
+  } catch {
+    /* chmod is a no-op on some filesystems */
+  }
+  fs.writeFileSync(
+    path.join(app, 'Contents', 'Info.plist'),
+    '<plist><dict><key>CFBundleIdentifier</key><string>com.stablyai.orca</string></dict></plist>',
+    'utf8'
+  )
+  return { app: fs.realpathSync.native(app), cli: fs.realpathSync.native(cli) }
+}
+
+test('orcaDataDir, boardParentDir and childEnv cover darwin, win32 and posix without leaking secrets', () => {
+  assert.equal(
+    orcaDataDir({}, '/Users/demo', 'darwin'),
+    '/Users/demo/Library/Application Support/orca'
+  )
+  assert.equal(
+    orcaDataDir({ APPDATA: 'C:\\Users\\demo\\AppData\\Roaming' }, 'C:\\Users\\demo', 'win32'),
+    'C:\\Users\\demo\\AppData\\Roaming\\orca'
+  )
+  assert.equal(
+    orcaDataDir({}, 'C:\\Users\\demo', 'win32'),
+    'C:\\Users\\demo\\AppData\\Roaming\\orca'
+  )
+  assert.equal(
+    orcaDataDir({ ORCA_USER_DATA_PATH: 'D:\\custom\\orca-data' }, 'C:\\Users\\demo', 'win32'),
+    'D:\\custom\\orca-data'
+  )
+  assert.equal(
+    orcaDataDir({ XDG_CONFIG_HOME: '/home/demo/.cfg' }, '/home/demo', 'linux'),
+    '/home/demo/.cfg/orca'
+  )
+
+  assert.equal(boardParentDir({}, '/Users/demo', 'darwin'), '/Users/demo/Library/Application Support')
+  assert.equal(
+    boardParentDir({ APPDATA: 'C:\\Users\\demo\\AppData\\Roaming' }, 'C:\\Users\\demo', 'win32'),
+    'C:\\Users\\demo\\AppData\\Roaming'
+  )
+  assert.equal(boardParentDir({}, 'C:\\Users\\demo', 'win32'), 'C:\\Users\\demo\\AppData\\Roaming')
+
+  const winEnv = childEnv('win32', {
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    APPDATA: 'C:\\Users\\demo\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local',
+    ORCA_USER_DATA_PATH: 'C:\\Users\\demo\\orca-alt',
+    ORCA_PROFILE_ID: 'prof-1',
+    SECRET_API_KEY: 'must-never-leak',
+    GITHUB_TOKEN: 'example-token-value'
+  })
+  assert.equal(winEnv.PATH, 'C:\\Windows\\System32;C:\\Windows')
+  assert.equal(winEnv.APPDATA, 'C:\\Users\\demo\\AppData\\Roaming')
+  assert.equal(winEnv.ORCA_USER_DATA_PATH, 'C:\\Users\\demo\\orca-alt')
+  assert.equal(winEnv.ORCA_PROFILE_ID, 'prof-1')
+  assert.equal(winEnv.SECRET_API_KEY, undefined)
+  assert.equal(winEnv.GITHUB_TOKEN, undefined)
+
+  const macEnv = childEnv('darwin', {
+    HOME: '/Users/demo',
+    ORCA_USER_DATA_PATH: '/tmp/orca',
+    SECRET_API_KEY: 'must-never-leak'
+  })
+  assert.equal(macEnv.HOME, '/Users/demo')
+  assert.equal(macEnv.PATH, '/usr/bin:/bin:/usr/sbin:/sbin')
+  assert.equal(macEnv.ORCA_USER_DATA_PATH, '/tmp/orca')
+  assert.equal(macEnv.SECRET_API_KEY, undefined)
+})
+
+test('win32 and darwin orcaFromPath and findOrcaApp enforce signatures, publisher and ignore lists', async () => {
+  await withTempDir((tmp) => {
+    const validWin = makeFakeWinOrca(path.join(tmp, 'Programs', 'orca'))
+    assert.equal(
+      orcaFromPath(path.join(validWin.app, 'resources', 'app.asar', 'out', 'worker.js'), 'win32'),
+      validWin.app
+    )
+
+    // Host process path on win32 trusts valid metadata without external signature call.
+    let sigCalls = 0
+    const countRun: ProbeFn = () => {
+      sigCalls++
+      return undefined
+    }
+    const viaHost = findOrcaApp({
+      platform: 'win32',
+      env: {},
+      home: tmp,
+      hosts: [path.join(validWin.app, 'Orca.exe')],
+      applications: [],
+      run: countRun
+    })
+    assert.equal(viaHost.app, validWin.app)
+    assert.equal(viaHost.cli, path.join(validWin.app, 'resources', 'bin', 'orca.exe'))
+    assert.equal(sigCalls, 0)
+
+    // ORCA_APP override always requires Authenticode signature verification for both binaries.
+    let capturedExtraEnv: Record<string, string> | undefined
+    const validSigRun: ProbeFn = (_file, args, extraEnv) => {
+      assert.ok(!args.join(' ').includes(validWin.app), 'path must never be interpolated into PowerShell command')
+      capturedExtraEnv = extraEnv
+      return JSON.stringify([
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US' },
+        { Status: 'Valid', Subject: 'CN="Lovecast Inc. d/b/a Stably AI", O=Stably' }
+      ])
+    }
+    const viaOverride = findOrcaApp({
+      platform: 'win32',
+      env: { ORCA_APP: validWin.exe },
+      home: tmp,
+      hosts: [],
+      applications: [],
+      run: validSigRun
+    })
+    assert.equal(viaOverride.app, validWin.app)
+    assert.equal(capturedExtraEnv?.ORCA_VERIFY_EXE, validWin.exe)
+    assert.equal(capturedExtraEnv?.ORCA_VERIFY_CLI, validWin.cli)
+
+    // Reject invalid signature status, substring CN spoofing, non-CN RDN spoofing, and quoted/multi-CN DN spoofing.
+    for (const badPayload of [
+      JSON.stringify([
+        { Status: 'NotSigned', Subject: 'CN=SignPath Foundation' },
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation' }
+      ]),
+      JSON.stringify([
+        { Status: 'Valid', Subject: 'CN=Unknown Untrusted Publisher' },
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation' }
+      ]),
+      JSON.stringify([
+        { Status: 'Valid', Subject: 'CN=Evil Stably AI Tools, O=Evil' },
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation, O=SignPath Foundation' }
+      ]),
+      JSON.stringify([
+        { Status: 'Valid', Subject: 'CN=Other, OU=SignPath Foundation' },
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation, O=SignPath Foundation' }
+      ]),
+      JSON.stringify([
+        { Status: 'Valid', Subject: 'CN="Evil, CN=Stably AI, LLC", O=Evil, C=US' },
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation, O=SignPath Foundation' }
+      ]),
+      JSON.stringify([
+        { Status: 'Valid', Subject: 'CN=Evil, CN=SignPath Foundation, O=Evil' },
+        { Status: 'Valid', Subject: 'CN=SignPath Foundation, O=SignPath Foundation' }
+      ])
+    ]) {
+      assert.throws(() =>
+        findOrcaApp({
+          platform: 'win32',
+          env: { ORCA_APP: validWin.app },
+          home: tmp,
+          hosts: [],
+          applications: [],
+          run: () => badPayload
+        })
+      )
+    }
+
+    // Reject wrong app-update.yml metadata.
+    const badMeta = makeFakeWinOrca(path.join(tmp, 'bad-meta'), 'owner: other\nrepo: fork\n')
+    assert.throws(() =>
+      findOrcaApp({
+        platform: 'win32',
+        env: { ORCA_APP: badMeta.app },
+        home: tmp,
+        hosts: [],
+        applications: [],
+        run: validSigRun
+      })
+    )
+
+    // Ignore daemon-host-profiles and $Recycle.Bin even with valid files and signature.
+    const daemonProfile = makeFakeWinOrca(
+      path.join(tmp, 'Local', 'Orca', 'daemon-host-profiles', 'p1')
+    )
+    const recycle = makeFakeWinOrca(path.join(tmp, '$Recycle.Bin', 'orca'))
+    for (const ignoredDir of [daemonProfile.app, recycle.app]) {
+      assert.throws(() =>
+        findOrcaApp({
+          platform: 'win32',
+          env: { ORCA_APP: ignoredDir },
+          home: tmp,
+          hosts: [],
+          applications: [],
+          run: validSigRun
+        })
+      )
+    }
+
+    // Standard installation discovery picks signed candidate and skips daemon-host-profiles.
+    const viaCandidate = findOrcaApp({
+      platform: 'win32',
+      env: {},
+      home: tmp,
+      hosts: [path.join(daemonProfile.app, 'Orca.exe')],
+      applications: [daemonProfile.app, validWin.app],
+      run: validSigRun
+    })
+    assert.equal(viaCandidate.app, validWin.app)
+
+    // Quoted Windows PATH entry containing orca.cmd + orca.exe resolves back to installation root.
+    const quotedBinDir = path.join(validWin.app, 'resources', 'bin')
+    fs.writeFileSync(path.join(quotedBinDir, 'orca.cmd'), '@echo off\r\n')
+    const viaQuotedPath = findOrcaApp({
+      platform: 'win32',
+      env: { PATH: `C:\\nonexistent;"${quotedBinDir}"` },
+      home: tmp,
+      hosts: [],
+      applications: [],
+      run: validSigRun
+    })
+    assert.equal(viaQuotedPath.app, validWin.app)
+
+    // darwin regression: host path and signed override still work identically.
+    const validMac = makeFakeMacOrca(path.join(tmp, 'mac-apps'))
+    assert.equal(
+      orcaFromPath(path.join(validMac.app, 'Contents', 'Resources', 'app.asar', 'worker.js'), 'darwin'),
+      validMac.app
+    )
+    const macHost = findOrcaApp({
+      platform: 'darwin',
+      env: {},
+      home: tmp,
+      hosts: [validMac.cli],
+      applications: [],
+      links: [],
+      run: () => undefined
+    })
+    assert.equal(macHost.app, validMac.app)
+    const macOverride = findOrcaApp({
+      platform: 'darwin',
+      env: { ORCA_APP: validMac.app },
+      home: tmp,
+      hosts: [],
+      applications: [],
+      links: [],
+      run: (cmd) => (cmd === '/usr/bin/codesign' ? '' : undefined)
+    })
+    assert.equal(macOverride.app, validMac.app)
+  })
+})
+
+test('pickPluginKey normalizes Windows paths case-insensitively while preserving macOS exact match', () => {
+  const plugins = [
+    { pluginKey: 'OtherWow.bot-attendance', status: 'running' },
+    { pluginKey: 'local.bot-attendance', source: { reference: 'C:\\Users\\Demo\\Plugins\\Bot-Attendance\\' } }
+  ]
+  assert.equal(
+    pickPluginKey(plugins, 'c:/users/demo/plugins/bot-attendance', 'win32'),
+    'local.bot-attendance'
+  )
+  assert.equal(
+    pickPluginKey([{ pluginKey: 'OtherWow.bot-attendance' }], 'C:\\Plugins\\otherwow.bot-attendance', 'win32'),
+    'OtherWow.bot-attendance'
+  )
+  assert.equal(
+    pickPluginKey(
+      [{ pluginKey: 'local.bot-attendance', source: { reference: '/Users/Demo/Plugin' } }],
+      '/Users/Demo/Plugin',
+      'darwin'
+    ),
+    'local.bot-attendance'
+  )
+  // Relative source references (e.g. '.' or 'owner/repo') must never resolve against process.cwd().
+  const cwdPluginRoot = process.cwd()
+  assert.equal(
+    pickPluginKey(
+      [
+        { pluginKey: 'other.bot-attendance', source: { reference: '.' } },
+        { pluginKey: 'repo.bot-attendance', source: { reference: 'owner/repo' } },
+        { pluginKey: 'active.bot-attendance', status: 'running' }
+      ],
+      cwdPluginRoot,
+      'win32'
+    ),
+    'active.bot-attendance'
+  )
+})
+
+test('boardFile creates, reuses and rejects occupied or non-empty directories', async () => {
+  await withTempDir(async (tmp) => {
+    const first = await boardFile(tmp)
+    const second = await boardFile(tmp)
+    assert.equal(first, second)
+    assert.equal(fs.statSync(first).size, 0)
+
+    const occupiedParent = path.join(tmp, 'occupied')
+    const occupiedDir = path.join(occupiedParent, 'Bot 工作面板')
+    fs.mkdirSync(occupiedDir, { recursive: true })
+    fs.writeFileSync(path.join(occupiedDir, 'unrelated.txt'), 'keep')
+    await assert.rejects(() => boardFile(occupiedParent), /occupied folder/)
+
+    fs.writeFileSync(first, 'non-empty')
+    await assert.rejects(() => boardFile(tmp), /unsafe document/)
+  })
+})
+
+test('in-memory CLI projections match closed schemas including Windows group paths and pane filtering', () => {
+  const validPane = 'structured-agent-session-' + sid + ':1'
+  const page = projectWorktreePage({
+    ok: true,
+    result: {
+      truncated: false,
+      totalCount: 3,
+      hostScope: { hostIds: ['local', 'runtime:' + solo], omittedHostIds: ['runtime:' + uid] },
+      worktrees: [
+        {
+          hostId: 'local',
+          worktreeId: 'folder:bot-home',
+          bot: 'Alpha',
+          botHome: true,
+          workspaceKind: 'folder-workspace',
+          path: 'C:\\Users\\demo\\.orca\\bots\\bot-1',
+          agents: [
+            {
+              orcaSessionId: sid,
+              paneKey: validPane,
+              agentType: 'codex',
+              children: [{ state: 'working' }],
+              mainAgent: { state: 'waiting', stateStartedAt: t, outcome: '' }
+            },
+            { orcaSessionId: other, paneKey: 123, agentType: 'codex', state: 'working', stateStartedAt: t }
+          ]
+        },
+        {
+          hostId: 'local',
+          worktreeId: 'folder:group-1',
+          bot: '',
+          botHome: false,
+          workspaceKind: 'folder-workspace',
+          displayName: 'Alpha Team',
+          path: 'C:\\Users\\demo\\.orca\\bots\\group-alpha',
+          agents: []
+        },
+        {
+          hostId: 'runtime:' + solo,
+          worktreeId: 'C:\\work\\repo\\child-wt',
+          bot: '',
+          botHome: false,
+          workspaceKind: 'git-worktree',
+          path: 'C:\\work\\repo\\child-wt',
+          agents: [
+            {
+              orcaSessionId: uid,
+              paneKey: 'structured-agent-session-' + uid + ':9',
+              agentType: 'claude',
+              state: 'working',
+              stateStartedAt: t + 50
+            }
+          ]
+        }
+      ]
+    }
+  })
+  assert.deepEqual(page.hosts, ['local', 'runtime:' + solo])
+  assert.deepEqual(page.omitted, ['runtime:' + uid])
+  assert.equal(page.partial, false)
+  assert.equal(page.rows.length, 2)
+  assert.equal(page.rows[0].agents.length, 1)
+  assert.equal(page.rows[0].agents[0].childWorking, true)
+  assert.equal(page.rows[1].group, 'Alpha Team')
+  assert.equal(page.outside?.length, 1)
+  assert.equal(page.outside?.[0].workspace, 'C:\\work\\repo\\child-wt')
+
+  const truncated = projectWorktreePage({
+    ok: true,
+    result: { truncated: false, totalCount: 5, hostScope: { hostIds: ['local'], omittedHostIds: [] }, worktrees: [] }
+  })
+  assert.equal(truncated.partial, true)
+
+  // Fail closed when omittedHostIds is missing, non-array, or hostScope contains non-string elements.
+  for (const badHostScope of [
+    { hostIds: ['local'] },
+    { hostIds: ['local'], omittedHostIds: null },
+    { hostIds: ['local'], omittedHostIds: 'runtime:1' },
+    { hostIds: ['local', 42], omittedHostIds: [] },
+    { hostIds: ['local'], omittedHostIds: [123] }
+  ]) {
+    assert.throws(
+      () =>
+        projectWorktreePage({
+          ok: true,
+          result: { truncated: false, totalCount: 0, hostScope: badHostScope, worktrees: [] }
+        }),
+      /invalid metadata/
+    )
+  }
+
+  const workers = projectActiveWorkers({
+    ok: true,
+    result: {
+      scope: { source: 'all' },
+      page: { hasMore: false },
+      workers: [
+        {
+          dispatchId: 'ctx_1',
+          taskId: 'task_1',
+          dispatchStatus: 'dispatched',
+          projection: {
+            host: { kind: 'local' },
+            liveness: { verdict: 'live' },
+            workspace: { id: 'C:\\work\\repo\\wt1' }
+          }
+        },
+        {
+          dispatchId: 'ctx_2',
+          taskId: 'task_2',
+          dispatchStatus: 'completed',
+          projection: {
+            host: { kind: 'local' },
+            liveness: { verdict: 'live' },
+            workspace: { id: 'C:\\work\\repo\\wt2' }
+          }
+        }
+      ]
+    }
+  })
+  assert.deepEqual(workers, [{ id: 'ctx_1', task: 'task_1', workspace: 'C:\\work\\repo\\wt1' }])
+
+  const dispatch = projectDispatch({
+    ok: true,
+    result: {
+      dispatch: {
+        id: 'ctx_1',
+        task_id: 'task_1',
+        creator_orca_session_id: sid,
+        assignee_orca_session_id: uid,
+        dispatched_at: '2026-12-20 10:00:00',
+        status: 'dispatched'
+      }
+    }
+  })
+  assert.equal(dispatch.parent, sid)
+  assert.equal(dispatch.sid, uid)
+
+  const pulse = projectPeerPulse({
+    ok: true,
+    result: {
+      truncated: false,
+      hostScope: { hostIds: ['local'] },
+      agents: [
+        {
+          kind: 'chat',
+          hostId: 'local',
+          orcaSessionId: sid,
+          worktreeId: 'folder:peer',
+          state: 'working',
+          updatedAt: t,
+          paneKey: validPane
+        },
+        {
+          kind: 'chat',
+          hostId: 'local',
+          orcaSessionId: other,
+          worktreeId: 'folder:peer',
+          state: 'working',
+          updatedAt: t,
+          paneKey: null
+        },
+        {
+          kind: 'terminal',
+          hostId: 'local',
+          orcaSessionId: uid,
+          worktreeId: 'folder:peer',
+          state: 'working',
+          updatedAt: t,
+          paneKey: 'structured-agent-session-' + uid + ':1'
+        }
+      ]
+    }
+  })
+  assert.equal(pulse.length, 1)
+  assert.equal(pulse[0].sid, sid)
+})
+
+test('querySqlite executes read-only WAL queries with json_each, ->> and Windows workspace bindings', async () => {
+  await withTempDir(async (tmp) => {
+    const dbPath = path.join(tmp, 'sample.db')
+    const { DatabaseSync } = await import('node:sqlite')
+    const writer = new DatabaseSync(dbPath)
+    try {
+      writer.exec('PRAGMA journal_mode = WAL;')
+      writer.exec(`
+        CREATE TABLE docs (domain TEXT, payload TEXT);
+        CREATE TABLE sessions (workspace_id TEXT, sid TEXT, payload_json TEXT);
+      `)
+      writer
+        .prepare('INSERT INTO docs (domain, payload) VALUES (?, ?)')
+        .run(
+          'bots',
+          JSON.stringify([{ id: 'bot-a', name: 'Bot Alpha', hostId: 'local', folderWorkspaceId: 'w-1' }])
+        )
+      const winWorkspace = 'C:\\Users\\Demo\\工作区\\repo-a'
+      writer
+        .prepare('INSERT INTO sessions (workspace_id, sid, payload_json) VALUES (?, ?, ?)')
+        .run(winWorkspace, sid, JSON.stringify({ body: { startedAt: t, outcome: 'success' } }))
+    } finally {
+      writer.close()
+    }
+
+    const bots = await querySqlite<{ id: string; name: string }>(
+      dbPath,
+      `SELECT b.value->>'id' id, b.value->>'name' name
+       FROM docs d, json_each(d.payload) b
+       WHERE d.domain='bots' AND b.value->>'hostId'='local'`
+    )
+    assert.deepEqual(bots, [{ id: 'bot-a', name: 'Bot Alpha' }])
+
+    const winWorkspace = 'C:\\Users\\Demo\\工作区\\repo-a'
+    const sessions = await querySqlite<{ ws: string; start: number; outcome: string }>(
+      dbPath,
+      `SELECT workspace_id ws, payload_json->>'$.body.startedAt' start, payload_json->>'$.body.outcome' outcome
+       FROM sessions WHERE workspace_id = ? AND sid = ?`,
+      [winWorkspace, sid]
+    )
+    assert.deepEqual(sessions, [{ ws: winWorkspace, start: t, outcome: 'success' }])
+
+    // Read-only handle must reject any write statement and never leak SQL/path details.
+    await assert.rejects(
+      () => querySqlite(dbPath, "INSERT INTO docs (domain, payload) VALUES ('x', '[]')"),
+      (err: unknown) => err instanceof Error && err.message === 'metadata unavailable'
+    )
+  })
+})
+
+test('interpolateFallbackSql skips single-quoted literals, escapes quotes and rejects NUL bytes', () => {
+  const rendered = interpolateFallbackSql(
+    "SELECT 'is? ''quoted?''' AS label, ? AS ws, ? AS since WHERE note <> '?'",
+    ["C:\\Users\\O'Brien\\repo", 12345]
+  )
+  assert.equal(
+    rendered,
+    "SELECT 'is? ''quoted?''' AS label, 'C:\\Users\\O''Brien\\repo' AS ws, 12345 AS since WHERE note <> '?'"
+  )
+  assert.throws(
+    () => interpolateFallbackSql('SELECT ?', ['bad\0value']),
+    (err: unknown) => err instanceof Error && err.message === 'metadata unavailable'
+  )
+  assert.throws(
+    () => interpolateFallbackSql('SELECT ?', [Number.NaN]),
+    (err: unknown) => err instanceof Error && err.message === 'metadata unavailable'
+  )
+  assert.throws(
+    () => interpolateFallbackSql("SELECT '?'", ['extra']),
+    (err: unknown) => err instanceof Error && err.message === 'metadata unavailable'
+  )
+})
+
+test('isTrustedWinPublisher parses X.500 DN quotes and rejects spoofed, multi-CN and malformed DNs', () => {
+  for (const validSubject of [
+    'CN=SignPath Foundation, O=SignPath Foundation, L=Lewes, S=Delaware, C=US',
+    'CN="Lovecast Inc. d/b/a Stably AI", O=Stably, C=US',
+    'O=Other, CN=Stably AI, C=US',
+    'CN=Lovecast Inc., O="Acme, Inc.", C=US',
+    'CN=SignPath Foundation, O=Acme\\'
+  ]) {
+    assert.equal(isTrustedWinPublisher(validSubject), true, validSubject)
+  }
+
+  for (const spoofedOrMalformed of [
+    'CN="Evil, CN=Stably AI, LLC", O=Evil, C=US',
+    'CN=Evil Corp, STREET="123 Main, CN=SignPath Foundation, Suite 2", O=Evil, C=US',
+    'CN=Evil, O="Acme, CN=SignPath Foundation, Inc.", C=US',
+    'CN=Evil, O="a\\"", CN=SignPath Foundation, b"',
+    'CN=Evil, CN=SignPath Foundation, O=Evil',
+    'CN=Sign\\Path Foundation, O=Evil',
+    'O=Foo\\, CN=Evil, CN=SignPath Foundation',
+    'CN=SignPath Foundation\u00A0, O=Evil',
+    'CN=\uFEFFSignPath Foundation, O=Evil',
+    'CN=SignPath Foundation\u3000, O=Evil',
+    '2.5.4.3=Evil, CN=SignPath Foundation',
+    'OID.2.5.4.3=Evil, CN=SignPath Foundation',
+    'CN=SignPath Foundation; O=Evil',
+    'CN="SignPath Foundation',
+    'CN=SignPath Foundation+O=Evil',
+    'O=Evil+CN=SignPath Foundation',
+    '',
+    'SignPath Foundation',
+    'CN=SignPath Foundation, ',
+    'CN=SignPath Foundation\\'
+  ]) {
+    assert.equal(isTrustedWinPublisher(spoofedOrMalformed), false, spoofedOrMalformed)
+  }
+})
+
+test('projectPairedHosts extracts valid environment peers and fails closed on invalid envelopes', () => {
+  const peerA = testId(8)
+  const peerB = testId(9)
+  const peers = projectPairedHosts({
+    ok: true,
+    result: {
+      hosts: [
+        { kind: 'environment', id: peerA, name: 'Studio Peer' },
+        { kind: 'environment', id: peerB, name: 123 },
+        { kind: 'local', id: testId(1), name: 'Local' },
+        { kind: 'environment', id: 'not-a-uuid', name: 'Bad' },
+        null
+      ]
+    }
+  })
+  assert.deepEqual(peers, [
+    { id: peerA, name: 'Studio Peer' },
+    { id: peerB, name: '' }
+  ])
+  for (const bad of [
+    { ok: false, result: { hosts: [] } },
+    { ok: true, result: { hosts: null } }
+  ]) {
+    assert.throws(() => projectPairedHosts(bad), /invalid metadata/)
+  }
+})
+
+test('profileStateFile and readSidebarHost resolve Windows/POSIX paths and read WAL profile DB', async () => {
+  await withTempDir(async (tmp) => {
+    const profileId = 'profile_alpha_1'
+    const profileDir = path.join(tmp, 'profiles', profileId)
+    fs.mkdirSync(profileDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(tmp, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: profileId }),
+      'utf8'
+    )
+    const dbPath = path.join(profileDir, 'profile-state.db')
+    const resolved = await profileStateFile(tmp)
+    assert.equal(resolved, dbPath)
+
+    const { DatabaseSync } = await import('node:sqlite')
+    const writer = new DatabaseSync(dbPath)
+    try {
+      writer.exec('PRAGMA journal_mode = WAL;')
+      writer.exec('CREATE TABLE profile_state_documents (domain TEXT, payload TEXT);')
+      writer
+        .prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)')
+        .run('ui', JSON.stringify({ botsVisibleHostIds: [solo] }))
+    } finally {
+      writer.close()
+    }
+    assert.equal(await readSidebarHost(tmp), 'runtime:' + solo)
+
+    const writer2 = new DatabaseSync(dbPath)
+    try {
+      writer2
+        .prepare("UPDATE profile_state_documents SET payload = ? WHERE domain = 'ui'")
+        .run(JSON.stringify({ botsVisibleHostIds: null }))
+    } finally {
+      writer2.close()
+    }
+    assert.equal(await readSidebarHost(tmp), '')
+
+    // Invalid activeProfileId fails closed to null.
+    fs.writeFileSync(
+      path.join(tmp, 'orca-profile-index.json'),
+      JSON.stringify({ activeProfileId: '../escape' }),
+      'utf8'
+    )
+    assert.equal(await profileStateFile(tmp), null)
+    assert.equal(await readSidebarHost(tmp), null)
+  })
 })

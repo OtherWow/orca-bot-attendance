@@ -4,7 +4,7 @@
 
 ## 安装与更新
 
-需要 macOS、Orca 1.4.311 或更高版本、系统自带的 `sqlite3` 和 `jq`。如果找不到 `jq`，可以用 Homebrew 执行 `brew install jq`。
+支持 **macOS** 与 **Windows**，需要 Orca 1.4.311 或更高版本。插件使用内置 Node.js `node:sqlite` 只读模块与内存投影，无需额外安装 `sqlite3` 或 `jq`。
 
 在 Orca 的 **Settings → Plugins** 打开插件市场（Marketplace），搜索「Bot 工作面板」，核对发布者 OtherWow 和所需权限后安装。也可以直接从 GitHub 安装。
 
@@ -42,10 +42,10 @@ orca plugin update otherwow.bot-attendance
 
 ## 权限与隐私
 
-插件以 `trusted-worker` 运行，独立的 Node.js 进程拥有当前 macOS 用户的本机访问权限。请只在信任代码来源时授权。插件声明 `agent:read` 用于接收状态变化，声明 `storage:own` 用于保存工作记录和偏好。
+插件以 `trusted-worker` 运行，独立的 Node.js 进程拥有当前系统用户的本机访问权限。请只在信任代码来源时授权。插件声明 `agent:read` 用于接收状态变化，声明 `storage:own` 用于保存工作记录和偏好。
 
-- 插件以只读方式查询 Orca 的本机数据库，获取 Bot 名册、群组关系、轮次起止、受阻状态和任务归属等元数据。配对主机的状态通过 Orca 已保存的连接和命令行工具获取。
+- 插件以只读方式查询 Orca 的本机数据库，获取 Bot 名册、群组关系、轮次起止、受阻状态和任务归属等元数据。配对主机的状态通过 Orca 已保存的连接和命令行工具获取，子进程仅继承最小必要环境变量且经签名校验定位官方 Orca 可执行文件。
 - 插件不采集对话正文、终端输出或凭证，不调用模型，不修改 Bot、用户项目或配对主机上的数据。
-- 工作记录和筛选偏好保存在本机插件存储中。工作记录最多保留近 30 天的 1,800 条记录和 600 段受阻时段。首次打开独立工作区时，插件会在 `~/Library/Application Support/Bot 工作面板/` 创建一个空文档，供 Orca 打开面板。该文档不存放工作记录。
+- 工作记录和筛选偏好保存在本机插件存储中。工作记录最多保留近 30 天的 1,800 条记录和 600 段受阻时段。首次打开独立工作区时，插件会在独立目录创建一个空文档供 Orca 打开面板（macOS 位于 `~/Library/Application Support/Bot 工作面板/`，Windows 位于 `%APPDATA%\Bot 工作面板\`）。该文档不存放工作记录。
 
 [本机测试说明](tests/README.md) · [MIT 许可证](LICENSE)

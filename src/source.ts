@@ -1,37 +1,158 @@
-// macOS adapter for Orca. Child stdout is projected BEFORE it reaches Node.
-// No shell interpolation, credentials, CLI output buffers or database rows in logs.
+// Cross-platform adapter for Orca (macOS & Windows).
+// No shell interpolation, credentials, raw CLI output buffers or database rows in logs.
 import { execFile } from 'node:child_process'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
-import { jqPath, orcaPaths } from './entry.ts'
+import { Worker } from 'node:worker_threads'
+import { childEnv, orcaDataDir, orcaPaths } from './entry.ts'
 import { RETENTION, validTime, type Bot, type Group, type Point, type Sample, type Signal } from './model.ts'
 
-const root = join(homedir(), 'Library/Application Support/orca')
-const env = { HOME: homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'en_US.UTF-8' }
-function select<T>(file: string, args: string[]): Promise<T> {
-  return new Promise((resolve, reject) =>
-    execFile(file, args, { env, timeout: 8500, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (err, out) => {
-      if (err) return reject(new Error('metadata unavailable'))
-      try {
-        resolve(JSON.parse(out.trim() || '[]') as T)
-      } catch {
-        reject(new Error('invalid metadata'))
-      }
+const root = orcaDataDir()
+type SqlParam = string | number
+type SqliteModule = typeof import('node:sqlite')
+let sqliteLoader: Promise<SqliteModule | null> | undefined
+
+function loadNodeSqlite(): Promise<SqliteModule | null> {
+  return (sqliteLoader ??= import('node:sqlite').catch(() => null))
+}
+
+const sqliteWorkerSource = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+let db;
+try {
+  db = new DatabaseSync(workerData.fullPath, { readOnly: true, timeout: 500 });
+  const rows = db.prepare(workerData.query).all(...workerData.params);
+  parentPort.postMessage({ ok: true, rows: rows.map((row) => ({ ...row })) });
+} catch {
+  parentPort.postMessage({ ok: false });
+} finally {
+  try {
+    db?.close();
+  } catch {}
+}
+`
+
+function querySqliteInWorker<T>(fullPath: string, query: string, params: readonly SqlParam[]): Promise<T[]> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const worker = new Worker(sqliteWorkerSource, {
+      eval: true,
+      execArgv: ['--no-warnings'],
+      workerData: { fullPath, query, params: [...params] }
     })
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      worker.unref()
+      void worker.terminate()
+      reject(new Error('metadata unavailable'))
+    }, 15_000)
+    timer.unref?.()
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn()
+    }
+    worker.once('message', (msg: { ok?: boolean; rows?: T[] }) => {
+      finish(() => {
+        if (msg?.ok && Array.isArray(msg.rows)) resolve(msg.rows)
+        else reject(new Error('metadata unavailable'))
+      })
+    })
+    worker.once('error', () => finish(() => reject(new Error('metadata unavailable'))))
+    worker.once('exit', () => finish(() => reject(new Error('metadata unavailable'))))
+  })
+}
+
+export function interpolateFallbackSql(query: string, params: readonly SqlParam[]): string {
+  if (!params.length) return query
+  let idx = 0
+  let out = ''
+  let inSingleQuote = false
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i]
+    if (inSingleQuote) {
+      out += ch
+      if (ch === "'") {
+        if (query[i + 1] === "'") {
+          out += "'"
+          i++
+        } else {
+          inSingleQuote = false
+        }
+      }
+      continue
+    }
+    if (ch === "'") {
+      inSingleQuote = true
+      out += ch
+      continue
+    }
+    if (ch === '?') {
+      if (idx >= params.length) throw new Error('metadata unavailable')
+      const val = params[idx++]
+      if (typeof val === 'number') {
+        if (!Number.isFinite(val)) throw new Error('metadata unavailable')
+        out += String(val)
+      } else if (typeof val === 'string' && !val.includes('\0')) {
+        out += "'" + val.replaceAll("'", "''") + "'"
+      } else {
+        throw new Error('metadata unavailable')
+      }
+      continue
+    }
+    out += ch
+  }
+  if (inSingleQuote || idx !== params.length) throw new Error('metadata unavailable')
+  return out
+}
+
+function selectJson<T>(file: string, args: string[], maxBuffer = 4 * 1024 * 1024): Promise<T> {
+  return new Promise((resolve, reject) =>
+    execFile(
+      file,
+      args,
+      { env: childEnv(), timeout: 8500, maxBuffer, encoding: 'utf8', windowsHide: true },
+      (err, out) => {
+        if (err) return reject(new Error('metadata unavailable'))
+        try {
+          resolve(JSON.parse(out.trim() || '[]') as T)
+        } catch {
+          reject(new Error('invalid metadata'))
+        }
+      }
+    )
   )
 }
-const sql = <T>(db: string, query: string) =>
-  select<T[]>('/usr/bin/sqlite3', [
+
+export async function querySqlite<T>(
+  fullPath: string,
+  query: string,
+  params: readonly SqlParam[] = []
+): Promise<T[]> {
+  const sqlite = await loadNodeSqlite()
+  if (sqlite) {
+    return querySqliteInWorker<T>(fullPath, query, params)
+  }
+  if (process.platform === 'win32') throw new Error('metadata unavailable')
+  const rendered = interpolateFallbackSql(query, params)
+  return selectJson<T[]>('/usr/bin/sqlite3', [
     '-init',
     '/dev/null',
     '-readonly',
     '-json',
     '-cmd',
     '.timeout 500',
-    join(root, db),
-    query
+    fullPath,
+    rendered
   ])
+}
+
+const sql = <T>(db: string, query: string, params: readonly SqlParam[] = []) =>
+  querySqlite<T>(join(root, db), query, params)
+
 type Roster = { id: string; name: string; workspace: string; home: string; agent: string }
 type Member = { gid: string; name: string; bot: string; sid: string; foreignCount: number; former: number }
 export type LocalTurn = {
@@ -55,8 +176,8 @@ export type LocalTurn = {
 }
 type Agent = Point & { childWorking?: boolean; parent?: string; sid: string; pane: string; agent: string }
 type Workspace = { host: string; id: string; home: boolean; bot: string; group: string; agents: Agent[] }
-type PeerEnv = { id: string; name: string }
-type Page = {
+export type PeerEnv = { id: string; name: string }
+export type Page = {
   knownPeers?: string[]
   hostNames?: Record<string, string>
   ownershipIncomplete?: boolean
@@ -73,15 +194,241 @@ export type Inputs = {
   page: Page | null
 }
 
-async function profileStatePath() {
-  const index = JSON.parse(await readFile(join(root, 'orca-profile-index.json'), 'utf8'))
+function asObj(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function projectAgents(rawAgents: unknown): Agent[] {
+  if (!Array.isArray(rawAgents)) return []
+  const result: Agent[] = []
+  for (const item of rawAgents) {
+    const a = asObj(item)
+    if (!a) continue
+    const sid = a.orcaSessionId
+    const pane = a.paneKey
+    if (
+      typeof sid !== 'string' ||
+      !sid ||
+      typeof pane !== 'string' ||
+      !pane.startsWith('structured-agent-session-')
+    )
+      continue
+    const main = asObj(a.mainAgent)
+    const children = Array.isArray(a.children) ? a.children : []
+    result.push({
+      sid,
+      pane,
+      agent: typeof a.agentType === 'string' ? a.agentType : '',
+      childWorking: children.some((c) => asObj(c)?.state === 'working'),
+      state: (main?.state ?? a.state) as Point['state'],
+      at: (main?.stateStartedAt ?? a.stateStartedAt) as number,
+      outcome: typeof main?.outcome === 'string' ? main.outcome : ''
+    })
+  }
+  return result
+}
+
+export function projectPairedHosts(raw: unknown): PeerEnv[] {
+  const envelope = asObj(raw)
+  if (!envelope || envelope.ok !== true) throw new Error('invalid metadata')
+  const res = asObj(envelope.result)
+  if (!res || !Array.isArray(res.hosts)) throw new Error('invalid metadata')
+  const out: PeerEnv[] = []
+  for (const item of res.hosts) {
+    const h = asObj(item)
+    if (
+      !h ||
+      h.kind !== 'environment' ||
+      typeof h.id !== 'string' ||
+      !/^[0-9a-f-]{36}$/i.test(h.id)
+    )
+      continue
+    out.push({
+      id: h.id,
+      name: typeof h.name === 'string' ? h.name : ''
+    })
+  }
+  return out
+}
+
+export function projectWorktreePage(raw: unknown): Page {
+  const envelope = asObj(raw)
+  if (!envelope || envelope.ok !== true) throw new Error('invalid metadata')
+  const res = asObj(envelope.result)
+  if (!res || !Array.isArray(res.worktrees)) throw new Error('invalid metadata')
+  const scope = asObj(res.hostScope)
+  if (
+    !Array.isArray(scope?.hostIds) ||
+    !Array.isArray(scope?.omittedHostIds) ||
+    !scope.hostIds.every((x): x is string => typeof x === 'string') ||
+    !scope.omittedHostIds.every((x): x is string => typeof x === 'string')
+  )
+    throw new Error('invalid metadata')
+  const hosts = scope.hostIds
+  const omitted = scope.omittedHostIds
+  const worktrees = res.worktrees
+  const partial =
+    res.truncated !== false || (typeof res.totalCount === 'number' && res.totalCount > worktrees.length)
+
+  const outside: (Agent & { workspace: string; host: string })[] = []
+  const rows: Workspace[] = []
+  for (const entry of worktrees) {
+    const w = asObj(entry)
+    if (!w) continue
+    const host = typeof w.hostId === 'string' ? w.hostId : ''
+    const worktreeId = typeof w.worktreeId === 'string' ? w.worktreeId : ''
+    const bot = typeof w.bot === 'string' ? w.bot : ''
+    const agents = projectAgents(w.agents)
+    if (!bot) {
+      for (const agent of agents) {
+        outside.push({ ...agent, host, workspace: worktreeId })
+      }
+    }
+    const normalizedPath = typeof w.path === 'string' ? w.path.replaceAll('\\', '/') : ''
+    const group =
+      w.workspaceKind === 'folder-workspace' && /\/\.orca\/bots\/group-[^/]+$/.test(normalizedPath)
+        ? typeof w.displayName === 'string'
+          ? w.displayName
+          : ''
+        : ''
+    if (bot || group !== '') {
+      const home = w.botHome === true
+      rows.push({
+        host,
+        id: home || group !== '' ? worktreeId : '',
+        home,
+        bot,
+        group,
+        agents
+      })
+    }
+  }
+  return { hosts, omitted, partial, outside, rows }
+}
+
+export function projectActiveWorkers(raw: unknown): { id: string; task: string; workspace: string }[] {
+  const envelope = asObj(raw)
+  if (!envelope || envelope.ok !== true) throw new Error('invalid metadata')
+  const res = asObj(envelope.result)
+  const scope = asObj(res?.scope)
+  const pageInfo = asObj(res?.page)
+  if (
+    !res ||
+    scope?.source !== 'all' ||
+    pageInfo?.hasMore !== false ||
+    !Array.isArray(res.workers)
+  )
+    throw new Error('invalid metadata')
+  const out: { id: string; task: string; workspace: string }[] = []
+  for (const item of res.workers) {
+    const w = asObj(item)
+    const proj = asObj(w?.projection)
+    const host = asObj(proj?.host)
+    const liveness = asObj(proj?.liveness)
+    const ws = asObj(proj?.workspace)
+    if (
+      w?.dispatchStatus === 'dispatched' &&
+      host?.kind === 'local' &&
+      liveness?.verdict === 'live'
+    ) {
+      out.push({
+        id: typeof w.dispatchId === 'string' ? w.dispatchId : '',
+        task: typeof w.taskId === 'string' ? w.taskId : '',
+        workspace: typeof ws?.id === 'string' ? ws.id : ''
+      })
+    }
+  }
+  return out
+}
+
+export function projectDispatch(raw: unknown): {
+  id: string
+  task: string
+  parent: string
+  sid: string
+  from: string
+  status: string
+} {
+  const envelope = asObj(raw)
+  if (!envelope || envelope.ok !== true) throw new Error('invalid metadata')
+  const res = asObj(envelope.result)
+  const d = asObj(res?.dispatch)
+  if (!d) throw new Error('invalid metadata')
+  return {
+    id: typeof d.id === 'string' ? d.id : '',
+    task: typeof d.task_id === 'string' ? d.task_id : '',
+    parent: typeof d.creator_orca_session_id === 'string' ? d.creator_orca_session_id : '',
+    sid: typeof d.assignee_orca_session_id === 'string' ? d.assignee_orca_session_id : '',
+    from: typeof d.dispatched_at === 'string' ? d.dispatched_at : '',
+    status: typeof d.status === 'string' ? d.status : ''
+  }
+}
+
+export function projectPeerPulse(raw: unknown): (Pulse[number] & { pane: string })[] {
+  const envelope = asObj(raw)
+  if (!envelope || envelope.ok !== true) throw new Error('invalid metadata')
+  const res = asObj(envelope.result)
+  const scope = asObj(res?.hostScope)
+  const hostIds = Array.isArray(scope?.hostIds) ? scope.hostIds : null
+  if (
+    !res ||
+    res.truncated !== false ||
+    !hostIds ||
+    hostIds.length !== 1 ||
+    hostIds[0] !== 'local' ||
+    !Array.isArray(res.agents)
+  )
+    throw new Error('invalid metadata')
+  const out: (Pulse[number] & { pane: string })[] = []
+  for (const item of res.agents) {
+    const a = asObj(item)
+    if (!a || a.kind !== 'chat' || a.hostId !== 'local' || typeof a.paneKey !== 'string') continue
+    out.push({
+      sid: typeof a.orcaSessionId === 'string' ? a.orcaSessionId : '',
+      workspace: typeof a.worktreeId === 'string' ? a.worktreeId : '',
+      state: typeof a.state === 'string' ? a.state : '',
+      updated: typeof a.updatedAt === 'number' ? a.updatedAt : Number.NaN,
+      pane: a.paneKey
+    })
+  }
+  return out
+}
+
+function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T> {
+  return new Promise((resolve, reject) =>
+    execFile(
+      orcaPaths().cli,
+      args,
+      { env: childEnv(), timeout: 8500, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', windowsHide: true },
+      (err, out) => {
+        if (err) return reject(new Error('metadata unavailable'))
+        let parsed: unknown
+        try {
+          parsed = JSON.parse(out.trim() || 'null')
+        } catch {
+          return reject(new Error('invalid metadata'))
+        }
+        try {
+          resolve(project(parsed))
+        } catch {
+          reject(new Error('invalid metadata'))
+        }
+      }
+    )
+  )
+}
+
+async function profileStatePath(baseRoot = root) {
+  const index = JSON.parse(await readFile(join(baseRoot, 'orca-profile-index.json'), 'utf8'))
   const id = index.activeProfileId
   if (typeof id !== 'string' || !/^[-a-zA-Z0-9_]{1,96}$/.test(id)) throw new Error('profile')
-  return 'profiles/' + id + '/profile-state.db'
+  return join('profiles', id, 'profile-state.db')
 }
-export async function profileStateFile(): Promise<string | null> {
+export async function profileStateFile(baseRoot = root): Promise<string | null> {
   try {
-    return join(root, await profileStatePath())
+    return join(baseRoot, await profileStatePath(baseRoot))
   } catch {
     return null
   }
@@ -103,10 +450,11 @@ export function sidebarHost(raw: unknown): string | null {
   if (host === 'local' || /^runtime:[0-9a-f-]{36}$/i.test(host)) return host
   return /^[0-9a-f-]{36}$/i.test(host) ? 'runtime:' + host : ''
 }
-export async function readSidebarHost(): Promise<string | null> {
+export async function readSidebarHost(baseRoot = root): Promise<string | null> {
   try {
-    const rows = await sql<{ ids: string | null }>(
-      await profileStatePath(),
+    const dbPath = join(baseRoot, await profileStatePath(baseRoot))
+    const rows = await querySqlite<{ ids: string | null }>(
+      dbPath,
       "SELECT payload->>'$.botsVisibleHostIds' ids FROM profile_state_documents WHERE domain='ui'"
     )
     return rows.length ? sidebarHost(rows[0].ids) : null
@@ -138,50 +486,54 @@ function groups() {
 }
 async function turns(list: Roster[], since = 0) {
   if (!list.length) return []
-  // Interpolated IDs must be folder UUIDs. Turn rows alone expose lifecycle timestamps.
-  const ids = list
-    .map((b) => {
-      if (!/^folder:[a-f0-9-]{36}$/i.test(b.workspace)) throw new Error('workspace')
-      return "'" + b.workspace + "'"
-    })
-    .join(',')
+  // Validate workspace IDs as folder UUIDs and pass all dynamic values via bound parameters.
+  const workspaceIds = list.map((b) => {
+    if (!/^folder:[a-f0-9-]{36}$/i.test(b.workspace)) throw new Error('workspace')
+    return b.workspace
+  })
   // Only resolve workers reached from an exact host dispatch, and only when
   // the creator belongs to a Bot workspace. Never scan unrelated chat turns.
   const bound = localBindings.filter(
     (x) =>
-      sidPattern.test(x.parent) && sidPattern.test(x.sid) && /^[a-zA-Z0-9:._/ -]{1,550}$/.test(x.workspace)
+      sidPattern.test(x.parent) &&
+      sidPattern.test(x.sid) &&
+      typeof x.workspace === 'string' &&
+      x.workspace.length >= 1 &&
+      x.workspace.length <= 550 &&
+      !x.workspace.includes('\0') &&
+      Number.isSafeInteger(x.from) &&
+      (x.until === undefined || Number.isSafeInteger(x.until))
   )
-  const links = bound
-    .map(
-      (x) =>
-        "SELECT '" +
-        x.sid +
-        "' sid, '" +
-        x.parent +
-        "' parent, '" +
-        x.workspace +
-        "' ws, " +
-        x.from +
-        ' since, ' +
-        (x.until ?? Number.MAX_SAFE_INTEGER) +
-        ' until'
-    )
-    .join(' UNION ALL ')
-  const joinLinks = links
-    ? 'LEFT JOIN (' +
-      links +
+  const params: SqlParam[] = []
+  let joinLinks = ''
+  if (bound.length) {
+    const linkSelects = bound.map((x) => {
+      params.push(x.sid, x.parent, x.workspace, x.from, x.until ?? Number.MAX_SAFE_INTEGER)
+      return 'SELECT ? sid, ? parent, ? ws, ? since, ? until'
+    })
+    joinLinks =
+      'LEFT JOIN (' +
+      linkSelects.join(' UNION ALL ') +
       ') w ON w.sid=c.session_id AND c.workspace_id=w.ws LEFT JOIN journal_chat_state owner ON owner.session_id=w.parent'
-    : ''
-  const columns = links
+  }
+  const idPlaceholders = workspaceIds.map(() => '?').join(',')
+  const columns = bound.length
     ? 'COALESCE(owner.workspace_id,c.workspace_id) workspace,w.parent parent'
     : 'c.workspace_id workspace'
-  const condition = links
-    ? '(c.workspace_id IN (' +
-      ids +
+  let condition: string
+  if (bound.length) {
+    params.push(...workspaceIds, ...workspaceIds)
+    condition =
+      '(c.workspace_id IN (' +
+      idPlaceholders +
       ') OR (owner.workspace_id IN (' +
-      ids +
+      idPlaceholders +
       ") AND i.payload_json->>'$.body.startedAt' BETWEEN w.since AND w.until))"
-    : 'c.workspace_id IN (' + ids + ')'
+  } else {
+    params.push(...workspaceIds)
+    condition = 'c.workspace_id IN (' + idPlaceholders + ')'
+  }
+  params.push(Math.max(Date.now() - RETENTION, since))
   return sql<LocalTurn>(
     'agent-session-domain.db',
     `
@@ -215,70 +567,40 @@ async function turns(list: Roster[], since = 0) {
       AND r.record_json->>'$.location.workspaceId'=c.workspace_id
       AND i.turn_marker=1 AND i.hidden=0 AND i.subagent_row=0 AND i.kind='turn'
       AND i.turn_scope_kind='thread' AND i.unverified_end=0
-      AND (i.turn_completed_at IS NULL OR i.turn_completed_at>=${Math.max(Date.now() - RETENTION, since)})
-    ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT 1801`
+      AND (i.turn_completed_at IS NULL OR i.turn_completed_at>=?)
+    ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT 1801`,
+    params
   )
 }
 
-// Keep the CLI's mixed response inside an OS pipe. Filter away unrelated workspaces,
-// paths, prompts, replies, previews and titles. jq emits only this closed schema.
-const projection = String.raw`
-  select(.ok==true) | .result | select(.worktrees|type=="array") |
-  {hosts:.hostScope.hostIds,omitted:.hostScope.omittedHostIds,
-   partial:(.truncated!=false or .totalCount>(.worktrees|length)),
-   outside:[.worktrees[]|select((.bot//"")=="") | . as $w |
-     .agents[]? | select(.orcaSessionId and (.paneKey|strings|startswith("structured-agent-session-"))) |
-        {host:$w.hostId,workspace:$w.worktreeId,sid:.orcaSessionId,pane:.paneKey,agent:.agentType,
-         childWorking:any(.children[]?;.state=="working"),state:(.mainAgent.state//.state),at:(.mainAgent.stateStartedAt//.stateStartedAt),outcome:(.mainAgent.outcome//"")}],
-   rows:[.worktrees[] |
-     (if (.workspaceKind=="folder-workspace" and (.path|gsub("\\\\";"/")|test("/\\.orca/bots/group-[^/]+$"))) then .displayName else "" end) as $group |
-     select(.bot or ($group!="")) |
-     {host:.hostId,id:(if (.botHome or ($group!="")) then .worktreeId else "" end),
-      home:(.botHome==true),bot:(.bot//""),group:$group,
-      agents:[.agents[]? | select(.orcaSessionId and (.paneKey|strings|startswith("structured-agent-session-"))) |
-        {sid:.orcaSessionId,pane:.paneKey,agent:.agentType,
-         childWorking:any(.children[]?;.state=="working"),state:(.mainAgent.state//.state),at:(.mainAgent.stateStartedAt//.stateStartedAt),outcome:(.mainAgent.outcome//"")}]}]}`
-async function pairedHosts() {
-  const filter = `
-    select(.ok==true) | .result | select(.hosts|type=="array") |
-    [.hosts[] | select(.kind=="environment" and (.id|strings) and (.id|test("^[0-9a-f-]{36}$";"i"))) |
-      {id, name:(.name|strings//"")}]`
+async function pairedHosts(): Promise<PeerEnv[] | null> {
   try {
-    return await select<PeerEnv[]>('/bin/bash', [
-      '--noprofile',
-      '--norc',
-      '-o',
-      'pipefail',
-      '-c',
-      '"$1" host list --json 2>/dev/null | "$2" -ce "$3"',
-      'attendance',
-      orcaPaths().cli,
-      jqPath(),
-      filter
-    ])
+    return await runOrcaCli(['host', 'list', '--json'], projectPairedHosts)
   } catch {
     // Only a successful inventory can establish that a pairing was removed.
     return null
   }
 }
+
 async function worktreePage(environment?: string) {
-  const data = await select<Page>('/bin/bash', [
-    '--noprofile',
-    '--norc',
-    '-o',
-    'pipefail',
-    '-c',
-    '"$1" worktree ps "${@:4}" --since 365d --limit 250 --json 2>/dev/null | "$2" -ce "$3"',
-    'attendance',
-    orcaPaths().cli,
-    jqPath(),
-    projection,
-    ...(environment ? ['--environment', environment] : [])
-  ])
+  const data = await runOrcaCli(
+    [
+      'worktree',
+      'ps',
+      ...(environment ? ['--environment', environment] : []),
+      '--since',
+      '365d',
+      '--limit',
+      '250',
+      '--json'
+    ],
+    projectWorktreePage
+  )
   if (!Array.isArray(data?.hosts) || !Array.isArray(data.omitted) || !Array.isArray(data.rows))
     throw Error('bad host list')
   return data
 }
+
 export async function collectPage(
   readLocal: () => Promise<Page>,
   readPeers: () => Promise<PeerEnv[] | null>,
@@ -328,6 +650,7 @@ export async function collectPage(
   }
   return data
 }
+
 export async function page() {
   const data = await collectPage(
     () => worktreePage(),
@@ -353,34 +676,13 @@ const checkedBindings = new Map<string, { at: number; signature: string }>()
 export const dispatchFile = join(root, 'orchestration.db')
 const selector = (host: string) =>
   host === 'local' ? 'local' : /^runtime:[a-f0-9-]{36}$/i.test(host) ? host.slice(8) : ''
-function metadata<T>(host: string, filter: string, flags: string[]) {
-  if (!selector(host)) throw Error('unknown host')
-  return select<T>('/bin/bash', [
-    '--noprofile',
-    '--norc',
-    '-o',
-    'pipefail',
-    '-c',
-    'cli=$1; jq=$2; projection=$3; shift 3; "$cli" --environment "$@" --json 2>/dev/null | "$jq" -ce "$projection"',
-    'attendance',
-    orcaPaths().cli,
-    jqPath(),
-    filter,
-    selector(host),
-    'orchestration',
-    ...flags
-  ])
+function metadata<T>(host: string, project: (raw: unknown) => T, flags: string[]) {
+  const target = selector(host)
+  if (!target) throw Error('unknown host')
+  return runOrcaCli(['--environment', target, 'orchestration', ...flags, '--json'], project)
 }
 async function bindings(host: string) {
-  const rows = await metadata<{ id: string; task: string; workspace: string }[]>(
-    host,
-    `
-    select(.ok==true)|.result|select(.scope.source=="all" and .page.hasMore==false and (.workers|type=="array")) |
-    [.workers[] | select(.dispatchStatus=="dispatched" and .projection.host.kind=="local" and .projection.liveness.verdict=="live") |
-      {id:.dispatchId,task:.taskId,workspace:.projection.workspace.id}]
- `,
-    ['worker-list', '--terminal-state', 'active', '--full']
-  )
+  const rows = await metadata(host, projectActiveWorkers, ['worker-list', '--terminal-state', 'active', '--full'])
   if (!Array.isArray(rows) || rows.length > 24) throw Error('incomplete workers')
   const result: Binding[] = []
   for (const row of rows) {
@@ -388,20 +690,7 @@ async function bindings(host: string) {
     const key = host + '/' + row.id
     let link = dispatchCache.get(key)
     if (!link) {
-      const d = await metadata<{
-        id: string
-        task: string
-        parent: string
-        sid: string
-        from: string
-        status: string
-      }>(
-        host,
-        `
-      select(.ok==true)|.result.dispatch|{id,task:.task_id,parent:.creator_orca_session_id,sid:.assignee_orca_session_id,from:.dispatched_at,status}
-     `,
-        ['dispatch-show', '--task', row.task]
-      )
+      const d = await metadata(host, projectDispatch, ['dispatch-show', '--task', row.task])
       const from = Date.parse(d.from?.replace(' ', 'T') + 'Z')
       if (
         d.id !== row.id ||
@@ -726,29 +1015,14 @@ export function assemble(input: Inputs, now: number): Sample {
 
 // The documented environment selector accepts the UUID from runtime:<uuid>.
 // The list is a change detector only: updatedAt isn't a turn start or a finish.
-// Keep the CLI response in a pipe and project just the ownership/status fields.
+// Project only ownership/status fields and discard the raw buffer immediately.
 export type Pulse = { sid: string; workspace: string; state: string; updated: number }[]
 export async function peerPulse(host: string): Promise<Pulse> {
   if (!/^runtime:[a-f0-9-]{36}$/i.test(host)) throw new Error('unsupported host')
-  const filter = String.raw`
-    select(.ok==true) | .result |
-    select(.truncated==false and (.hostScope.hostIds==["local"]) and (.agents|type=="array")) |
-    [.agents[] | select(.kind=="chat" and .hostId=="local") |
-      {sid:.orcaSessionId,workspace:.worktreeId,state:.state,updated:.updatedAt,
-       pane:(.paneKey|strings)}]`
-  const rows = await select<(Pulse[number] & { pane: string })[]>('/bin/bash', [
-    '--noprofile',
-    '--norc',
-    '-o',
-    'pipefail',
-    '-c',
-    '"$1" agent list --environment "$3" --json 2>/dev/null | "$2" -ce "$4"',
-    'attendance',
-    orcaPaths().cli,
-    jqPath(),
-    host.slice('runtime:'.length),
-    filter
-  ])
+  const rows = await runOrcaCli(
+    ['agent', 'list', '--environment', host.slice('runtime:'.length), '--json'],
+    projectPeerPulse
+  )
   if (!Array.isArray(rows) || rows.some((x) => !x.sid || sessionFromPane(x.pane) !== x.sid))
     throw new Error('incomplete list')
   return rows.map(({ sid, workspace, state, updated }) => ({ sid, workspace, state, updated }))

@@ -1,6 +1,8 @@
 # 本机复测
 
-在项目根目录运行以下命令。需要 Orca、Node.js、npm 和安装在系统应用程序目录的 Google Chrome。浏览器脚本使用 Node.js 的 TypeScript 支持，建议使用 Node.js 22.18 或更高版本。
+在项目根目录运行以下命令，支持 **macOS** 与 **Windows**。需要 Orca、Node.js（建议 22.18 或更高版本，支持原生 TypeScript 擦除与 `node:sqlite`）、npm，以及已安装的 Google Chrome（如安装在自定义路径，可通过环境变量 `CHROME_PATH` 指定可执行文件）。
+
+## macOS / POSIX
 
 ```sh
 orca plugin types . --json
@@ -17,7 +19,24 @@ node --no-warnings tests/filters.mjs
 node --no-warnings tests/tooltip.mjs
 ```
 
-`worker.test.ts` 使用内存样例和模拟宿主。三个浏览器脚本使用隔离样例，分别验证像素与交互、跨面板筛选和多段提示框。生成的类型文件在 `.orca/`，开发工具和截图在 `.dev/`。
+## Windows (PowerShell)
+
+```powershell
+orca plugin types . --json
+New-Item -ItemType Directory -Path .dev -Force | Out-Null
+Copy-Item tests/dev-package.json .dev/package.json -Force
+Copy-Item tests/dev-package-lock.json .dev/package-lock.json -Force
+npm ci --prefix .dev --ignore-scripts --no-audit --no-fund
+.dev\node_modules\.bin\tsc -p .
+orca plugin test . --json
+orca plugin validate . --json
+orca plugin check . --json
+node --no-warnings tests/pixels.mjs
+node --no-warnings tests/filters.mjs
+node --no-warnings tests/tooltip.mjs
+```
+
+`worker.test.ts` 使用内存样例、临时文件夹与合成数据库模拟双平台宿主。三个浏览器脚本使用隔离样例，分别验证像素与交互、跨面板筛选和多段提示框。生成的类型文件在 `.orca/`，开发工具和截图在 `.dev/`。
 
 提交代码后，可执行 `orca plugin release-entry . --json` 查看当前提交对应的目录条目。
 

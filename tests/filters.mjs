@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
+import { findChrome } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
 
@@ -64,7 +65,7 @@ const pack = (data) => deflateRawSync(JSON.stringify(data)).toString('base64')
 const defaults = { search: '', group: '', host: '', state: 'all', sort: 'state' }
 const team = { search: 'dev', group: 'team', host: 'peer', state: 'working', sort: 'name' }
 const browser = await chromium.launch({
-  executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  executablePath: findChrome(),
   headless: true,
   args: ['--disable-background-networking', '--disable-component-update']
 })

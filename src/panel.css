@@ -118,6 +118,8 @@ time,
   font:
     12px/1.5 'SF Mono',
     Menlo,
+    'Cascadia Mono',
+    Consolas,
     monospace;
   font-variant-numeric: tabular-nums;
 }

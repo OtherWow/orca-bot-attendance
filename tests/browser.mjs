@@ -1,8 +1,8 @@
 import { checkProbe } from './probe.mjs'
 import { checkRolling } from './three-hours.mjs'
-import { homedir } from 'node:os'
+import { findChrome } from './chrome.mjs'
 import { join } from 'node:path'
-import { resolvePluginKey } from '../src/entry.ts'
+import { orcaDataDir, resolvePluginKey } from '../src/entry.ts'
 import { inflateRawSync, deflateRawSync } from 'node:zlib'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { stripTypeScriptTypes } from 'node:module'
@@ -15,7 +15,7 @@ import assert from 'node:assert/strict'
 const book = empty()
 if (process.argv.includes('--stored')) {
   const key = await resolvePluginKey()
-  const file = join(homedir(), 'Library/Application Support/orca/plugins-data', key, 'storage.json')
+  const file = join(orcaDataDir(), 'plugins-data', key, 'storage.json')
   const store = JSON.parse(await readFile(file, 'utf8'))
   Object.assign(book, JSON.parse(inflateRawSync(Buffer.from(store['attendance.v1'], 'base64'))))
   if (process.argv.includes('--preview')) syncLocal(book, await localReader()(), Date.now())
@@ -32,7 +32,7 @@ console.log({
   warnings: book.warnings
 })
 const browser = await chromium.launch({
-  executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  executablePath: findChrome(),
   headless: true,
   args: ['--disable-background-networking', '--disable-component-update']
 })
@@ -117,7 +117,7 @@ try {
 
     if ([673, 390, 300].includes(width)) await shot('screen-' + width)
   }
-  await page.setViewportSize({ width: 673, height: 860 })
+  await page.setViewportSize({ width: 673, height: Math.max(860, book.bots.length * 25 + 260) })
   await page.waitForFunction(
     () =>
       document.getElementById('viewport').clientWidth - document.getElementById('chart').offsetWidth === 16
@@ -139,12 +139,14 @@ try {
   await bar.focus()
   await page.locator('#tip').waitFor()
   await page.keyboard.press('Escape')
-  await bar.hover()
+  const barBox = await bar.boundingBox()
+  const barPoint = [barBox.x + barBox.width / 2, barBox.y + barBox.height / 2]
+  await page.mouse.move(...barPoint)
   await page.locator('#tip').waitFor()
-  await bar.click()
+  await page.mouse.click(...barPoint)
   await shot('tip')
   await page.keyboard.press('Escape')
-  await bar.tap()
+  await page.touchscreen.tap(...barPoint)
   await page.locator('#tip').waitFor()
   await page.keyboard.press('Escape')
   await page.click('[data-view="list"]')

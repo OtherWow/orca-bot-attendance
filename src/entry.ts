@@ -10,24 +10,204 @@ const orcaRequirement =
   '=anchor apple generic and identifier "com.stablyai.orca" and certificate leaf[subject.OU] = "6CX3WHS9HZ"'
 const launchServices =
   'ObjC.import("AppKit"); var a = $.NSWorkspace.sharedWorkspace.URLsForApplicationsWithBundleIdentifier("com.stablyai.orca"); var o = []; for (var i = 0; i < a.count; i++) o.push(ObjC.unwrap(a.objectAtIndex(i).path)); o.join("\\n")'
-const cliName = 'Contents/Resources/bin/orca'
+const macCliName = 'Contents/Resources/bin/orca'
+const winCliName = path.join('resources', 'bin', 'orca.exe')
+const winExeName = 'Orca.exe'
+const winUpdateYml = path.join('resources', 'app-update.yml')
+const trustedWinPublishers = new Set([
+  'SignPath Foundation',
+  'Lovecast Inc. d/b/a Stably AI',
+  'Lovecast Inc.',
+  'Stably AI'
+])
+
+const trimSpace = (s: string) => s.replace(/^ +| +$/g, '')
+
+function decodeRdnValue(rawVal: string): string | null {
+  if (!rawVal) return null
+  if (rawVal.startsWith('"')) {
+    if (rawVal.length < 2 || !rawVal.endsWith('"')) return null
+    let out = ''
+    for (let i = 1; i < rawVal.length - 1; i++) {
+      const ch = rawVal[i]
+      if (ch === '"') {
+        if (i + 1 < rawVal.length - 1 && rawVal[i + 1] === '"') {
+          out += '"'
+          i++
+        } else {
+          return null
+        }
+      } else {
+        out += ch
+      }
+    }
+    return out
+  }
+  for (let i = 0; i < rawVal.length; i++) {
+    const ch = rawVal[i]
+    if (ch === '"' || ch === '+' || ch === ';' || ch === '\r' || ch === '\n') return null
+  }
+  return rawVal
+}
+
+export function isTrustedWinPublisher(subject: string): boolean {
+  if (typeof subject !== 'string' || !trimSpace(subject)) return false
+  const parts: string[] = []
+  let start = 0
+  let inQuote = false
+  for (let i = 0; i < subject.length; i++) {
+    const ch = subject[i]
+    if (inQuote) {
+      if (ch === '"') {
+        if (subject[i + 1] === '"') i++
+        else inQuote = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inQuote = true
+    } else if (ch === ',') {
+      parts.push(subject.slice(start, i))
+      start = i + 1
+    }
+  }
+  if (inQuote) return false
+  parts.push(subject.slice(start))
+
+  const cns: string[] = []
+  for (const part of parts) {
+    const trimmed = trimSpace(part)
+    if (!trimmed) return false
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) return false
+    const attr = trimSpace(trimmed.slice(0, eq)).toUpperCase()
+    const rawVal = trimSpace(trimmed.slice(eq + 1))
+    if (!/^[A-Z0-9._-]+$/.test(attr) || !rawVal) return false
+    const val = decodeRdnValue(rawVal)
+    if (val === null) return false
+    if (attr === 'CN' || attr === '2.5.4.3' || attr === 'OID.2.5.4.3') cns.push(val)
+  }
+  return cns.length === 1 && trustedWinPublishers.has(cns[0])
+}
+const psSigScript =
+  '$f=@($env:ORCA_VERIFY_EXE,$env:ORCA_VERIFY_CLI);$r=foreach($p in $f){$s=Get-AuthenticodeSignature -LiteralPath $p;[PSCustomObject]@{Status=[string]$s.Status;Subject=[string]$s.SignerCertificate.Subject}};ConvertTo-Json -InputObject $r -Compress'
+const psPidPathScript =
+  '$p=Get-CimInstance Win32_Process -Filter ("ProcessId="+[int]$env:ORCA_RUNTIME_PID) -ErrorAction SilentlyContinue;if($p -and $p.ExecutablePath){$p.ExecutablePath}'
+const psOrcaProcsScript =
+  '$u=$env:USERNAME;if(-not $u){exit 0};$procs=Get-CimInstance Win32_Process -Filter "Name=\'Orca.exe\'" -ErrorAction SilentlyContinue;foreach($p in $procs){if(-not $p.ExecutablePath){continue};try{$o=Invoke-CimMethod -InputObject $p -MethodName GetOwner -ErrorAction Stop;if($o.ReturnValue -ne 0 -or -not $o.User -or ($o.User -ine $u)){continue}}catch{continue};$p.ExecutablePath}'
+
 type OrcaPaths = { app: string; cli: string }
-type Discovery = {
+export type ProbeFn = (file: string, args: string[], extraEnv?: Record<string, string>) => string | undefined
+export type Discovery = {
   env?: NodeJS.ProcessEnv
   home?: string
+  platform?: NodeJS.Platform
   hosts?: string[]
   applications?: string[]
   links?: string[]
-  run?: typeof probe
+  run?: ProbeFn
 }
 
-function probe(file: string, args: string[]) {
+function envGet(env: NodeJS.ProcessEnv, name: string): string | undefined {
+  if (env[name] !== undefined) return env[name]
+  const lower = name.toLowerCase()
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower) return v
+  }
+  return undefined
+}
+
+export function orcaDataDir(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform
+): string {
+  const override = envGet(env, 'ORCA_USER_DATA_PATH')
+  if (override) return override
+  if (platform === 'win32') {
+    const appData = envGet(env, 'APPDATA') || path.win32.join(home, 'AppData', 'Roaming')
+    return path.win32.join(appData, 'orca')
+  }
+  if (platform === 'darwin') {
+    return path.posix.join(home, 'Library', 'Application Support', 'orca')
+  }
+  const xdg = envGet(env, 'XDG_CONFIG_HOME') || path.posix.join(home, '.config')
+  return path.posix.join(xdg, 'orca')
+}
+
+export function boardParentDir(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+  platform: NodeJS.Platform = process.platform
+): string {
+  if (platform === 'win32') {
+    return envGet(env, 'APPDATA') || path.win32.join(home, 'AppData', 'Roaming')
+  }
+  if (platform === 'darwin') {
+    return path.posix.join(home, 'Library', 'Application Support')
+  }
+  return envGet(env, 'XDG_DATA_HOME') || path.posix.join(home, '.local', 'share')
+}
+
+export function childEnv(
+  platform: NodeJS.Platform = process.platform,
+  sourceEnv: NodeJS.ProcessEnv = process.env
+): NodeJS.ProcessEnv {
+  if (platform === 'win32') {
+    const sysRoot = envGet(sourceEnv, 'SystemRoot') || envGet(sourceEnv, 'WINDIR') || 'C:\\Windows'
+    const out: NodeJS.ProcessEnv = {
+      SystemRoot: sysRoot,
+      WINDIR: envGet(sourceEnv, 'WINDIR') || sysRoot,
+      PATH: `${sysRoot}\\System32;${sysRoot}`
+    }
+    for (const key of [
+      'ComSpec',
+      'USERPROFILE',
+      'HOMEDRIVE',
+      'HOMEPATH',
+      'APPDATA',
+      'LOCALAPPDATA',
+      'TEMP',
+      'TMP',
+      'ORCA_USER_DATA_PATH',
+      'ORCA_PROFILE_ID'
+    ]) {
+      const value = envGet(sourceEnv, key)
+      if (value) out[key] = value
+    }
+    return out
+  }
+  const out: NodeJS.ProcessEnv = {
+    HOME: sourceEnv.HOME || homedir(),
+    PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+    LC_ALL: 'en_US.UTF-8',
+    LANG: 'en_US.UTF-8'
+  }
+  const override = envGet(sourceEnv, 'ORCA_USER_DATA_PATH')
+  if (override) out.ORCA_USER_DATA_PATH = override
+  const profileId = envGet(sourceEnv, 'ORCA_PROFILE_ID')
+  if (profileId) out.ORCA_PROFILE_ID = profileId
+  return out
+}
+
+function powershellPath(env: NodeJS.ProcessEnv = process.env): string {
+  const sysRoot = envGet(env, 'SystemRoot') || envGet(env, 'WINDIR') || 'C:\\Windows'
+  return path.join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+}
+
+function probe(file: string, args: string[], extraEnv?: Record<string, string>) {
+  const baseEnv = childEnv()
+  if (process.platform === 'win32') {
+    const user = envGet(process.env, 'USERNAME')
+    if (user) baseEnv.USERNAME = user
+  }
   const p = spawnSync(file, args, {
-    env: { HOME: homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'en_US.UTF-8' },
+    env: extraEnv ? { ...baseEnv, ...extraEnv } : baseEnv,
     encoding: 'utf8',
     timeout: 15000,
     maxBuffer: 4194304,
-    stdio: ['ignore', 'pipe', 'ignore']
+    stdio: ['ignore', 'pipe', 'ignore'],
+    windowsHide: true
   })
   if (!p.error && p.status === 0) return p.stdout.trimEnd()
 }
@@ -40,42 +220,44 @@ function real(file: string) {
   }
 }
 
-export function orcaFromPath(file: string) {
+export function orcaFromPath(file: string, platform: NodeJS.Platform = process.platform) {
   // argv[1] can be a virtual path inside app.asar.
   for (let dir = real(file) || path.resolve(file); dir !== path.dirname(dir); dir = path.dirname(dir)) {
-    if (dir.endsWith('.app') && fs.existsSync(path.join(dir, cliName))) return dir
-  }
-}
-
-export function resolveJq(env = process.env) {
-  const dirs = ['/usr/bin', '/opt/homebrew/bin', '/usr/local/bin', ...(env.PATH?.split(':') || [])]
-  for (const dir of dirs) {
-    if (!path.isAbsolute(dir)) continue
-    const file = path.join(dir, 'jq')
-    try {
-      if (!fs.statSync(file).isFile()) continue
-      fs.accessSync(file, fs.constants.X_OK)
-      return file
-    } catch {
-      // Missing or inaccessible. Try the next location.
+    if (platform === 'win32') {
+      if (fs.existsSync(path.join(dir, winExeName)) && fs.existsSync(path.join(dir, winCliName))) return dir
+    } else {
+      if (dir.endsWith('.app') && fs.existsSync(path.join(dir, macCliName))) return dir
     }
   }
 }
 
-export function jqPath() {
-  const file = resolveJq()
-  if (!file) throw Error('未找到可执行的 jq，请先安装 jq。')
-  return file
-}
-
 function ignored(dir: string) {
-  return /\/(?:\.Trash|\.Trashes|Contents|daemon-host)\//.test(dir)
+  const norm = dir.replaceAll('\\', '/')
+  return /(?:^|\/)(?:\.Trash|\.Trashes|\$Recycle\.Bin|Contents|daemon-host|daemon-host-profiles)(?:\/|$)/i.test(
+    norm
+  )
 }
 
-function executable(app: string, file: string) {
+function isInside(parent: string, target: string, platform: NodeJS.Platform) {
+  if (!parent || !target) return false
+  const base = platform === 'win32' ? parent.toLowerCase() : parent
+  const child = platform === 'win32' ? target.toLowerCase() : target
+  const rel = path.relative(base, child)
+  return (
+    Boolean(rel) &&
+    rel !== '..' &&
+    !rel.startsWith('../') &&
+    !rel.startsWith('..\\') &&
+    !path.isAbsolute(rel)
+  )
+}
+
+function executable(app: string, file: string, platform: NodeJS.Platform = process.platform) {
   try {
+    const base = real(app)
     const target = real(file)
-    if (!target.startsWith(app + '/') || !fs.statSync(target).isFile()) return false
+    if (!isInside(base, target, platform) || !fs.statSync(target).isFile()) return false
+    if (platform === 'win32') return target.toLowerCase().endsWith('.exe')
     fs.accessSync(target, fs.constants.X_OK)
     return true
   } catch {
@@ -83,26 +265,89 @@ function executable(app: string, file: string) {
   }
 }
 
+function verifyWindowsSignature(
+  exe: string,
+  cli: string,
+  run: ProbeFn,
+  env: NodeJS.ProcessEnv
+): boolean {
+  const raw = run(
+    powershellPath(env),
+    ['-NoProfile', '-NonInteractive', '-Command', psSigScript],
+    { ORCA_VERIFY_EXE: exe, ORCA_VERIFY_CLI: cli }
+  )
+  if (!raw) return false
+  try {
+    const parsed = JSON.parse(raw)
+    const list = Array.isArray(parsed) ? parsed : [parsed]
+    if (list.length !== 2) return false
+    return list.every(
+      (item) =>
+        item &&
+        typeof item === 'object' &&
+        item.Status === 'Valid' &&
+        typeof item.Subject === 'string' &&
+        isTrustedWinPublisher(item.Subject)
+    )
+  } catch {
+    return false
+  }
+}
+
 function verifyOrcaApp(
   candidate: string,
-  { run = probe }: Discovery = {},
+  options: Discovery = {},
   seen = new Set<string>(),
   host = false
 ): OrcaPaths | undefined {
-  if (ignored(candidate)) return
+  const { run = probe, env = process.env, platform = process.platform } = options
+  if (!candidate || ignored(candidate)) return
+
+  if (platform === 'win32') {
+    let dirCandidate = candidate
+    try {
+      if (dirCandidate.toLowerCase().endsWith('.exe') && fs.statSync(dirCandidate).isFile()) {
+        dirCandidate = path.dirname(dirCandidate)
+      }
+    } catch {
+      return
+    }
+    const app = real(dirCandidate)
+    if (!app || ignored(app)) return
+    const key = app.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    try {
+      if (!fs.statSync(app).isDirectory()) return
+      const exe = path.join(app, winExeName)
+      const cli = path.join(app, winCliName)
+      if (!executable(app, exe, 'win32') || !executable(app, cli, 'win32')) return
+      const ymlPath = path.join(app, winUpdateYml)
+      const ymlReal = real(ymlPath)
+      if (!isInside(app, ymlReal, 'win32') || !fs.statSync(ymlReal).isFile()) return
+      const yml = fs.readFileSync(ymlReal, 'utf8')
+      if (!/^\s*owner:\s*stablyai\s*$/m.test(yml) || !/^\s*repo:\s*orca\s*$/m.test(yml)) return
+      if (!host && !verifyWindowsSignature(real(exe), real(cli), run, env)) return
+      return { app, cli }
+    } catch {
+      return
+    }
+  }
+
   const app = real(candidate)
   if (!app.endsWith('.app') || ignored(app) || seen.has(app)) return
   seen.add(app)
   const signedApp = (dir: string) =>
     run('/usr/bin/codesign', ['--verify', '--no-strict', '--requirement', orcaRequirement, dir]) !== undefined
   try {
-    const cli = path.join(app, cliName)
-    if (!fs.statSync(app).isDirectory() || !executable(app, cli)) return
+    const cli = path.join(app, macCliName)
+    if (!fs.statSync(app).isDirectory() || !executable(app, cli, platform)) return
     const plist = path.join(app, 'Contents/Info.plist')
-    if (!real(plist).startsWith(app + '/') || !fs.statSync(plist).isFile()) return
+    const plistReal = real(plist)
+    if (!isInside(app, plistReal, platform) || !fs.statSync(plistReal).isFile()) return
     if (host) {
       // Only the running plugin host can take this path. Overrides always need a signature.
-      const xml = fs.readFileSync(plist, 'utf8')
+      const xml = fs.readFileSync(plistReal, 'utf8')
       if (!/<key>CFBundleIdentifier<\/key>\s*<string>com\.stablyai\.orca<\/string>/.test(xml)) return
     } else if (!signedApp(app)) return
     return { app, cli }
@@ -125,19 +370,78 @@ function* scan(dir: string, descend = true): Generator<string> {
   }
 }
 
-function* candidates({
-  env = process.env,
-  home = homedir(),
-  run = probe,
-  applications = ['/Applications', path.join(home, 'Applications')],
-  links = ['/usr/local/bin/orca', '/opt/homebrew/bin/orca', path.join(home, '.local/bin/orca')]
-}: Discovery) {
-  const data = env.ORCA_USER_DATA_PATH || path.join(home, 'Library/Application Support/orca')
+function* candidates(options: Discovery) {
+  const {
+    env = process.env,
+    home = homedir(),
+    platform = process.platform,
+    run = probe
+  } = options
+
+  if (platform === 'win32') {
+    const data = orcaDataDir(env, home, 'win32')
+    try {
+      const { pid } = JSON.parse(fs.readFileSync(path.join(data, 'orca-runtime.json'), 'utf8'))
+      if (Number.isSafeInteger(pid) && pid > 0) {
+        const exePath = run(
+          powershellPath(env),
+          ['-NoProfile', '-NonInteractive', '-Command', psPidPathScript],
+          { ORCA_RUNTIME_PID: String(pid) }
+        )?.trim()
+        if (exePath && !ignored(exePath)) yield orcaFromPath(exePath, 'win32')
+      }
+    } catch {
+      /* Runtime metadata is optional. */
+    }
+
+    const localAppData = envGet(env, 'LOCALAPPDATA') || path.join(home, 'AppData', 'Local')
+    const programFiles = envGet(env, 'ProgramFiles') || 'C:\\Program Files'
+    const standardDirs = options.applications ?? [
+      path.join(localAppData, 'Programs', 'orca'),
+      path.join(programFiles, 'orca'),
+      path.join(programFiles, 'Orca'),
+      path.join(localAppData, 'orca')
+    ]
+    for (const dir of standardDirs) yield dir
+
+    const pathVar = envGet(env, 'PATH') || ''
+    for (const rawDir of pathVar.split(';')) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, '$1')
+      if (!dir) continue
+      const exeFile = path.join(dir, 'orca.exe')
+      try {
+        if (fs.existsSync(exeFile) && fs.statSync(exeFile).isFile()) {
+          const found = orcaFromPath(exeFile, 'win32')
+          if (found) {
+            yield found
+            break
+          }
+        }
+      } catch {
+        continue
+      }
+    }
+
+    const running = run(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', psOrcaProcsScript])
+    for (const line of (running || '').split(/\r?\n/)) {
+      const trimmed = line.trim()
+      if (trimmed && !ignored(trimmed)) yield orcaFromPath(trimmed, 'win32')
+    }
+    return
+  }
+
+  const applications = options.applications ?? ['/Applications', path.join(home, 'Applications')]
+  const links = options.links ?? [
+    '/usr/local/bin/orca',
+    '/opt/homebrew/bin/orca',
+    path.join(home, '.local/bin/orca')
+  ]
+  const data = orcaDataDir(env, home, platform)
   try {
     const { pid } = JSON.parse(fs.readFileSync(path.join(data, 'orca-runtime.json'), 'utf8'))
     if (Number.isSafeInteger(pid) && pid > 0) {
       const command = run('/bin/ps', ['-p', String(pid), '-o', 'comm='])?.trim()
-      if (command?.startsWith('/')) yield orcaFromPath(command)
+      if (command?.startsWith('/')) yield orcaFromPath(command, platform)
     }
   } catch {
     /* Runtime metadata is optional. */
@@ -156,10 +460,10 @@ function* candidates({
     } catch {
       continue
     }
-    yield orcaFromPath(file)
+    yield orcaFromPath(file, platform)
     break
   }
-  for (const file of links) if (real(file)) yield orcaFromPath(file)
+  for (const file of links) if (real(file)) yield orcaFromPath(file, platform)
   for (const dir of applications) yield* scan(dir)
   for (const dir of ['Downloads', 'Desktop']) yield* scan(path.join(home, dir), false)
   yield* (run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', launchServices]) || '').split('\n')
@@ -167,7 +471,8 @@ function* candidates({
 }
 
 export function findOrcaApp(options: Discovery = {}): OrcaPaths {
-  const override = (options.env || process.env).ORCA_APP
+  const platform = options.platform ?? process.platform
+  const override = envGet(options.env || process.env, 'ORCA_APP')
   if (override) {
     const result = verifyOrcaApp(override, options)
     if (!result) throw Error('指定的 Orca 路径不可用或签名校验未通过。')
@@ -175,7 +480,7 @@ export function findOrcaApp(options: Discovery = {}): OrcaPaths {
   }
   const seen = new Set<string>()
   for (const file of options.hosts || [process.argv[1], process.execPath]) {
-    const dir = file && orcaFromPath(file)
+    const dir = file && orcaFromPath(file, platform)
     const result = dir && verifyOrcaApp(dir, options, seen, true)
     if (result) return result
   }
@@ -220,23 +525,48 @@ type InstalledPlugin = {
 }
 
 const suffix = '.bot-attendance'
-export function pickPluginKey(plugins: readonly InstalledPlugin[], pluginRoot: string): string {
-  const folder = path.basename(pluginRoot)
+function normalizePluginRef(value: string, platform: NodeJS.Platform): string {
+  if (platform !== 'win32') return value
+  const slashNormalized = value.replaceAll('/', '\\')
+  if (!path.win32.isAbsolute(slashNormalized)) {
+    return value.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+  }
+  const resolved = path.win32.resolve(slashNormalized)
+  return resolved.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+}
+
+export function pickPluginKey(
+  plugins: readonly InstalledPlugin[],
+  pluginRoot: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const folder =
+    platform === 'win32'
+      ? path.win32.basename(pluginRoot.replaceAll('/', '\\'))
+      : path.posix.basename(pluginRoot)
   const matches = plugins.filter(
     (p) =>
       p.pluginKey.endsWith(suffix) ||
       (p.panels?.some((panel) => panel.id === 'bot-attendance') &&
         p.customEditors?.some((editor) => editor.id === 'attendance-board'))
   )
+  const normRoot = normalizePluginRef(pluginRoot, platform)
   const exact =
-    matches.find((p) => p.source?.reference === pluginRoot) ?? matches.find((p) => p.pluginKey === folder)
+    matches.find(
+      (p) =>
+        typeof p.source?.reference === 'string' &&
+        normalizePluginRef(p.source.reference, platform) === normRoot
+    ) ??
+    matches.find((p) =>
+      platform === 'win32' ? p.pluginKey.toLowerCase() === folder.toLowerCase() : p.pluginKey === folder
+    )
   if (exact) return exact.pluginKey
 
   const named = matches.filter((p) => p.pluginKey.endsWith(suffix))
-  const candidates = named.length ? named : matches
-  const running = candidates.find((p) => p.status === 'running')
+  const candidatesList = named.length ? named : matches
+  const running = candidatesList.find((p) => p.status === 'running')
   if (running) return running.pluginKey
-  if (candidates.length === 1) return candidates[0].pluginKey
+  if (candidatesList.length === 1) return candidatesList[0].pluginKey
   return folder.endsWith(suffix) ? folder : 'local' + suffix
 }
 
@@ -244,9 +574,10 @@ const pluginRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)))
 const exec = promisify(execFile)
 async function pluginCommand(...args: string[]) {
   const { stdout } = await exec(orcaPaths().cli, ['plugin', ...args, '--environment', 'local', '--json'], {
-    env: { HOME: homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LC_ALL: 'en_US.UTF-8' },
+    env: childEnv(),
     timeout: 6500,
-    maxBuffer: 4 * 1024 * 1024
+    maxBuffer: 4 * 1024 * 1024,
+    windowsHide: true
   })
   const response = JSON.parse(stdout)
   if (response?.ok !== true) throw Error('Orca command failed')
@@ -278,7 +609,7 @@ export async function openInOrca(target: string, sidebar = false) {
 }
 
 export function openCommand(
-  getFile = () => boardFile(path.join(homedir(), 'Library', 'Application Support')),
+  getFile = () => boardFile(boardParentDir()),
   open = openInOrca
 ) {
   let opening: Promise<string> | undefined
