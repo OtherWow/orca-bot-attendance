@@ -466,22 +466,19 @@ export function isBotGroupPath(folderPath: unknown): boolean {
   if (typeof folderPath !== 'string' || !folderPath) return false
   return /\/\.orca\/bots\/group-[^/]+\/?$/i.test(folderPath.replaceAll('\\', '/'))
 }
-export async function readActiveIsBotGroup(baseRoot = root): Promise<boolean> {
+export function projectActiveIsBotGroup(raw: unknown): boolean {
+  const envelope = asObj(raw)
+  if (!envelope || envelope.ok !== true) return false
+  const res = asObj(envelope.result)
+  const wt = asObj(res?.worktree)
+  return isBotGroupPath(wt?.path)
+}
+export async function readActiveIsBotGroup(): Promise<boolean> {
   try {
-    const dbPath = join(baseRoot, await profileStatePath(baseRoot))
-    const rows = await querySqlite<{ folderPath: string | null }>(
-      dbPath,
-      `SELECT f.value->>'$.folderPath' folderPath
-       FROM profile_state_documents d, json_each(d.payload) f
-       WHERE d.domain='folderWorkspaces'
-         AND 'folder:'||(f.value->>'$.id') = (
-           SELECT payload->>'$.activeWorktreeId'
-           FROM profile_state_documents
-           WHERE domain='workspaceSession'
-         )
-       LIMIT 1`
+    return await runOrcaCli(
+      ['worktree', 'show', '--worktree', 'active', '--environment', 'local', '--json'],
+      projectActiveIsBotGroup
     )
-    return rows.length ? isBotGroupPath(rows[0].folderPath) : false
   } catch {
     return false
   }
