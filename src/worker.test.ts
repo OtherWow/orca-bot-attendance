@@ -2094,6 +2094,7 @@ import {
   projectPairedHosts,
   projectWorktreePage,
   querySqlite,
+  buildTurnsQuery,
   readSidebarHost
 } from './source.ts'
 
@@ -2981,6 +2982,141 @@ test('profileStateFile and readSidebarHost resolve Windows/POSIX paths and read 
   })
 })
 
+test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/retries without correlated O(N^2) scans', async () => {
+  await withTempDir(async (tmp) => {
+    const dbPath = path.join(tmp, 'agent-session-domain.db')
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(dbPath)
+    const wsBot = 'folder:11111111-1111-4111-8111-111111111111'
+    const wsWorker = 'worktree:worker-1'
+    const sidBot = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const sidWorker = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    try {
+      db.exec('PRAGMA journal_mode = WAL;')
+      db.exec(`
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch INTEGER,
+          highest_fence INTEGER,
+          last_activity_at INTEGER
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT,
+          epoch INTEGER,
+          ordinal INTEGER,
+          item_id TEXT,
+          opener_item_id TEXT,
+          turn_item_id TEXT,
+          owner_fence INTEGER,
+          turn_marker INTEGER,
+          hidden INTEGER,
+          subagent_row INTEGER,
+          kind TEXT,
+          turn_scope_kind TEXT,
+          unverified_end INTEGER,
+          lifecycle_state TEXT,
+          turn_completed_at INTEGER,
+          payload_json TEXT
+        );
+        CREATE INDEX journal_items_turn_marker ON journal_items(session_id, epoch, ordinal) WHERE turn_marker=1;
+        CREATE INDEX journal_items_kind ON journal_items(session_id, epoch, kind, ordinal);
+        CREATE INDEX journal_items_status_pending ON journal_items(session_id, epoch, ordinal) WHERE lifecycle_state='pending';
+        CREATE TABLE journal_submission_attempts (
+          session_id TEXT,
+          epoch INTEGER,
+          item_id TEXT,
+          dispatch_state TEXT,
+          dispatch_fence INTEGER,
+          submitted_at INTEGER
+        );
+        CREATE INDEX journal_submission_acceptance ON journal_submission_attempts(session_id, epoch, dispatch_state);
+      `)
+      db.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(sidBot, wsBot, 1, 2, 5000)
+      db.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(sidWorker, wsWorker, 1, 1, 4500)
+      db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        sidBot,
+        JSON.stringify({ location: { executionHostId: 'local', workspaceId: wsBot }, lastTurn: { state: 'open', at: 5000 } })
+      )
+      db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
+        sidWorker,
+        JSON.stringify({ location: { executionHostId: 'local', workspaceId: wsWorker }, lastTurn: { state: 'settled', at: 4200 } })
+      )
+      const insItem = db.prepare('INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      // Completed bot turn with 2 retries and 2 accepted attempts (max submitted_at = 1950).
+      insItem.run(
+        sidBot, 1, 1, 'turn-1', 'open-1', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', 3000,
+        JSON.stringify({ body: { startedAt: 2000, requestedAt: 1900, outcome: 'success' } })
+      )
+      insItem.run(sidBot, 1, 2, 'st-1', null, 'turn-1', 1, 0, 0, 0, 'status', null, 0, null, null, JSON.stringify({ body: { failure: { kind: 'providerRetrying' } } }))
+      insItem.run(sidBot, 1, 3, 'st-2', null, 'turn-1', 1, 0, 0, 0, 'status', null, 0, null, null, JSON.stringify({ body: { failure: { kind: 'providerRetrying' } } }))
+      // Ignored hidden/other-kind status rows.
+      insItem.run(sidBot, 1, 4, 'st-3', null, 'turn-1', 1, 0, 1, 0, 'status', null, 0, null, null, JSON.stringify({ body: { failure: { kind: 'providerRetrying' } } }))
+      insItem.run(sidBot, 1, 5, 'st-4', null, 'turn-1', 1, 0, 0, 0, 'status', null, 0, null, null, JSON.stringify({ body: { failure: { kind: 'otherError' } } }))
+      // Running bot turn with pending approval and 0 retries.
+      insItem.run(
+        sidBot, 1, 6, 'turn-2', 'open-2', null, 2, 1, 0, 0, 'turn', 'thread', 0, 'running', null,
+        JSON.stringify({ body: { startedAt: 4000, requestedAt: 3950 } })
+      )
+      insItem.run(sidBot, 1, 7, 'apr-1', null, 'turn-2', 2, 0, 0, 0, 'approval', null, 0, 'pending', null, JSON.stringify({ observedAt: 4100 }))
+      // Bound worker turn inside [3500, 4500].
+      insItem.run(
+        sidWorker, 1, 1, 'wturn-1', 'wopen-1', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', 4200,
+        JSON.stringify({ body: { startedAt: 3600, outcome: 'success' } })
+      )
+      const insSub = db.prepare('INSERT INTO journal_submission_attempts VALUES (?, ?, ?, ?, ?, ?)')
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1920)
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1950)
+      insSub.run(sidBot, 1, 'open-1', 'rejected', 1, 1999)
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 99, 2500)
+      insSub.run(sidBot, 1, 'open-2', 'accepted', 2, 3960)
+    } finally {
+      db.close()
+    }
+
+    // Direct (unbound) query: omits `parent`, preserves running-first order, matches submitted/retries/pending.
+    const unbound = buildTurnsQuery([wsBot], [], 1000)
+    const rows = await querySqlite<Record<string, unknown>>(dbPath, unbound.query, unbound.params)
+    assert.equal(rows.length, 2)
+    assert.equal('parent' in rows[0], false)
+    assert.equal(rows[0].uid, '1/6')
+    assert.equal(rows[0].submitted, 3960)
+    assert.equal(rows[0].pending, 'approval')
+    assert.equal(rows[0].pendingAt, 4100)
+    assert.equal(rows[0].retries, 0)
+    assert.equal(rows[1].uid, '1/1')
+    assert.equal(rows[1].submitted, 1950)
+    assert.equal(rows[1].pending, null)
+    assert.equal(rows[1].retries, 2)
+
+    // Verify query plan materializes top_turns, sessions, sub_agg, retry_agg via CROSS JOIN.
+    const plan = await querySqlite<{ detail: string }>(dbPath, 'EXPLAIN QUERY PLAN ' + unbound.query, unbound.params)
+    const details = plan.map((r) => r.detail)
+    assert.ok(details.some((d) => d.includes('MATERIALIZE top_turns')))
+    assert.ok(details.some((d) => d.includes('MATERIALIZE sessions')))
+    assert.ok(details.some((d) => d.includes('MATERIALIZE sub_agg')))
+    assert.ok(details.some((d) => d.includes('MATERIALIZE retry_agg')))
+    assert.ok(details.some((d) => d.includes('SCAN s')))
+    assert.ok(details.some((d) => d.includes('SEARCH st USING INDEX journal_items_kind')))
+    assert.ok(interpolateFallbackSql(unbound.query, unbound.params).includes(wsBot))
+
+    // Bound worker query: attributes worker turn to parent bot workspace and includes `parent`.
+    const bound = buildTurnsQuery([wsBot], [{ parent: sidBot, sid: sidWorker, workspace: wsWorker, from: 3500 }], 1000)
+    assert.ok(interpolateFallbackSql(bound.query, bound.params).includes(sidWorker))
+    const boundRows = await querySqlite<Record<string, unknown>>(dbPath, bound.query, bound.params)
+    assert.equal(boundRows.length, 3)
+    const workerRow = boundRows.find((r) => r.sid === sidWorker)
+    assert.equal(workerRow?.workspace, wsBot)
+    assert.equal(workerRow?.parent, sidBot)
+    assert.equal(workerRow?.retries, 0)
+    assert.equal(workerRow?.submitted, null)
+  })
+})
+
 import { type InstalledPlugin, pluginRoot } from './entry.ts'
 import {
   VERSION,
@@ -2999,7 +3135,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.11')
+  assert.equal(VERSION, '1.4.12')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3441,14 +3577,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.12']) {
+    for (const after of [VERSION, '1.4.13']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.12')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.13')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3498,13 +3634,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.12' })
+  const partial = releaseFixture({ after: '1.4.13' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.12')
+  assert.equal(result.current, '1.4.13')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.12')
+  assert.equal(result.message, '已更新至 v1.4.13')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

@@ -569,6 +569,114 @@ function groups() {
     WHERE record->>'hostId'='local'`
   )
 }
+export type TurnBinding = {
+  parent: string
+  sid: string
+  workspace: string
+  from: number
+  until?: number
+}
+
+export function buildTurnsQuery(
+  workspaceIds: readonly string[],
+  bound: readonly TurnBinding[],
+  cutoff: number
+): { query: string; params: SqlParam[] } {
+  const params: SqlParam[] = []
+  let joinLinks = ''
+  if (bound.length) {
+    const linkSelects = bound.map((x) => {
+      params.push(x.sid, x.parent, x.workspace, x.from, x.until ?? Number.MAX_SAFE_INTEGER)
+      return 'SELECT ? sid, ? parent, ? ws, ? since, ? until'
+    })
+    joinLinks =
+      'LEFT JOIN (' +
+      linkSelects.join(' UNION ALL ') +
+      ') w ON w.sid=c.session_id AND c.workspace_id=w.ws LEFT JOIN journal_chat_state owner ON owner.session_id=w.parent'
+  }
+  const idPlaceholders = workspaceIds.map(() => '?').join(',')
+  const innerColumns = bound.length
+    ? 'COALESCE(owner.workspace_id,c.workspace_id) workspace,w.parent parent'
+    : 'c.workspace_id workspace'
+  const outerColumns = bound.length ? 't.workspace,t.parent' : 't.workspace'
+  let condition: string
+  if (bound.length) {
+    params.push(...workspaceIds, ...workspaceIds)
+    condition =
+      '(c.workspace_id IN (' +
+      idPlaceholders +
+      ') OR (owner.workspace_id IN (' +
+      idPlaceholders +
+      ") AND i.payload_json->>'$.body.startedAt' BETWEEN w.since AND w.until))"
+  } else {
+    params.push(...workspaceIds)
+    condition = 'c.workspace_id IN (' + idPlaceholders + ')'
+  }
+  params.push(cutoff)
+  // Materialize the 1,801-row turn window before aggregating submission attempts
+  // and provider retries so large multi-GB session journals never fall into
+  // O(turns x items) correlated scans before LIMIT.
+  const query = `
+    WITH top_turns AS MATERIALIZED (
+      SELECT ${innerColumns},i.session_id sid,i.epoch epoch,i.item_id item_id,
+        i.opener_item_id opener_item_id,i.owner_fence owner_fence,
+        i.payload_json->>'$.body.startedAt' start,
+        cast(i.epoch as text)||'/'||cast(i.ordinal as text) uid,
+        i.payload_json->>'$.body.requestedAt' requested,i.owner_fence=c.highest_fence current,
+        c.last_activity_at activity,
+        i.turn_completed_at end,i.lifecycle_state phase,i.payload_json->>'$.body.outcome' result,
+        r.record_json->>'$.lastTurn.state' last,r.record_json->>'$.lastTurn.at' at
+      FROM journal_chat_state c JOIN agent_session_records r ON r.session_id=c.session_id
+      JOIN journal_items i INDEXED BY journal_items_turn_marker ON i.session_id=c.session_id AND i.epoch=c.epoch
+      ${joinLinks}
+      WHERE ${condition} AND r.record_json->>'$.location.executionHostId'='local'
+        AND r.record_json->>'$.location.workspaceId'=c.workspace_id
+        AND i.turn_marker=1 AND i.hidden=0 AND i.subagent_row=0 AND i.kind='turn'
+        AND i.turn_scope_kind='thread' AND i.unverified_end=0
+        AND (i.turn_completed_at IS NULL OR i.turn_completed_at>=?)
+      ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT 1801
+    ),
+    sessions AS MATERIALIZED (
+      SELECT DISTINCT sid,epoch FROM top_turns
+    ),
+    sub_agg AS MATERIALIZED (
+      SELECT a.session_id,a.epoch,a.item_id,a.dispatch_fence,max(a.submitted_at) submitted
+      FROM sessions s
+      CROSS JOIN journal_submission_attempts a ON a.session_id=s.sid AND a.epoch=s.epoch
+      WHERE a.dispatch_state='accepted' AND a.item_id IS NOT NULL AND a.dispatch_fence IS NOT NULL
+      GROUP BY a.session_id,a.epoch,a.item_id,a.dispatch_fence
+    ),
+    retry_agg AS MATERIALIZED (
+      SELECT st.session_id,st.epoch,st.turn_item_id,count(*) retries
+      FROM sessions s
+      CROSS JOIN journal_items st INDEXED BY journal_items_kind ON st.session_id=s.sid AND st.epoch=s.epoch
+      WHERE st.hidden=0 AND st.kind='status' AND st.turn_item_id IS NOT NULL
+        AND st.payload_json->>'$.body.failure.kind'='providerRetrying'
+      GROUP BY st.session_id,st.epoch,st.turn_item_id
+    )
+    SELECT ${outerColumns},t.sid,t.start,t.uid,t.requested,t.current,t.activity,
+      sa.submitted,
+      CASE WHEN t.phase='running' THEN
+        (SELECT q.kind FROM journal_items q INDEXED BY journal_items_status_pending
+          WHERE q.session_id=t.sid AND q.epoch=t.epoch AND q.turn_item_id=t.item_id
+            AND q.hidden=0 AND q.kind IN ('approval','question') AND q.lifecycle_state='pending'
+          ORDER BY q.ordinal LIMIT 1) END pending,
+      CASE WHEN t.phase='running' THEN
+        (SELECT q.payload_json->>'$.observedAt' FROM journal_items q INDEXED BY journal_items_status_pending
+          WHERE q.session_id=t.sid AND q.epoch=t.epoch AND q.turn_item_id=t.item_id
+            AND q.hidden=0 AND q.kind IN ('approval','question') AND q.lifecycle_state='pending'
+          ORDER BY q.ordinal LIMIT 1) END pendingAt,
+      coalesce(ra.retries, 0) retries,
+      t.end,t.phase,t.result,t.last,t.at
+    FROM top_turns t
+    LEFT JOIN sub_agg sa ON sa.session_id=t.sid AND sa.epoch=t.epoch
+      AND sa.item_id=t.opener_item_id AND sa.dispatch_fence=t.owner_fence
+    LEFT JOIN retry_agg ra ON ra.session_id=t.sid AND ra.epoch=t.epoch
+      AND ra.turn_item_id=t.item_id
+    ORDER BY coalesce(t.end, 9999999999999) DESC`
+  return { query, params }
+}
+
 async function turns(list: Roster[], since = 0) {
   if (!list.length) return []
   // Validate workspace IDs as folder UUIDs and pass all dynamic values via bound parameters.
@@ -589,73 +697,8 @@ async function turns(list: Roster[], since = 0) {
       Number.isSafeInteger(x.from) &&
       (x.until === undefined || Number.isSafeInteger(x.until))
   )
-  const params: SqlParam[] = []
-  let joinLinks = ''
-  if (bound.length) {
-    const linkSelects = bound.map((x) => {
-      params.push(x.sid, x.parent, x.workspace, x.from, x.until ?? Number.MAX_SAFE_INTEGER)
-      return 'SELECT ? sid, ? parent, ? ws, ? since, ? until'
-    })
-    joinLinks =
-      'LEFT JOIN (' +
-      linkSelects.join(' UNION ALL ') +
-      ') w ON w.sid=c.session_id AND c.workspace_id=w.ws LEFT JOIN journal_chat_state owner ON owner.session_id=w.parent'
-  }
-  const idPlaceholders = workspaceIds.map(() => '?').join(',')
-  const columns = bound.length
-    ? 'COALESCE(owner.workspace_id,c.workspace_id) workspace,w.parent parent'
-    : 'c.workspace_id workspace'
-  let condition: string
-  if (bound.length) {
-    params.push(...workspaceIds, ...workspaceIds)
-    condition =
-      '(c.workspace_id IN (' +
-      idPlaceholders +
-      ') OR (owner.workspace_id IN (' +
-      idPlaceholders +
-      ") AND i.payload_json->>'$.body.startedAt' BETWEEN w.since AND w.until))"
-  } else {
-    params.push(...workspaceIds)
-    condition = 'c.workspace_id IN (' + idPlaceholders + ')'
-  }
-  params.push(Math.max(Date.now() - RETENTION, since))
-  return sql<LocalTurn>(
-    'agent-session-domain.db',
-    `
-    SELECT ${columns},i.session_id sid,i.payload_json->>'$.body.startedAt' start,
-      cast(i.epoch as text)||'/'||cast(i.ordinal as text) uid,
-      i.payload_json->>'$.body.requestedAt' requested, i.owner_fence=c.highest_fence current,
-      c.last_activity_at activity,
-      (SELECT a.submitted_at FROM journal_submission_attempts a
-        WHERE a.session_id=i.session_id AND a.epoch=i.epoch AND a.item_id=i.opener_item_id
-          AND a.dispatch_state='accepted' AND a.dispatch_fence=i.owner_fence
-        ORDER BY a.submitted_at DESC LIMIT 1) submitted,
-      CASE WHEN i.lifecycle_state='running' THEN
-        (SELECT q.kind FROM journal_items q INDEXED BY journal_items_status_pending
-          WHERE q.session_id=i.session_id AND q.epoch=i.epoch AND q.turn_item_id=i.item_id
-            AND q.hidden=0 AND q.kind IN ('approval','question') AND q.lifecycle_state='pending'
-          ORDER BY q.ordinal LIMIT 1) END pending,
-      CASE WHEN i.lifecycle_state='running' THEN
-        (SELECT q.payload_json->>'$.observedAt' FROM journal_items q INDEXED BY journal_items_status_pending
-          WHERE q.session_id=i.session_id AND q.epoch=i.epoch AND q.turn_item_id=i.item_id
-            AND q.hidden=0 AND q.kind IN ('approval','question') AND q.lifecycle_state='pending'
-          ORDER BY q.ordinal LIMIT 1) END pendingAt,
-      (SELECT count(*) FROM journal_items st INDEXED BY journal_items_kind
-          WHERE st.session_id=i.session_id AND st.epoch=i.epoch AND st.turn_item_id=i.item_id
-            AND st.hidden=0 AND st.kind='status' AND st.payload_json->>'$.body.failure.kind'='providerRetrying') retries,
-      i.turn_completed_at end,i.lifecycle_state phase,i.payload_json->>'$.body.outcome' result,
-      r.record_json->>'$.lastTurn.state' last,r.record_json->>'$.lastTurn.at' at
-    FROM journal_chat_state c JOIN agent_session_records r ON r.session_id=c.session_id
-    JOIN journal_items i INDEXED BY journal_items_turn_marker ON i.session_id=c.session_id AND i.epoch=c.epoch
-    ${joinLinks}
-    WHERE ${condition} AND r.record_json->>'$.location.executionHostId'='local'
-      AND r.record_json->>'$.location.workspaceId'=c.workspace_id
-      AND i.turn_marker=1 AND i.hidden=0 AND i.subagent_row=0 AND i.kind='turn'
-      AND i.turn_scope_kind='thread' AND i.unverified_end=0
-      AND (i.turn_completed_at IS NULL OR i.turn_completed_at>=?)
-    ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT 1801`,
-    params
-  )
+  const { query, params } = buildTurnsQuery(workspaceIds, bound, Math.max(Date.now() - RETENTION, since))
+  return sql<LocalTurn>('agent-session-domain.db', query, params)
 }
 
 async function pairedHosts(): Promise<PeerEnv[] | null> {
