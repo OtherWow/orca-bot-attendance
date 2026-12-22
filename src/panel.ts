@@ -5,6 +5,7 @@ import {
   empty,
   hostName,
   LOCAL_TTL,
+  midnightBJ,
   total,
   type Book,
   type Row,
@@ -139,12 +140,17 @@ function source(g: string) {
 function tag(g: string) {
   return `<span class="tag ${g ? '' : 'single'}" title="${esc(source(g))}">${esc(source(g))}</span>`
 }
+function agentName(agent: string) {
+  return agent === 'antigravity' ? 'AGY' : agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent
+}
+function avatar(agent: string) {
+  const tint = agent === 'codex' || agent === 'claude' ? agent : ''
+  return `<i class="avatar ${tint}" aria-hidden="true">${icon('bot')}</i>`
+}
 function identity(r: Row) {
   const { name, host, agent } = r.bot
-  const kind =
-    agent === 'antigravity' ? 'AGY' : agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent
-  const sub = displayHost(host) + (kind ? ' · ' + kind : '')
-  return `<div class="identity"><i class="avatar ${['codex', 'claude'].includes(agent) ? agent : ''}">${icon('bot')}</i><div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
+  const sub = [displayHost(host), agentName(agent)].filter(Boolean).join(' · ')
+  return `<div class="identity">${avatar(agent)}<div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
 }
 function status(r: Row) {
   const label =
@@ -339,6 +345,7 @@ function render() {
     chart.matches(':hover') ||
     chart.contains(document.activeElement) ||
     pinned ||
+    !!hotMember ||
     viewport.scrollTop > 0 ||
     (zoom > 1 && !!centeredView && Math.abs(centeredView.focus - 0.5) > 0.001)
   if (scopeKey === previousScope && browsing) {
@@ -456,6 +463,7 @@ merge.onclick = () => {
 const tip = $('tip'),
   allParts = $('allParts')
 let choices: string[] = []
+let hotMember: HTMLButtonElement | undefined
 let hot = '',
   pinned = false
 type PieceInfo = { part: RecordPart; start: number; end: number }
@@ -516,7 +524,13 @@ function showCluster({ name, cluster }: TargetInfo) {
       .join('')
   openDrawer(name + ' · 合并时段')
 }
+function clearMember() {
+  hotMember?.removeAttribute('aria-describedby')
+  hotMember = undefined
+  tip.classList.remove('member-card')
+}
 function dismiss() {
+  clearMember()
   overGap = false
   choices = []
   hot = ''
@@ -562,7 +576,76 @@ function singleTip(data: TargetInfo) {
     <div>${pieceDuration(data, d.elapsed)}</div>
     ${d.note ? '<small>' + esc(d.note) + '</small>' : ''}`
 }
+function memberActivity(r: Row) {
+  if (r.active.length) return '当前：' + [...new Set(r.active.map((s) => source(s.group)))].join(' / ')
+  const start = midnightBJ(now)
+  const today = r.spans.filter((s) => s.until >= start && (s.start || s.resume || s.until) <= now)
+  const last = today[0] ?? r.spans[0]
+  if (!last) return '今日暂无工作记录'
+  if (!today.length) return '最近记录 ' + day(last.until) + ' ' + clock(last.until)
+  const from = last.start
+    ? tipClock(last.start)
+    : last.resume
+      ? '恢复观测 ' + tipClock(last.resume)
+      : '起点待核实'
+  const to = last.end ? tipClock(last.end) : '最后确认 ' + tipClock(last.until)
+  return '今日 ' + today.length + ' 段 · 最近 ' + from + ' → ' + to
+}
+function memberCard(r: Row) {
+  const { bot } = r
+  const model = [bot.model, bot.effort && '(' + bot.effort + ')'].filter(Boolean).join(' ')
+  const environment = [displayHost(bot.host), agentName(bot.agent), model].filter(Boolean).join(' · ')
+  const groups = book.groups.filter((g) => g.members.includes(bot.id))
+  const chips = groups.slice(0, 4).map((g) => '<span class="tag">' + esc(g.name) + '</span>')
+  if (groups.length > 4) chips.push('<span class="tag">+' + (groups.length - 4) + '</span>')
+  const notes = [
+    memberActivity(r),
+    r.elsewhere.length ? '其他来源进行中' : '',
+    r.unclocked.length ? '起点待核实，暂未计时' : ''
+  ].filter(Boolean)
+  const count = r.active.length > 1 ? ' ×' + r.active.length : ''
+  const specialty = typeof bot.specialty === 'string' ? bot.specialty.trim() : ''
+  return `<div class="profile-head">${avatar(bot.agent)}
+    <strong>${esc(bot.name)}</strong>
+    <div class="profile-badges"><span class="state ${esc(r.state)}"><b class="dot"></b>${esc(labelText(r.state) + count)}</span>
+      ${bot.paused ? '<span class="profile-paused">已暂停</span>' : ''}</div></div>
+    <p class="profile-env">${esc(environment)}</p>
+    ${specialty ? '<p class="profile-role">' + esc(specialty) + '</p>' : ''}
+    ${group.value ? '<small>仅统计「' + esc(source(group.value)) + '」</small>' : ''}
+    <div class="stats">
+      <div><small>今日时长</small><time>${esc(duration(r.today))}</time></div>
+      <div><small>当前进行中</small><time>${r.timed.length ? esc(duration(r.elapsed)) : '—'}</time></div>
+    </div>
+    <p class="profile-activity">${esc(notes.join(' · '))}</p>
+    ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
+    <small class="profile-hint">点击查看近 30 天工作记录</small>`
+}
+function showMemberCard(button: HTMLButtonElement) {
+  const row = visibleRows.find((r) => r.bot.id === button.dataset.bot)
+  if (!row || !chart.contains(button) || drawer.open || upgrade.open) return dismiss()
+  if (hotMember !== button) {
+    dismiss()
+    clearProbe()
+    hotMember = button
+    tip.classList.remove('pinned')
+    tip.classList.add('member-card')
+    allParts.hidden = true
+    button.setAttribute('aria-describedby', 'tipText')
+  }
+  $('tipText').innerHTML = memberCard(row)
+  tip.hidden = false
+  const rect = button.getBoundingClientRect()
+  const { width, height } = tip.getBoundingClientRect()
+  const right = rect.right + 8
+  const beside = right + width <= innerWidth - 6
+  const below = rect.bottom + 6
+  const useBelow = below + height <= innerHeight - 6 || innerHeight - rect.bottom >= rect.top
+  const top = beside ? rect.top - 6 : useBelow ? below : rect.top - height - 6
+  tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
+  tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
+}
 function showTip(button: HTMLElement) {
+  clearMember()
   const key = button.dataset.key || ''
   const data = byKey.get(key)
   if (!data) return dismiss()
@@ -902,8 +985,6 @@ function draw(rows: Row[]) {
         height +
         'px"><button class="member ' +
         r.state +
-        '" title="' +
-        meta +
         '" aria-label="' +
         meta +
         '" data-bot="' +
@@ -955,11 +1036,15 @@ function draw(rows: Row[]) {
     Array.from(chart.querySelectorAll('button'))
       .find((b) => (b.dataset.key || b.dataset.bot) === activeKey)
       ?.focus({ preventScroll: true })
-  if (hot) {
+  if (hotMember) showMemberCard(hotMember)
+  else if (hot) {
     const btn = Array.from(chart.querySelectorAll('button')).find((b) => b.dataset.key === hot)
     if (btn) showTip(btn)
     else dismiss()
   }
+}
+function memberButton(e: Event) {
+  return (e.target as Element).closest<HTMLButtonElement>('button.member')
 }
 function segment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.target')
@@ -1016,6 +1101,12 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
 }
 function hover(e: PointerEvent) {
   if (pinned || e.pointerType !== 'mouse') return
+  const member = memberButton(e)
+  if (member) {
+    if (hotMember !== member) showMemberCard(member)
+    return
+  }
+  if (hotMember) dismiss()
   const old = choices,
     wasGap = overGap
   const b = hit(e)
@@ -1033,10 +1124,12 @@ const segmentFocused = () => document.activeElement?.matches('.target:focus-visi
 chart.addEventListener('pointerover', hover)
 chart.addEventListener('pointermove', hover)
 chart.addEventListener('pointerleave', () => {
-  if (!pinned && !segmentFocused()) dismiss()
+  if (!pinned && (hotMember || !segmentFocused())) dismiss()
 })
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
+  const member = memberButton(e)
+  if (!pinned && member?.matches(':focus-visible')) return showMemberCard(member)
   const b = segment(e)
   if (b) {
     pinned = false

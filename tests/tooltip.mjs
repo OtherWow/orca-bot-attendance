@@ -56,6 +56,35 @@ const book = {
   ],
   pauses: [{ ...span('blocked', '05:00:00', '05:30:00'), result: 'blocked' }]
 }
+const profile = {
+  ...book.bots[0],
+  name: '一踏七 · 跨主机协作与交付助手 <img src=x onerror=alert(1)>',
+  model: 'gemini-4-neon <b>test</b>',
+  effort: 'xhigh',
+  agent: 'antigravity',
+  paused: true,
+  specialty: '整理跨组任务和测试结果 <img src=x>，跟进待办事项。' + '长文本'.repeat(60)
+}
+const active = {
+  ...book,
+  bots: [profile],
+  groups: [...book.groups, ...['第四组', '第五组'].map((name) => ({ ...book.groups[0], id: name, name }))],
+  history: [span('edge', '23:25:00', '23:45:00')],
+  pauses: [],
+  sessions: [
+    {
+      bot,
+      group: 'one',
+      sid: 'live',
+      state: 'working',
+      lost: false,
+      outcome: '',
+      at: now - 300_000,
+      since: now - 300_000,
+      seen: now
+    }
+  ]
+}
 const tomorrow = Date.parse('2026-12-17T01:00:00+08:00')
 const cross = {
   ...book,
@@ -76,8 +105,7 @@ try {
   page.on('pageerror', (error) => errors.push(error.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f))
-      return route.abort()
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f)) return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
       contentType: f.endsWith('.ts') ? 'text/javascript' : f.endsWith('css') ? 'text/css' : 'text/html',
@@ -117,7 +145,7 @@ try {
         })
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
       }
-      const contrast = Array.from(el.querySelectorAll('strong, time, small, span, .overlap'), (text) => {
+      const contrast = Array.from(el.querySelectorAll('strong, time, small, span, p, .overlap'), (text) => {
         let bg = text
         while (getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)') bg = bg.parentElement
         const a = luminance(getComputedStyle(bg).backgroundColor)
@@ -154,6 +182,106 @@ try {
     assert.deepEqual(await page.locator('#detail .event time').allTextContents(), expected)
     await page.click('#close')
   }
+  async function checkMember(width) {
+    const member = page.locator('button.member')
+    const card = page.locator('#tip.member-card')
+    await member.hover()
+    await card.waitFor()
+    assert.match(await card.innerText(), /今日 \d+ 段 · 最近 23:25:00 → 23:55:00/)
+    assert.equal(await card.locator('.profile-role').count(), 0)
+    await checkTip()
+    await page.mouse.move(1, 1)
+    assert.ok(await tip.isHidden())
+    await page.evaluate((value) => {
+      window.snapshot = value
+    }, pack(active))
+    await page.click('#refresh')
+    await target('live').waitFor()
+    assert.equal(await member.getAttribute('title'), null)
+    assert.ok((await member.getAttribute('aria-label')).includes(profile.name))
+    await member.hover()
+    await card.waitFor()
+    assert.equal(await card.locator('strong').textContent(), profile.name)
+    assert.equal(await card.locator('.profile-role').textContent(), profile.specialty)
+    assert.equal(await card.locator('img, b:not(.dot)').count(), 0)
+    const text = await card.textContent()
+    for (const value of [
+      '本机 · AGY · gemini-4-neon <b>test</b> (xhigh)',
+      '已暂停',
+      '当前：一组',
+      '今日时长',
+      '当前进行中',
+      '点击查看近 30 天工作记录'
+    ])
+      assert.ok(text.includes(value), value)
+    assert.deepEqual(await card.locator('.stats time').allTextContents(), ['00:25:00', '00:05:00'])
+    assert.deepEqual(await card.locator('.tag').allTextContents(), [
+      ...active.groups.slice(0, 4).map((g) => g.name),
+      '+1'
+    ])
+    await checkTip()
+    assert.ok(
+      await card.evaluate((el) => {
+        const rect = el.getBoundingClientRect()
+        const label = el.querySelector('strong')
+        const body = el.querySelector('#tipText')
+        return (
+          rect.left >= 6 &&
+          rect.right <= innerWidth - 6 &&
+          rect.top >= 6 &&
+          rect.bottom <= innerHeight - 6 &&
+          label.scrollWidth <= label.clientWidth &&
+          label.scrollHeight <= label.clientHeight &&
+          body.scrollHeight <= body.clientHeight
+        )
+      })
+    )
+    if (width >= 673) {
+      const btn = await member.boundingBox()
+      assert.equal((await card.boundingBox()).x, btn.x + btn.width + 8)
+    } else {
+      const btn = await member.boundingBox()
+      assert.ok((await card.boundingBox()).y >= btn.y + btn.height, 'card should fit below the member')
+    }
+    if (width === 1080) {
+      await page.clock.setFixedTime(new Date(now + 1000))
+      await card.getByText('00:05:01').waitFor()
+      assert.equal(await card.locator('.stats time').first().innerText(), '00:25:01')
+      await page.clock.setFixedTime(new Date(now))
+    }
+    await hover('edge')
+    assert.equal(await card.count(), 0)
+    assert.equal((await ranges())[0], '23:25:00 → 23:45:00')
+    await page.mouse.move(1, 1)
+    await page.focus('#zoom')
+    await page.keyboard.press('Tab')
+    await card.waitFor()
+    assert.ok(await member.evaluate((el) => el.matches(':focus-visible')))
+    await page.keyboard.press('Escape')
+    assert.ok(await tip.isHidden())
+    await member.hover()
+    await member.click()
+    await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
+    assert.ok(await tip.isHidden())
+    assert.match(await page.innerText('#detail'), /近 30 天/)
+    await page.click('#close')
+    if (width === 673) {
+      await page.click('#filter')
+      await page.selectOption('#group', 'two')
+      await member.hover()
+      await card.waitFor()
+      assert.match(await card.textContent(), /仅统计「二组 & <B>」/)
+      assert.match(await card.textContent(), /今日暂无工作记录 · 其他来源进行中/)
+      assert.deepEqual(await card.locator('.stats time').allTextContents(), ['00:00:00', '—'])
+      await page.selectOption('#group', '')
+      await page.click('#filter')
+    }
+    await page.evaluate((value) => {
+      window.snapshot = value
+    }, pack(book))
+    await page.click('#refresh')
+    await target('middle').waitFor()
+  }
   for (const light of [false, true]) {
     for (const width of [280, 390, 673, 1080]) {
       await page.setViewportSize({ width, height: 740 })
@@ -161,6 +289,7 @@ try {
       await page.goto('https://attendance.invalid/panel.html')
       await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
       await target('edge').waitFor()
+      await checkMember(width)
       await hover('edge')
       assert.deepEqual(await ranges(), ['23:25:00 → 23:55:00'])
       await checkTip()

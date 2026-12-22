@@ -20,6 +20,8 @@ import {
   peerPulse,
   type Pulse,
   assemble,
+  applyDirectory,
+  botDirectory,
   localReader,
   journalFile,
   profileStateFile,
@@ -134,7 +136,8 @@ export function start(
     getFile?: () => Promise<string>
     open?: (target: string, sidebar?: boolean) => Promise<boolean>
     readRightSidebar?: () => Promise<RightSidebarProbe | null>
-  }
+  },
+  readDirectory?: typeof botDirectory
 ) {
   let book = empty(),
     stopped = false,
@@ -169,7 +172,7 @@ export function start(
       book.sessions
         .filter((s) => s.state !== 'done')
         .map((s) => [s.sid, s.at, s.state, s.lost, s.gaps?.length, s.retries]),
-      book.bots.map((s) => [s.id, s.name, s.ok]),
+      book.bots.map((b) => [b.id, b.name, b.ok, b.model, b.effort, b.paused, b.specialty]),
       book.groups,
       book.hostNames,
       book.dispatchIssue,
@@ -277,6 +280,29 @@ export function start(
       }
     }
   }
+  let directory: Inputs['directory']
+  let directoryAt: number | undefined
+  let loadingDirectory = false
+  // Keep the CLI outside the serialized local turn and peer settlement queue.
+  async function refreshDirectory(force: boolean) {
+    if (!readDirectory || stopped || loadingDirectory) return
+    const now = clock()
+    if (!force && directoryAt !== undefined && now >= directoryAt && now - directoryAt < 300_000) return
+    directoryAt = now
+    loadingDirectory = true
+    // Even locating the CLI can involve synchronous platform signature checks.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    if (stopped) return
+    const entries = await readDirectory().catch(() => null)
+    loadingDirectory = false
+    if (!entries || stopped) return
+    await run(async () => {
+      if (stopped) return
+      directory = entries
+      applyDirectory(book.bots, book.hostNames, entries)
+      await publish()
+    })
+  }
   let rerun = false
   function refresh(force = false): Promise<void> {
     if (stopped) return Promise.resolve()
@@ -290,8 +316,9 @@ export function start(
           if (stopped) return
           const now = clock()
           if (peerRead) {
-            syncLocal(book, data, now)
+            syncLocal(book, { ...data, directory: data.directory ?? directory }, now)
             await publish()
+            void refreshDirectory(force)
             return
           }
           const sample = assemble(data, now)
@@ -380,7 +407,7 @@ export function start(
               .sort()
           )
         const before = liveKey()
-        syncPeers(book, result, now, started)
+        syncPeers(book, result, now, started, directory)
         pendingPeer = false
         const good = !!result && !book.remoteWarnings?.length && book.remoteAt === now
         failures = good ? 0 : failures + 1
@@ -666,7 +693,18 @@ export function start(
 }
 let close: (() => Promise<void>) | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  close = start(orca, localReader(), Date.now, 30_000, page, peerPulse, readSidebarHost)
+  close = start(
+    orca,
+    localReader(),
+    Date.now,
+    30_000,
+    page,
+    peerPulse,
+    readSidebarHost,
+    undefined,
+    undefined,
+    botDirectory
+  )
 }
 export async function deactivate() {
   await close?.()

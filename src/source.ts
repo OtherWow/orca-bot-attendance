@@ -153,7 +153,10 @@ export async function querySqlite<T>(
 const sql = <T>(db: string, query: string, params: readonly SqlParam[] = []) =>
   querySqlite<T>(join(root, db), query, params)
 
-type Roster = { id: string; name: string; workspace: string; home: string; agent: string }
+type Roster = Pick<Bot, 'id' | 'name' | 'workspace' | 'agent' | 'model' | 'effort' | 'paused'> & {
+  home: string
+}
+export type DirectoryEntry = Pick<Bot, 'id' | 'name' | 'agent' | 'paused' | 'specialty'> & { server: string }
 type Member = { gid: string; name: string; bot: string; sid: string; foreignCount: number; former: number }
 export type LocalTurn = {
   parent?: string
@@ -188,6 +191,7 @@ export type Page = {
   rows: Workspace[]
 }
 export type Inputs = {
+  directory?: DirectoryEntry[] | null
   roster: Roster[] | null
   members: Member[] | null
   turns: LocalTurn[] | null
@@ -198,6 +202,78 @@ function asObj(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+function pausedFlag(value: unknown) {
+  if (value === true || value === 1 || value === '1' || value === 'true') return true
+  if (value === false || value === 0 || value === '0' || value === 'false') return false
+  return undefined
+}
+
+const cleanText = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
+
+export function projectBotDirectory(raw: unknown): DirectoryEntry[] {
+  const envelope = asObj(raw)
+  const bots = asObj(envelope?.result)?.bots
+  if (envelope?.ok !== true || !Array.isArray(bots)) throw new Error('invalid metadata')
+  const entries: DirectoryEntry[] = []
+  for (const rawBot of bots) {
+    const item = asObj(rawBot)
+    if (!item || typeof item.id !== 'string' || !item.id || typeof item.name !== 'string' || !item.name)
+      continue
+    const host = asObj(item.server)
+    const server = cleanText(host?.name) || cleanText(host?.on)
+    if (item.server != null && !server) continue
+    entries.push({
+      id: item.id,
+      name: item.name,
+      server,
+      agent: cleanText(item.agent),
+      paused: pausedFlag(item.paused),
+      specialty:
+        typeof item.specialty === 'string'
+          ? item.specialty.trim().replace(/\s+/g, ' ').slice(0, 240)
+          : undefined
+    })
+  }
+  return entries
+}
+
+export async function botDirectory() {
+  return runOrcaCli(['bot', 'list', '--json'], projectBotDirectory).catch(() => null)
+}
+
+// Local ids are authoritative. Remote workspace ids are not directory ids.
+export function applyDirectory(bots: Bot[], names: Page['hostNames'], entries?: DirectoryEntry[] | null) {
+  if (!entries && !names) return
+  const byKey = new Map<string, DirectoryEntry | null>()
+  const pair = (server: string, name: string) => JSON.stringify([server, name])
+  for (const entry of entries ?? []) {
+    const key = entry.server ? pair(entry.server, entry.name) : 'local/' + entry.id
+    byKey.set(key, byKey.has(key) ? null : entry)
+  }
+  const counts = new Map<string, number>()
+  for (const bot of bots) {
+    if (bot.host === 'local') continue
+    const key = pair(bot.host, bot.name)
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  for (const bot of bots) {
+    const local = bot.host === 'local'
+    const server = names?.[bot.host]
+    if (!local && !server) continue
+    const entry = byKey.get(local ? bot.id : pair(server!, bot.name))
+    if (!local && (entry === null || counts.get(pair(bot.host, bot.name)) !== 1)) {
+      // A previously unique match may have become ambiguous since the last refresh.
+      delete bot.specialty
+      delete bot.paused
+      continue
+    }
+    if (!entry) continue
+    if (entry.specialty !== undefined) bot.specialty = entry.specialty
+    if (entry.paused !== undefined && (!local || bot.paused === undefined)) bot.paused = entry.paused
+    if (!bot.agent && entry.agent) bot.agent = entry.agent
+  }
 }
 
 function projectAgents(rawAgents: unknown): Agent[] {
@@ -490,15 +566,24 @@ export async function readRightSidebarState(baseRoot = root): Promise<RightSideb
     return null
   }
 }
-async function roster() {
-  return sql<Roster>(
+export async function roster(): Promise<Roster[]> {
+  const rows = await sql<Omit<Roster, 'paused'> & { paused: unknown }>(
     await profileStatePath(),
     `
     SELECT b.value->>'id' id,b.value->>'name' name,'folder:'||(b.value->>'folderWorkspaceId') workspace,
-           b.value->>'agent' agent,b.value->>'chatSessionId' home
+           b.value->>'agent' agent,b.value->>'chatSessionId' home,
+           CASE WHEN json_type(b.value,'$.launch.model')='text' THEN b.value->>'$.launch.model' END model,
+           CASE WHEN json_type(b.value,'$.launch.options.effort')='text' THEN b.value->>'$.launch.options.effort' END effort,
+           b.value->>'$.paused' paused
     FROM profile_state_documents d,json_each(d.payload) b
     WHERE d.domain='bots' AND b.value->>'hostId'='local'`
   )
+  return rows.map(({ model, effort, paused, ...row }) => ({
+    ...row,
+    model: cleanText(model).slice(0, 80) || undefined,
+    effort: cleanText(effort).slice(0, 32) || undefined,
+    paused: pausedFlag(paused)
+  }))
 }
 function groups() {
   return sql<Member>(
@@ -904,6 +989,9 @@ export function assemble(input: Inputs, now: number): Sample {
       workspace: r.workspace,
       name: r.name,
       agent: r.agent,
+      model: r.model,
+      effort: r.effort,
+      paused: r.paused,
       host: 'local',
       ok:
         covered('local') && !!turns && rows.some((w) => w.host === 'local' && w.home && w.id === r.workspace)
@@ -939,6 +1027,7 @@ export function assemble(input: Inputs, now: number): Sample {
       })
     }
   }
+  applyDirectory(bots, page?.hostNames, input.directory)
   function identify(bot: Bot, sid: string) {
     const link = bot.host === 'local' ? membership.get(sid) : undefined
     // Never infer a group from a shared member, a directory, or the number of groups.

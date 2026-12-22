@@ -2281,6 +2281,7 @@ import {
   projectDispatch,
   projectPeerPulse,
   profileStateFile,
+  projectBotDirectory,
   projectPairedHosts,
   projectWorktreePage,
   querySqlite,
@@ -2900,6 +2901,204 @@ test('isTrustedWinPublisher parses X.500 DN quotes and rejects spoofed, multi-CN
   }
 })
 
+test('bot directory only projects identity, agent, pause state and a bounded role summary', () => {
+  const item = {
+    id: 'b',
+    name: 'Local',
+    agent: 'codex',
+    paused: true,
+    specialty: '  Code\n review\t and   testing  ',
+    chats: [{ text: 'ignored' }],
+    linked: ['ignored'],
+    extra: 'ignored'
+  }
+  const entries = projectBotDirectory({
+    ok: true,
+    result: {
+      bots: [
+        item,
+        {
+          ...item,
+          id: 'p',
+          server: { name: 'Desk', on: 'fallback' },
+          paused: '0',
+          specialty: 'x'.repeat(300)
+        },
+        { ...item, id: 'q', server: { on: 'Lab' }, paused: 1 },
+        { ...item, id: 'invalid', server: {} },
+        null,
+        { name: 'missing id' }
+      ]
+    }
+  })
+  assert.deepEqual(entries, [
+    {
+      id: 'b',
+      name: 'Local',
+      agent: 'codex',
+      paused: true,
+      server: '',
+      specialty: 'Code review and testing'
+    },
+    { id: 'p', name: 'Local', agent: 'codex', paused: false, server: 'Desk', specialty: 'x'.repeat(240) },
+    {
+      id: 'q',
+      name: 'Local',
+      agent: 'codex',
+      paused: true,
+      server: 'Lab',
+      specialty: 'Code review and testing'
+    }
+  ])
+  for (const bad of [
+    null,
+    [],
+    { ok: false, result: { bots: [] } },
+    { ok: true },
+    { ok: true, result: { bots: {} } }
+  ])
+    assert.throws(() => projectBotDirectory(bad), /invalid metadata/)
+})
+
+test('roster reads only local launch settings and normalizes pause flags in an isolated profile', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const bots = [true, 'true', '1', 1, false, '0', 'invalid'].map((paused, i) => ({
+      id: String(i),
+      name: 'Agent',
+      folderWorkspaceId: solo,
+      chatSessionId: sid,
+      hostId: 'local',
+      agent: 'codex',
+      paused,
+      launch: { model: '  ' + 'm'.repeat(90), options: { effort: ' ' + 'e'.repeat(45), ignored: 'unused' } }
+    }))
+    db.prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)").run(
+      JSON.stringify([...bots, { ...bots[0], hostId: 'other' }])
+    )
+    const rows = await source.roster()
+    assert.deepEqual(
+      rows.map((b) => b.paused),
+      [true, true, true, true, false, false, undefined]
+    )
+    assert.deepEqual(rows[0], {
+      id: '0',
+      name: 'Agent',
+      workspace: 'folder:' + solo,
+      home: sid,
+      agent: 'codex',
+      paused: true,
+      model: 'm'.repeat(80),
+      effort: 'e'.repeat(32)
+    })
+  })
+})
+
+const profiles = [
+  { id: 'b', name: 'Renamed', server: '', agent: 'codex', specialty: 'Reviewer', paused: true },
+  { id: 'other', name: 'B', server: '', agent: 'codex', specialty: 'Wrong name match', paused: true },
+  { id: 'p', name: 'Peer', server: 'Lab', agent: 'claude', specialty: 'Writer', paused: true },
+  { id: 'c', name: 'Peer', server: 'Other', agent: 'claude', specialty: 'Wrong server', paused: false }
+]
+test('local profiles use exact local ids and survive partial reads without masking fresh settings', () => {
+  const data = input()
+  Object.assign(data.roster![0], { model: 'gemini', effort: 'high', paused: false })
+  const sample = assemble({ ...data, directory: profiles }, t)
+  assert.equal(sample.bots[0].specialty, 'Reviewer')
+  assert.equal(sample.bots[0].paused, false)
+  assert.equal(sample.bots[1].specialty, undefined)
+  const book = empty()
+  syncLocal(book, { ...data, directory: profiles }, t)
+  syncLocal(book, { ...input(), directory: null }, t + 1)
+  const bot = book.bots[0]
+  assert.deepEqual([bot.specialty, bot.model, bot.effort, bot.paused], ['Reviewer', 'gemini', 'high', false])
+  Object.assign(data.roster![0], { paused: true, effort: 'low' })
+  syncLocal(book, data, t + 2)
+  assert.equal(book.bots[0].paused, true)
+  assert.equal(book.bots[0].effort, 'low')
+})
+
+test('paired profiles require unique directory and workspace names on the exact server', () => {
+  const page = peerPage()
+  const unnamed = assemble({ ...input(), page, directory: profiles }, t)
+  assert.equal(unnamed.bots.find((b) => b.host === remoteHost)?.specialty, undefined)
+  page.hostNames = { [remoteHost]: 'Lab' }
+  page.rows[0].agents = []
+  const sample = assemble({ ...input(), page, directory: profiles }, t)
+  const peer = sample.bots.find((b) => b.host === remoteHost)!
+  assert.equal(peer.specialty, 'Writer')
+  assert.equal(peer.agent, 'claude')
+  const book = empty()
+  syncPeers(book, page, t, t, profiles)
+  assert.equal(book.bots[0].paused, true)
+  Object.assign(book.bots[0], { model: 'cached', effort: 'medium' })
+  syncPeers(book, peerPage(), t + 1)
+  const bot = book.bots[0]
+  assert.deepEqual([bot.specialty, bot.model, bot.effort, bot.paused], ['Writer', 'cached', 'medium', true])
+  syncPeers(book, page, t + 2, t + 2, [...profiles, { ...profiles[2], id: 'duplicate' }])
+  assert.equal(book.bots[0].specialty, undefined)
+  assert.equal(book.bots[0].paused, undefined)
+  syncPeers(book, page, t + 3, t + 3, profiles)
+  assert.equal(book.bots[0].specialty, 'Writer')
+  page.rows.push({ ...page.rows[0], id: 'folder:second' })
+  syncPeers(book, page, t + 4, t + 4, profiles)
+  assert.equal(book.bots.length, 2)
+  assert.ok(book.bots.every((b) => b.specialty === undefined && b.paused === undefined))
+})
+
+test('directory reads never delay a local settlement and profile-only changes notify the panel', async () => {
+  let now = t + 100
+  let calls = 0
+  let resolve!: (entries: typeof profiles) => void
+  const pending = new Promise<typeof profiles>((done) => (resolve = done))
+  let turns = [native()]
+  let stop!: () => Promise<void>
+  const worker = await mountWorker({
+    default(orca) {
+      stop = start(
+        orca,
+        async () => ({ ...input(), turns, page: null }),
+        () => now,
+        0,
+        async () => ({ ...peerPage(), hostNames: { [remoteHost]: 'Lab' } }),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        async () => {
+          calls++
+          if (calls === 1) return pending
+          throw Error('directory offline')
+        }
+      )
+    }
+  })
+  try {
+    const first = await worker.request('attendance.read')
+    assert.equal(row(first, now).state, 'working')
+    await new Promise<void>((done) => setImmediate(done))
+    turns = [native(t, t + 150)]
+    now = t + 200
+    const settled = await worker.request('attendance.refresh')
+    assert.equal(row(settled, now).today, 150)
+    assert.equal(calls, 1)
+    const posts = worker.posts.length
+    resolve(profiles)
+    await delay(0)
+    const latest = await worker.request('attendance.read')
+    assert.equal(latest.bots.find((bot) => bot.id === 'local/b')?.specialty, 'Reviewer')
+    assert.equal(latest.bots.find((bot) => bot.host === remoteHost)?.specialty, 'Writer')
+    assert.equal(worker.posts.length, posts + 1)
+    await worker.request('attendance.refresh')
+    await new Promise<void>((done) => setImmediate(done))
+    assert.equal(calls, 2)
+    assert.equal((await worker.request('attendance.read')).bots[0].specialty, 'Reviewer')
+  } finally {
+    resolve(profiles)
+    await stop()
+    await worker.deactivate()
+  }
+})
+
 test('projectPairedHosts extracts valid environment peers and fails closed on invalid envelopes', () => {
   const peerA = testId(8)
   const peerB = testId(9)
@@ -3062,7 +3261,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.9')
+  assert.equal(VERSION, '1.4.10')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3504,14 +3703,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.10']) {
+    for (const after of [VERSION, '1.4.11']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.10')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.11')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3561,13 +3760,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.10' })
+  const partial = releaseFixture({ after: '1.4.11' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.10')
+  assert.equal(result.current, '1.4.11')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.10')
+  assert.equal(result.message, '已更新至 v1.4.11')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

@@ -6,7 +6,18 @@ export const LOCAL_TTL = 90_000
 export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
-export type Bot = { id: string; host: string; name: string; workspace: string; agent: string; ok: boolean }
+export type Bot = {
+  id: string
+  host: string
+  name: string
+  workspace: string
+  agent: string
+  ok: boolean
+  model?: string
+  effort?: string
+  paused?: boolean
+  specialty?: string
+}
 export type Group = { id: string; name: string; host: string; members: string[]; complete: boolean }
 export type State = 'working' | 'done' | 'waiting' | 'blocked'
 export type Point = { state: State; at: number; outcome: string }

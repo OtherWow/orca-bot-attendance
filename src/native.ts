@@ -1,6 +1,14 @@
 // One identity per native thread turn. Session + journal epoch + ordinal are
 // stable across revisions. Submission and requested timestamps are NOT starts.
-import { knownOutside, assemble, outcome, sessionFromPane, type Inputs, type LocalTurn } from './source.ts'
+import {
+  applyDirectory,
+  knownOutside,
+  assemble,
+  outcome,
+  sessionFromPane,
+  type Inputs,
+  type LocalTurn
+} from './source.ts'
 import {
   apply,
   empty,
@@ -11,6 +19,7 @@ import {
   RETENTION,
   same,
   validTime,
+  type Bot,
   type Book,
   type Identity,
   type Interval,
@@ -226,6 +235,18 @@ function finish(b: Book, now: number) {
   if (b.history.length === 1800) b.warnings.push('仅保留最近 1,800 条记录')
 }
 
+function retainProfiles(previous: Bot[], next: Bot[]) {
+  const byId = new Map(previous.map((bot) => [bot.id, bot]))
+  for (const bot of next) {
+    const old = byId.get(bot.id)
+    if (!old || (bot.host !== 'local' && old.name !== bot.name)) continue
+    bot.model ??= old.model
+    bot.effort ??= old.effort
+    bot.paused ??= old.paused
+    bot.specialty ??= old.specialty
+  }
+}
+
 export function syncLocal(b: Book, data: Inputs, now: number) {
   if (now < (b.localAt ?? 0)) return
   b.native = true
@@ -235,6 +256,7 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
     return
   }
   const sample = assemble({ ...data, turns: [], page: null }, now)
+  retainProfiles(b.bots, sample.bots)
   const warnings: string[] = []
   if (!data.members) warnings.push('本机群成员名册未同步')
   if (data.turns.length >= 1801) warnings.push('本机轮次记录已截断')
@@ -269,7 +291,13 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   finish(b, now)
 }
 
-export function syncPeers(b: Book, page: Inputs['page'], now: number, asOf = now) {
+export function syncPeers(
+  b: Book,
+  page: Inputs['page'],
+  now: number,
+  asOf = now,
+  directory?: Inputs['directory']
+) {
   if (now < (b.remoteAt ?? 0)) return
   const known = Array.isArray(page?.knownPeers)
     ? new Set([...page.knownPeers, ...page.hosts, ...page.omitted])
@@ -323,6 +351,7 @@ export function syncPeers(b: Book, page: Inputs['page'], now: number, asOf = now
         s.lost = false
       delete s.recheck
     }
+  retainProfiles(peer.bots, data.bots)
   apply(peer, data, now)
   // A complete inventory can attest that a formerly frozen row is no longer
   // present. Leave its last known endpoint untouched and visible in history.
@@ -347,6 +376,7 @@ export function syncPeers(b: Book, page: Inputs['page'], now: number, asOf = now
   for (const map of [b.peerSeenAt, b.hostNames])
     if (map) for (const host of Object.keys(map)) if (!hosts.has(host)) delete map[host]
   if (b.hostNames && !Object.keys(b.hostNames).length) delete b.hostNames
+  applyDirectory(peer.bots, b.hostNames, directory)
   b.sessions = [...retained, ...peer.sessions]
   b.history = [...b.history.filter((v) => local(v.bot)), ...peer.history]
   b.pauses = [...(b.pauses ?? []).filter((v) => local(v.bot)), ...(peer.pauses ?? [])]
