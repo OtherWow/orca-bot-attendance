@@ -81,8 +81,9 @@ function labelText(key: unknown) {
 function resultText(key: unknown, fallback: string) {
   return typeof key === 'string' && Object.hasOwn(results, key) ? results[key] : fallback
 }
+type TimelineRange = 'day' | 'work' | '3' | '6'
 let book: Book = empty(),
-  range = 'day',
+  range: TimelineRange = 'day',
   zoom = 1,
   selected = '',
   limit = 30,
@@ -441,6 +442,40 @@ function makeButton(text: string, onclick: () => void) {
   return b
 }
 const ranges = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-range]'))
+const rangePreference = 'timeline.range'
+let rangeRevision = 0
+let rangeWrites = Promise.resolve()
+let pendingRangeWrite: TimelineRange | null = null
+let writingRange = false
+function normalizeRange(raw: unknown): TimelineRange {
+  return raw === 'work' || raw === '3' || raw === '6' ? raw : 'day'
+}
+function applyRange(next: TimelineRange) {
+  range = next
+  zoomTo(1)
+}
+function saveRange() {
+  if (!orca.storage) return
+  pendingRangeWrite = range
+  if (writingRange) return
+  writingRange = true
+  rangeWrites = rangeWrites.then(async () => {
+    try {
+      while (pendingRangeWrite !== null) {
+        const next = pendingRangeWrite
+        pendingRangeWrite = null
+        await orca.storage.set(rangePreference, next)
+      }
+    } catch {
+      // Discard reads queued by earlier writes so the latest choice stays visible.
+      rangeRevision++
+      pendingRangeWrite = null
+      toast('本次已切换，时间范围未能保存')
+    } finally {
+      writingRange = false
+    }
+  })
+}
 const merge = $('merge')
 const preference = 'timeline.mergeAdjacent'
 let mergeAdjacent = true
@@ -1268,13 +1303,13 @@ function openFilters(open: boolean) {
   $('filter').setAttribute('aria-expanded', String(open))
 }
 $('filter').onclick = () => openFilters($('filters').hidden)
-ranges.forEach(
-  (b) =>
-    (b.onclick = () => {
-      range = b.dataset.range!
-      zoomTo(1)
-    })
-)
+for (const button of ranges) {
+  button.onclick = () => {
+    rangeRevision++
+    applyRange(normalizeRange(button.dataset.range))
+    saveRange()
+  }
+}
 function zoomTo(value: number) {
   zoom = value
   $('zoom').textContent = zoom + '×'
@@ -1401,6 +1436,16 @@ async function readPreference() {
     /* Keep the current session usable without storage. */
   }
 }
+async function readRange() {
+  const current = ++rangeRevision
+  try {
+    await rangeWrites
+    const saved = normalizeRange(await orca.storage.get(rangePreference))
+    if (current === rangeRevision && saved !== range) applyRange(saved)
+  } catch {
+    /* Keep the current range and zoom when storage is unavailable. */
+  }
+}
 async function readFilters() {
   const current = ++filterRevision
   try {
@@ -1414,9 +1459,11 @@ async function readFilters() {
 render()
 if (orca.storage) {
   void readPreference()
+  void readRange()
   void readFilters()
   orca.storage.onDidChange?.(({ key }) => {
     if (key === preference) void readPreference()
+    if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
   })
 }
@@ -1427,6 +1474,7 @@ document.addEventListener('visibilitychange', () => {
   void sync(false, true)
   if (orca.storage) {
     void readPreference()
+    void readRange()
     void readFilters()
   }
 })

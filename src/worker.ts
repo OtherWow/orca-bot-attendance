@@ -1,6 +1,6 @@
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
-import { createBoardController, type RightSidebarProbe } from './entry.ts'
+import { openCommand } from './entry.ts'
 import { updater, type UpdateState } from './update.ts'
 import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
@@ -25,7 +25,6 @@ import {
   localReader,
   journalFile,
   profileStateFile,
-  readRightSidebarState,
   readSidebarHost,
   page,
   outcome,
@@ -135,7 +134,6 @@ export function start(
   board?: {
     getFile?: () => Promise<string>
     open?: (target: string, sidebar?: boolean) => Promise<boolean>
-    readRightSidebar?: () => Promise<RightSidebarProbe | null>
   },
   readDirectory?: typeof botDirectory
 ) {
@@ -552,35 +550,7 @@ export function start(
       previous = now
     }, period)
   }
-  const toggleRightSidebar = async () => {
-    if (stopped || !orca.host.has('commands.run')) return false
-    try {
-      const res = await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
-      return res?.ran === true
-    } catch {
-      return false
-    }
-  }
-  const listWorkspaces = async () => {
-    if (!orca.host.has('workspace.list')) return []
-    const res = await orca.host.call('workspace.list')
-    return Array.isArray(res?.workspaces) ? res.workspaces : []
-  }
-  const readWorkspaceContext = async () => {
-    if (!orca.host.has('workspace.readContext')) return null
-    return orca.host.call('workspace.readContext')
-  }
-  const boardController = createBoardController(board?.getFile, board?.open, {
-    readRightSidebar: board?.readRightSidebar ?? readRightSidebarState,
-    toggleRightSidebar,
-    listWorkspaces,
-    readWorkspaceContext
-  })
-  const command = orca.commands.register('openBoard', boardController.open)
-  const workspaceSubscription = orca.events.on('workspace.changed', async (e) => {
-    if (stopped) return
-    await boardController.onWorkspaceChanged(e.context)
-  })
+  const command = orca.commands.register('openBoard', openCommand(board?.getFile, board?.open))
   const onChange = (next: UpdateState) => {
     if (!stopped) orca.panels.post('attendance.release.changed', next)
   }
@@ -681,7 +651,6 @@ export function start(
     clearTimeout(debounce)
     clearTimeout(peerTimer)
     command.dispose()
-    workspaceSubscription.dispose()
     releases.dispose()
     packed.dispose()
     handle.dispose()
