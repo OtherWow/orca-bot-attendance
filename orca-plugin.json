@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-attendance",
   "name": "Bot 工作面板",
-  "version": "1.4.8",
+  "version": "1.4.9",
   "description": "按 Bot 和来源群组查看工作时段、实时状态与并行去重时长，支持本机与配对主机。",
   "license": "MIT",
   "author": {
@@ -54,13 +54,6 @@
         ],
         "entry": "src/panel.html",
         "frame": "isolated"
-      }
-    ],
-    "newFiles": [
-      {
-        "id": "attendance-page",
-        "title": "Bot 工作面板 · 时间条",
-        "extension": ".bot-attendance-orca"
       }
     ],
     "commands": [

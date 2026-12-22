@@ -43,7 +43,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'excel.ts'].includes(f))
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f))
       return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
@@ -62,9 +62,9 @@ try {
               window.releaseCalls.push(opts.action)
               return {
                 stage: 'available',
-                current: '1.4.8',
-                version: '1.4.9',
-                message: '发现新版本 v1.4.9',
+                current: '1.4.9',
+                version: '1.4.10',
+                message: '发现新版本 v1.4.10',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -81,7 +81,7 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.4.8')
+  assert.equal(await page.innerText('#version'), 'v1.4.9')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')

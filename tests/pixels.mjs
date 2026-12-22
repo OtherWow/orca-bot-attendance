@@ -82,7 +82,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'excel.ts'].includes(f))
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f))
       return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({

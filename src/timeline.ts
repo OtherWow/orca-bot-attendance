@@ -112,9 +112,7 @@ export function parts(row: Row, { from, to }: Period) {
   }
   return list.sort((x, y) => x.a - y.a || y.b - x.b)
 }
-// The source list is shared with Excel. Only the chart projects it into
-// confirmed time intervals. In particular, zero-length observations cannot
-// reserve a pixel. Keep the original 1px grid for gap detection. Widen only after it.
+// Keep zero-length observations for review even when they occupy no time on the chart.
 export function incomplete(row: Row, period: Period) {
   return parts(row, period).filter(
     ({ span, pause }) =>

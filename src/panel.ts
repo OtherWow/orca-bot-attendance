@@ -74,6 +74,12 @@ const results: Record<string, string> = {
   superseded: '已替换',
   unconfirmed: '结果待核实'
 }
+function labelText(key: unknown) {
+  return typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : '待核实'
+}
+function resultText(key: unknown, fallback: string) {
+  return typeof key === 'string' && Object.hasOwn(results, key) ? results[key] : fallback
+}
 let book: Book = empty(),
   range = 'day',
   zoom = 1,
@@ -142,7 +148,7 @@ function identity(r: Row) {
 }
 function status(r: Row) {
   const label =
-    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked') ? '等待确认' : labels[r.state]
+    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked') ? '等待确认' : labelText(r.state)
   return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + r.active.length : ''}</span>`
 }
 function event(s: Span) {
@@ -159,7 +165,7 @@ function event(s: Span) {
   const start = s.start || s.resume || 0
   const len = start ? (partial ? '≥ ' : '') + duration(total([s], 0, s.until)) : '—'
   return `<div class="event"><div class="event-top">${tag(s.group)}${s.worker ? '<small>子会话</small>' : ''}
-    <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${results[s.result] || '已结束'}</span><span class="mono">${len}</span></div>
+    <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${resultText(s.result, '已结束')}</span><span class="mono">${len}</span></div>
     <time>${when(s.start)} → ${end}</time>${s.resume && !s.start ? '<small>恢复观测于 ' + when(s.resume) + '</small>' : ''}
     ${!start && s.end ? '<small>仅确认结束 · 未计时</small>' : ''}
     ${s.gaps?.length ? '<small class="warn">记录不完整 · ' + s.gaps.length + ' 个缺口未计时</small><small>' + s.gaps.map(([a, z]) => clock(a) + '–' + clock(z)).join(' · ') + '</small>' : ''}
@@ -176,7 +182,7 @@ function detail(r: Row) {
         '<p class="warn">' +
         esc(source(s.group)) +
         ' · ' +
-        results[s.state] +
+        resultText(s.state, '待核实') +
         '，自 ' +
         clock(s.at) +
         ' 起暂停计时</p>'
@@ -528,20 +534,20 @@ function tipRow({ part, start, end }: PieceInfo, label: string, current = false)
 }
 function clusterTip(data: TargetInfo, list: PieceInfo[]) {
   const notes = new Set<string>()
-  const labels = list.map((piece) => {
+  const pieceLabels = list.map((piece) => {
     const d = description(piece.part)
     if (d.note) notes.add(d.note)
     return pieceLabel(piece, d.label)
   })
-  const shared = labels.every((label) => label === labels[0])
+  const shared = pieceLabels.every((label) => label === pieceLabels[0])
   const summary = overGap ? '此处为间隔，未计时 · 邻近时段' : '仅合并显示 · 间隔不计时'
   const count = list.length
   const rows = list.slice(0, MAX_TIP_PARTS).map((piece, i) => {
     const current =
       !overGap && piece.part === data.part && piece.start === data.start && piece.end === data.end
-    return tipRow(piece, shared ? '' : labels[i], current)
+    return tipRow(piece, shared ? '' : pieceLabels[i], current)
   })
-  let html = shared ? '<div>' + esc(labels[0]) + '</div>' : ''
+  let html = shared ? '<div>' + esc(pieceLabels[0]) + '</div>' : ''
   html += `<div class="overlap">${summary}（共 ${count} 段）</div><div class="tip-parts">${rows.join('')}</div>`
   if (notes.size) html += '<small>' + esc([...notes].join(' · ')) + '</small>'
   if (count > MAX_TIP_PARTS) html += `<small>其余 ${count - MAX_TIP_PARTS} 段 · 点击后可查看全部</small>`
@@ -784,7 +790,7 @@ function draw(rows: Row[]) {
         ' · ' +
         esc(host) +
         ' · ' +
-        labels[r.state] +
+        labelText(r.state) +
         (r.unclocked.length ? ' · 起点待核实，未计时' : '') +
         outside +
         ' · 今日 ' +
@@ -1223,12 +1229,31 @@ function toast(s: string) {
   clearTimeout(hide)
   hide = window.setTimeout(() => ($('toast').hidden = true), 3000)
 }
+const MAX_SNAPSHOT_BYTES = 2_000_000
 async function unpack(value: unknown): Promise<Book> {
-  if (typeof value !== 'string') throw Error('invalid snapshot')
+  if (typeof value !== 'string' || value.length > 3_000_000) throw Error('invalid snapshot')
   const bytes = Uint8Array.from(atob(value), (ch) => ch.charCodeAt(0))
-  const plain = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
-  const data = await new Response(plain).json()
-  if (data?.v !== 1 || !Array.isArray(data.bots) || !Array.isArray(data.history))
+  const reader = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader()
+  const decoder = new TextDecoder()
+  let size = 0
+  let text = ''
+  while (true) {
+    const { done, value: chunk } = await reader.read()
+    if (done) break
+    size += chunk.byteLength
+    if (size > MAX_SNAPSHOT_BYTES) {
+      await reader.cancel()
+      throw Error('snapshot too large')
+    }
+    text += decoder.decode(chunk, { stream: true })
+  }
+  const data = JSON.parse(text + decoder.decode())
+  if (
+    !data ||
+    typeof data !== 'object' ||
+    data.v !== 1 ||
+    ![data.bots, data.groups, data.history, data.sessions, data.warnings].every(Array.isArray)
+  )
     throw Error('invalid snapshot')
   return data
 }

@@ -245,7 +245,6 @@ import {
   clock
 } from './timeline.ts'
 import { midnightBJ, HOUR } from './model.ts'
-import { workbook } from './excel.ts'
 
 test('Beijing day and rolling time windows clip bars across midnight, without resetting sessions', () => {
   const edge = Date.UTC(2026, 11, 15, 16)
@@ -298,23 +297,6 @@ test('wait intervals stay separate from worked time, including group switching a
   const saved = JSON.parse(JSON.stringify(b))
   assert.equal(row(saved, t + 4000).pauses[0].end, t + 3000)
   assert.equal(row(saved, t + 4000).pauses[0].start, t + 1000)
-})
-test('xlsx uses literal strings and includes two XML sheets', () => {
-  const b = run()
-  b.bots[0].name = '=1+1<&>'
-  const bytes = workbook(
-    [row(b, t + 1)],
-    windowFor('day', t),
-    t,
-    '全部',
-    (x) => x,
-    (x) => x
-  )
-  const raw = new TextDecoder().decode(bytes)
-  assert.equal(raw.slice(0, 2), 'PK')
-  assert.ok(raw.includes('=1+1&lt;&amp;&gt;'))
-  assert.ok(raw.includes('worksheets/sheet2.xml'))
-  assert.equal(raw.includes('<f>'), false)
 })
 
 import { syncLocal, syncPeers, transition } from './native.ts'
@@ -550,7 +532,7 @@ test('a simultaneous command pair shares one request and auto-collapses an open 
       return true
     }
   )
-  assert.ok((await fallbackOpen()).includes('已请求侧栏'))
+  assert.equal(await fallbackOpen(), '已请求侧栏。若群聊隐藏侧栏，请切回普通工作区后从右侧栏打开「Bot 工作面板」')
   assert.equal(fallbackCollapse, 0)
   assert.deepEqual(fallbackCalls, [
     ['/fixed', false],
@@ -565,7 +547,7 @@ test('a simultaneous command pair shares one request and auto-collapses an open 
       return false
     }
   )
-  assert.ok((await failed()).includes('标签栏'))
+  assert.equal(await failed(), '未能打开独立工作区，请在右侧栏打开「Bot 工作面板」')
   assert.deepEqual(failedCalls, [
     ['/fixed', false],
     ['', true]
@@ -578,11 +560,11 @@ test('pathContains, isBotGroupPath and findBoardWorkspaceId work across Windows 
   )
   assert.equal(pathContains('C:\\Users\\demo', 'C:\\Users\\demo2\\file.orca', 'win32'), false)
   assert.equal(pathContains('C:\\Users\\demo', 'D:\\Users\\demo\\file.orca', 'win32'), false)
-  assert.equal(pathContains('/Users/demo', '/Users/demo/Library/Application Support/file', 'darwin'), true)
-  assert.equal(pathContains('/Users/demo', '/Users/demo-other/file', 'darwin'), false)
+  assert.equal(pathContains('/home/demo', '/home/demo/Library/Application Support/file', 'darwin'), true)
+  assert.equal(pathContains('/home/demo', '/home/demo-other/file', 'darwin'), false)
 
   assert.equal(isBotGroupPath('C:\\Users\\demo\\.orca\\bots\\group-ai\\'), true)
-  assert.equal(isBotGroupPath('/Users/demo/.orca/bots/group-team'), true)
+  assert.equal(isBotGroupPath('/home/demo/.orca/bots/group-team'), true)
   assert.equal(isBotGroupPath('C:\\Users\\demo\\.orca\\bots\\bot-1'), false)
   assert.equal(isBotGroupPath(null), false)
 
@@ -3080,7 +3062,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.8')
+  assert.equal(VERSION, '1.4.9')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3522,14 +3504,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.9']) {
+    for (const after of [VERSION, '1.4.10']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.9')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.10')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3579,13 +3561,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.9' })
+  const partial = releaseFixture({ after: '1.4.10' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.9')
+  assert.equal(result.current, '1.4.10')
   assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.9')
+  assert.equal(result.message, '已更新至 v1.4.10')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

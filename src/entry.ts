@@ -763,9 +763,9 @@ export function createBoardController(
       }
       return '已打开 Bot 工作面板'
     }
-    const fallback = '请在普通工作区点标签栏 ＋，选择「Bot 工作面板 · 时间条」'
-    if (await open('', true).catch(() => false)) return '已请求侧栏。若群聊隐藏侧栏，' + fallback
-    return '未能打开独立工作区。' + fallback
+    if (await open('', true).catch(() => false))
+      return '已请求侧栏。若群聊隐藏侧栏，请切回普通工作区后从右侧栏打开「Bot 工作面板」'
+    return '未能打开独立工作区，请在右侧栏打开「Bot 工作面板」'
   }
 
   function runOpen() {

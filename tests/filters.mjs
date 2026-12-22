@@ -77,7 +77,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'excel.ts'].includes(f))
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f))
       return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
@@ -94,7 +94,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.4.8', version: '1.4.9', notes: '', ...next }
+          return { current: '1.4.9', version: '1.4.10', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -140,6 +140,7 @@ try {
             }
             if (name !== 'attendance.snapshot') throw Error('unexpected request')
             if (mock.snapshot) await mock.snapshot
+            if ('payload' in mock) return mock.payload
             return mock.partial ? pending : full
           }
         }
@@ -175,12 +176,58 @@ try {
     if (mode !== 'snapshot' && mode !== 'pending') await ready()
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.4.8')
+  assert.equal(await page.innerText('footer #version'), 'v1.4.9')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
   await ready()
   await check(defaults)
+  async function refreshSnapshot(payload) {
+    await page.evaluate((value) => {
+      window.mock.payload = value
+    }, payload)
+    await page.click('#refresh')
+    await page.locator('#refresh:enabled').waitFor()
+  }
+  const interrupted = '同步中断，显示上次记录'
+  const oversized = pack({ ...pending, padding: '大'.repeat(700_000) })
+  assert.ok(oversized.length < 10_000)
+  await refreshSnapshot(oversized)
+  assert.ok((await page.innerText('#notice')).includes(interrupted))
+  assert.equal(await rows.count(), book.bots.length, 'oversized snapshot must preserve the last good view')
+  assert.deepEqual(errors, [])
+
+  const end = now - 600_000
+  const unusual = {
+    ...pending,
+    sessions: [],
+    history: [{ bot: local.id, sid: 'test', group: 'home', start: 0, end, until: end, result: 'constructor' }],
+    padding: ''
+  }
+  unusual.padding = 'x'.repeat(2_000_000 - Buffer.byteLength(JSON.stringify(unusual)))
+  await refreshSnapshot(pack(unusual))
+  assert.equal(await rows.count(), 1, 'a snapshot exactly at the byte limit must load')
+  assert.ok(!(await page.innerText('#notice')).includes(interrupted))
+  for (const selector of ['button.member', '#incomplete']) {
+    await page.click(selector)
+    assert.equal(await page.locator('#detail .event-top').getByText('已结束', { exact: true }).count(), 1)
+    assert.doesNotMatch(await page.innerText('#detail'), /function Object|native code/)
+    await page.click('#close')
+  }
+  for (const invalid of [
+    pack(book) + ' '.repeat(3_000_001),
+    pack({ ...book, groups: null }),
+    pack({ ...book, sessions: {} }),
+    pack({ ...book, warnings: false })
+  ]) {
+    await refreshSnapshot(invalid)
+    assert.ok((await page.innerText('#notice')).includes(interrupted))
+    assert.equal(await rows.count(), 1)
+  }
+  await refreshSnapshot(pack(book))
+  assert.deepEqual(errors, [])
+  assert.equal(await rows.count(), book.bots.length)
+  console.log('PASS snapshot size and shape limits, recovery and safe record labels')
   assert.equal(await page.innerText('#notice'), book.warnings.join(' · '))
   assert.equal(await page.textContent('#host option[value="peer"]'), '配对 · Orchid')
   await page.click('#filter')
@@ -236,19 +283,19 @@ try {
     const dialog = page.getByRole('dialog', { name: '工作面板更新' })
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.8')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.9')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
     await push({ stage: 'checking', message: '正在检查更新…' })
-    await push({ stage: 'available', message: '发现新版本 v1.4.9', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.4.10', notes: '通过 Orca 更新' })
     await page.evaluate(() => {
       window.mock.resume()
       delete window.mock.release
     })
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.4.9', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.4.10', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.4.9')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.4.10')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     for (const light of [false, true]) {
@@ -273,12 +320,12 @@ try {
     await push({ stage: 'installing', message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…' })
     assert.ok(await page.isDisabled('#getRelease'))
     await push({ stage: 'installing', message: '目录已刷新，正在通过 Orca 安装更新…' })
-    await push({ stage: 'updated', current: '1.4.9', message: '已更新至 v1.4.9，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.4.10', message: '已更新至 v1.4.10，等待面板重新加载' })
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.4.9')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.9')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.4.9，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.4.10')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.10')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.4.10，等待面板重新加载')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
@@ -287,7 +334,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.4.9' })
+      await queue({ stage, message, notes, current: '1.4.10' })
       await page.click('#getRelease')
       assert.equal(await page.innerText('#updateMessage'), message)
       assert.equal(await page.textContent('#releaseNotes'), notes)
@@ -312,7 +359,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.4.8', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.4.9', 'ignore pushes while closed')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
     await queue(
