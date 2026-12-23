@@ -191,6 +191,8 @@ export type LocalTurn = {
   uid?: string
   submitted?: number
   personal?: number
+  personTurns?: number
+  convName?: string
   requested?: number
   current?: number
   activity?: number
@@ -855,7 +857,9 @@ export function buildTurnsQuery(
         i.payload_json->>'$.body.requestedAt' requested,i.owner_fence=c.highest_fence current,
         c.last_activity_at activity,
         i.turn_completed_at end,i.lifecycle_state phase,i.payload_json->>'$.body.outcome' result,
-        r.record_json->>'$.lastTurn.state' last,r.record_json->>'$.lastTurn.at' at
+        r.record_json->>'$.lastTurn.state' last,r.record_json->>'$.lastTurn.at' at,
+        CAST(r.record_json->>'$.botContextKeys.personTurns' AS INTEGER) personTurns,
+        r.record_json->>'$.conversationName' convName
       FROM journal_chat_state c JOIN agent_session_records r ON r.session_id=c.session_id
       JOIN journal_items i INDEXED BY journal_items_turn_marker ON i.session_id=c.session_id AND i.epoch=c.epoch
       ${joinLinks}
@@ -887,7 +891,7 @@ export function buildTurnsQuery(
       GROUP BY st.session_id,st.epoch,st.turn_item_id
     )
     SELECT ${outerColumns},t.sid,t.start,t.uid,t.requested,t.current,t.activity,
-      sa.submitted,sa.personal,
+      sa.submitted,sa.personal,t.personTurns,t.convName,
       CASE WHEN t.phase='running' THEN
         (SELECT q.kind FROM journal_items q INDEXED BY journal_items_status_pending
           WHERE q.session_id=t.sid AND q.epoch=t.epoch AND q.turn_item_id=t.item_id

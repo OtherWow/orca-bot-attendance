@@ -3059,11 +3059,20 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
       db.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)').run(sidWorker, wsWorker, 1, 1, 4500)
       db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
         sidBot,
-        JSON.stringify({ location: { executionHostId: 'local', workspaceId: wsBot }, lastTurn: { state: 'open', at: 5000 } })
+        JSON.stringify({
+          location: { executionHostId: 'local', workspaceId: wsBot },
+          lastTurn: { state: 'open', at: 5000 },
+          conversationName: 'Home',
+          botContextKeys: { personTurns: 3 }
+        })
       )
       db.prepare('INSERT INTO agent_session_records VALUES (?, ?)').run(
         sidWorker,
-        JSON.stringify({ location: { executionHostId: 'local', workspaceId: wsWorker }, lastTurn: { state: 'settled', at: 4200 } })
+        JSON.stringify({
+          location: { executionHostId: 'local', workspaceId: wsWorker },
+          lastTurn: { state: 'settled', at: 4200 },
+          botContextKeys: {}
+        })
       )
       const insItem = db.prepare('INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       // Completed bot turn with 2 retries and 2 accepted attempts (max submitted_at = 1950).
@@ -3108,11 +3117,15 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
     assert.equal(rows[0].pending, 'approval')
     assert.equal(rows[0].pendingAt, 4100)
     assert.equal(rows[0].retries, 0)
+    assert.equal(rows[0].personTurns, 3)
+    assert.equal(rows[0].convName, 'Home')
     assert.equal(rows[1].uid, '1/1')
     assert.equal(rows[1].submitted, 1950)
     assert.equal(rows[1].personal, 1)
     assert.equal(rows[1].pending, null)
     assert.equal(rows[1].retries, 2)
+    assert.equal(rows[1].personTurns, 3)
+    assert.equal(rows[1].convName, 'Home')
 
     // Verify query plan materializes top_turns, sessions, sub_agg, retry_agg via CROSS JOIN.
     const plan = await querySqlite<{ detail: string }>(dbPath, 'EXPLAIN QUERY PLAN ' + unbound.query, unbound.params)
@@ -3133,6 +3146,8 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
     const workerRow = boundRows.find((r) => r.sid === sidWorker)
     assert.equal(workerRow?.workspace, wsBot)
     assert.equal(workerRow?.parent, sidBot)
+    assert.equal(workerRow?.personTurns, null)
+    assert.equal(workerRow?.convName, null)
     assert.equal(workerRow?.retries, 0)
     assert.equal(workerRow?.submitted, null)
   })
@@ -3156,7 +3171,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.1')
+  assert.equal(VERSION, '1.5.2')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3598,14 +3613,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.2']) {
+    for (const after of [VERSION, '1.5.3']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.2')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.3')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3655,13 +3670,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.2' })
+  const partial = releaseFixture({ after: '1.5.3' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.2')
+  assert.equal(result.current, '1.5.3')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.2')
+  assert.equal(result.message, '已更新至 v1.5.3')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
@@ -3922,7 +3937,22 @@ test('computeUnreadReplies keeps only human-triggered unread replies and merges 
     result: 'success',
     last: 'settled',
     at: t + 60_000,
-    personal: 1
+    personal: 1,
+    personTurns: 2,
+    convName: 'Home'
+  }
+  const directAutomationRun = {
+    workspace: wsA,
+    sid: testId(8),
+    start: t + 1500,
+    end: t + 65_000,
+    phase: 'completed',
+    result: 'success',
+    last: 'settled',
+    at: t + 65_000,
+    personal: 1,
+    personTurns: 0,
+    convName: 'Scheduled job run 2'
   }
   const directBotMail = {
     workspace: wsA,
@@ -3959,7 +3989,7 @@ test('computeUnreadReplies keeps only human-triggered unread replies and merges 
   }
   const ownerGroupTurns = [{ gid: 'g', sid, at: t + 100_000 }]
   const first = computeUnreadReplies(
-    [directHuman, directBotMail, groupHuman, groupBotChatter],
+    [directHuman, directAutomationRun, directBotMail, groupHuman, groupBotChatter],
     bots,
     links,
     ownerGroupTurns,
@@ -3968,10 +3998,10 @@ test('computeUnreadReplies keeps only human-triggered unread replies and merges 
     now
   )
   assert.deepEqual(
-    first.map((r) => [r.sid, r.group, r.end]),
+    first.map((r) => [r.sid, r.group, r.end, r.title]),
     [
-      [sid, 'local/g', t + 180_000],
-      [solo, '', t + 60_000]
+      [sid, 'local/g', t + 180_000, undefined],
+      [solo, '', t + 60_000, '主聊天']
     ]
   )
   // Incremental refresh clears acked chat and running chat while preserving still-unread chat.
@@ -4153,9 +4183,10 @@ test('attendance.jump validates local allowlists, focuses live chat panes and fa
   }
 })
 
-test('needsYou titles are delivered in memory snapshot but stripped before persisting to storage', async () => {
+test('needsYou and unreadReplies titles are delivered in memory snapshot but stripped before persisting to storage', async () => {
   const botWs = 'folder:' + testId(1)
   const secretTitle = '仅内存展示的待确认事项标题'
+  const secretChat = '仅内存展示的会话标题'
   const host = mockHost()
   let stop!: () => Promise<void>
   const worker = await mountWorker(
@@ -4166,8 +4197,24 @@ test('needsYou titles are delivered in memory snapshot but stripped before persi
           async () => ({
             roster: [{ id: 'b', name: 'A', workspace: botWs, home: solo, agent: 'codex' }],
             members: [],
-            turns: [],
+            turns: [
+              {
+                workspace: botWs,
+                sid: solo,
+                uid: '1/1',
+                start: t - 50_000,
+                end: t - 10_000,
+                phase: 'completed',
+                result: 'success',
+                last: 'settled',
+                at: t - 10_000,
+                personal: 1,
+                personTurns: 3,
+                convName: secretChat
+              }
+            ],
             page: null,
+            sessionAcks: {},
             needsYou: [
               {
                 uid: 'ny-mem-only',
@@ -4192,16 +4239,22 @@ test('needsYou titles are delivered in memory snapshot but stripped before persi
     const live = await worker.request('attendance.read')
     assert.equal(live.needsYou?.length, 1)
     assert.equal(live.needsYou?.[0].title, secretTitle)
+    assert.equal(live.unreadReplies?.length, 1)
+    assert.equal(live.unreadReplies?.[0].title, secretChat)
     const packed = await worker.request('attendance.snapshot', { refresh: false })
     const unpacked = restore(packed)
     assert.equal(unpacked.needsYou?.[0].title, secretTitle)
+    assert.equal(unpacked.unreadReplies?.[0].title, secretChat)
     const storedRaw = host.data().storage['attendance.v1']
     assert.equal(typeof storedRaw, 'string')
     const saved = restore(storedRaw)
     assert.equal(saved.needsYou?.length, 1)
     assert.equal(saved.needsYou?.[0].uid, 'ny-mem-only')
     assert.equal(saved.needsYou?.[0].title, undefined)
+    assert.equal(saved.unreadReplies?.length, 1)
+    assert.equal(saved.unreadReplies?.[0].title, undefined)
     assert.equal(JSON.stringify(saved).includes(secretTitle), false)
+    assert.equal(JSON.stringify(saved).includes(secretChat), false)
   } finally {
     await stop()
     await worker.deactivate()

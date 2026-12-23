@@ -43,6 +43,7 @@ export type UnreadReply = {
   bot: string
   group: string
   sid: string
+  title?: string
   end: number
   ackAt: number
 }

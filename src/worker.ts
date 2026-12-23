@@ -64,13 +64,16 @@ function panelFilters(raw: JsonValue) {
     sort: typeof f.sort === 'string' && ['today', 'start', 'name'].includes(f.sort) ? f.sort : 'state'
   }
 }
-const persistable = (b: Book): Book =>
-  b.needsYou?.some((n) => n.title !== undefined)
-    ? {
-        ...b,
-        needsYou: b.needsYou.map(({ title: _title, ...rest }) => rest)
-      }
-    : b
+const persistable = (b: Book): Book => {
+  const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
+  const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
+  if (!stripNeeds && !stripReplies) return b
+  return {
+    ...b,
+    ...(stripNeeds ? { needsYou: b.needsYou!.map(({ title: _title, ...rest }) => rest) } : {}),
+    ...(stripReplies ? { unreadReplies: b.unreadReplies!.map(({ title: _title, ...rest }) => rest) } : {})
+  }
+}
 const encode = (b: Book) => deflateRawSync(JSON.stringify(b)).toString('base64')
 export function restore(value: unknown): Book {
   if (value === null) return empty()
@@ -188,7 +191,7 @@ export function start(
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid]),
       book.needsYou?.map((n) => [n.uid, n.start, n.end, n.snoozedUntil ?? 0, n.title ?? '']),
-      book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt]),
+      book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt, r.title ?? '']),
       book.warnings
     ])
     const changed = signature !== lastState

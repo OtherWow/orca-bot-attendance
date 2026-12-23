@@ -374,7 +374,9 @@ export function computeUnreadReplies(
     const isGroup = t.sid.startsWith('bot-group-member-')
     let human = false
     if (!isGroup) {
-      human = t.personal === 1
+      // Scheduled/automated Bot chats can emit admitted_personal=1 while having no
+      // human turns recorded in botContextKeys.personTurns. Require both signals.
+      human = t.personal === 1 && typeof t.personTurns === 'number' && t.personTurns > 0
     } else {
       const ownerTimes = ownerTimesBySid.get(t.sid)
       if (ownerTimes) {
@@ -396,10 +398,20 @@ export function computeUnreadReplies(
         : isGroup
           ? '?'
           : ''
+    const rawConv = typeof t.convName === 'string' ? t.convName.trim().replace(/\s+/g, ' ').slice(0, 80) : ''
+    const title = !isGroup && rawConv ? (rawConv === 'Home' ? '主聊天' : rawConv) : undefined
     const key = bot.id + '|' + t.sid
     const prev = byKey.get(key)
     if (!prev || t.end > prev.end) {
-      byKey.set(key, { key, bot: bot.id, group, sid: t.sid, end: t.end, ackAt })
+      byKey.set(key, {
+        key,
+        bot: bot.id,
+        group,
+        sid: t.sid,
+        ...(title ? { title } : {}),
+        end: t.end,
+        ackAt
+      })
     }
   }
   return [...byKey.values()].sort((a, b) => b.end - a.end).slice(0, 60)

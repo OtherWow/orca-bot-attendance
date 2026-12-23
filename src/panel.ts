@@ -619,7 +619,7 @@ function normalizeRange(raw: unknown): TimelineRange {
 }
 function applyRange(next: TimelineRange) {
   range = next
-  zoomTo(1)
+  zoomTo(1, undefined, true)
 }
 function saveRange() {
   if (!orca.storage) return
@@ -663,23 +663,33 @@ merge.onclick = () => {
     .catch(() => toast('本次已切换，偏好未能保存'))
 }
 const showNeedsPreference = 'panel.showNeedsYou'
+const showDepthPreference = 'panel.showConcurrencyDepth'
 const ignoredNeedsPreference = 'panel.ignoredNeedsYou'
 const dismissedRepliesPreference = 'panel.dismissedReplies'
 let showNeedsYou = true
+let showConcurrencyDepth = true
 let ignoredNeeds = new Set<string>()
 let dismissedReplies: Record<string, number> = {}
 let showNeedsRevision = 0,
+  showDepthRevision = 0,
   ignoredRevision = 0,
   dismissedRevision = 0
 let showNeedsWrites = Promise.resolve(),
+  showDepthWrites = Promise.resolve(),
   ignoredWrites = Promise.resolve(),
   dismissedWrites = Promise.resolve()
 const toggleNeeds = $('toggleNeeds')
+const toggleDepth = $('toggleDepth')
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
   toggleNeeds.setAttribute('aria-checked', String(value))
   dismiss()
   render()
+}
+function applyShowDepth(value: boolean) {
+  showConcurrencyDepth = value
+  toggleDepth.setAttribute('aria-checked', String(value))
+  chart.classList.toggle('flat-depth', !value)
 }
 toggleNeeds.onclick = () => {
   const next = !showNeedsYou
@@ -690,6 +700,18 @@ toggleNeeds.onclick = () => {
     .then(() => orca.storage.set(showNeedsPreference, next))
     .catch(() => {
       showNeedsRevision++
+      toast('本次已切换，偏好未能保存')
+    })
+}
+toggleDepth.onclick = () => {
+  const next = !showConcurrencyDepth
+  showDepthRevision++
+  applyShowDepth(next)
+  if (!orca.storage) return
+  showDepthWrites = showDepthWrites
+    .then(() => orca.storage.set(showDepthPreference, next))
+    .catch(() => {
+      showDepthRevision++
       toast('本次已切换，偏好未能保存')
     })
 }
@@ -971,8 +993,9 @@ function showUnreadPillTip(pin = false, fromTick = false) {
   const rows = list
     .map((r) => {
       const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
+      const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
       const meta = '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
-      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div><div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
+      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
     })
     .join('')
   const html = `
@@ -1591,16 +1614,19 @@ function draw(rows: Row[]) {
           )
         })
         .join('')
-      const concurBadge =
-        r.active.length > 1
-          ? '<em class="concur mono" title="当前并行运行 ' + r.active.length + ' 个会话/子任务">×' + r.active.length + '</em>'
-          : ''
+      const multi = r.active.length > 1
+      const concurAttr = multi
+        ? ' data-concur="' + (r.active.length > 9 ? '9+' : r.active.length) + '"'
+        : ''
       return (
         '<div class="track" style="height:' +
         height +
         'px"><button class="member ' +
         r.state +
-        '" aria-label="' +
+        (multi ? ' multi' : '') +
+        '"' +
+        concurAttr +
+        ' aria-label="' +
         meta +
         '" data-bot="' +
         esc(r.bot.id) +
@@ -1608,7 +1634,6 @@ function draw(rows: Row[]) {
         name +
         '</span>' +
         (outside ? '<em>群外</em>' : '') +
-        concurBadge +
         '</button><div class="rail">' +
         grid +
         bars +
@@ -1642,6 +1667,8 @@ function draw(rows: Row[]) {
       else if (!old.isEqualNode(node)) {
         for (const a of Array.from(node.attributes))
           if (old.getAttribute(a.name) !== a.value) old.setAttribute(a.name, a.value)
+        if (old.hasAttribute('data-concur') && !node.hasAttribute('data-concur'))
+          old.removeAttribute('data-concur')
         if (node.childElementCount) patch(old, node)
         else if (old.childElementCount || old.textContent !== node.textContent)
           old.textContent = node.textContent
@@ -2000,18 +2027,78 @@ for (const button of ranges) {
     saveRange()
   }
 }
-function zoomTo(value: number) {
-  zoom = value
-  $('zoom').textContent = zoom + '×'
-  $('zoom').setAttribute('aria-label', zoom === 4 ? '还原时间轴' : '放大时间轴')
+function formatZoom(value: number) {
+  const rounded = Math.round(value * 10) / 10
+  return (Number.isInteger(rounded) ? rounded : rounded.toFixed(1)) + '×'
+}
+function zoomTo(value: number, anchorClientX?: number, force = false) {
+  const nextZoom = Math.max(1, Math.min(8, value <= 1.005 ? 1 : value))
+  if (!force && Math.abs(nextZoom - zoom) < 1e-4) return
+  const prevScale =
+    anchorClientX !== undefined ? chart.querySelector('.scale .rail')?.getBoundingClientRect() : undefined
+  const prevMemberRight =
+    anchorClientX !== undefined ? chart.querySelector('.scale .member')?.getBoundingClientRect().right : undefined
+  const canAnchor =
+    anchorClientX !== undefined &&
+    prevScale &&
+    prevScale.width > 0 &&
+    prevMemberRight !== undefined &&
+    anchorClientX >= prevMemberRight
+  const relX = canAnchor
+    ? Math.max(0, Math.min(1, (anchorClientX - prevScale.left) / prevScale.width))
+    : undefined
+  const viewOffset = canAnchor ? anchorClientX - prevMemberRight : undefined
+  zoom = nextZoom
+  $('zoom').textContent = formatZoom(zoom)
+  $('zoom').setAttribute('aria-label', zoom >= 4 ? '还原时间轴' : '放大时间轴')
   dismiss()
   render()
+  if (relX !== undefined && viewOffset !== undefined && zoom > 1) {
+    const newRail = chart.querySelector('.scale .rail')?.getBoundingClientRect()
+    if (newRail && newRail.width > 0) {
+      const targetLeft = Math.max(0, relX * newRail.width - viewOffset)
+      viewport.scrollLeft = targetLeft
+      if (centeredView) {
+        centeredView.focus = (viewport.scrollLeft + centeredView.visible / 2) / centeredView.width
+        centeredView.applied = viewport.scrollLeft
+      }
+      clipLabels()
+      updateProbe()
+      return
+    }
+  }
   if (rolling(range)) return
   const pos = chart.querySelector('.needle')?.getBoundingClientRect()
   if (zoom > 1 && pos) viewport.scrollLeft += pos.left - viewport.clientWidth * 0.6
   else viewport.scrollLeft = 0
 }
-$('zoom').onclick = () => zoomTo(zoom === 4 ? 1 : zoom * 2)
+$('zoom').onclick = () => zoomTo(zoom >= 4 ? 1 : zoom < 2 ? 2 : 4)
+viewport.addEventListener(
+  'wheel',
+  (e) => {
+    if (drawer.open || upgrade.open) return
+    const rawDelta =
+      e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY
+    const onScaleRail =
+      !e.shiftKey &&
+      !!(e.target as Element)?.closest('.scale .rail') &&
+      Math.abs(e.deltaY) >= Math.abs(e.deltaX)
+    if (e.ctrlKey || e.metaKey || onScaleRail) {
+      if (!rawDelta) return
+      e.preventDefault()
+      const clamped = Math.max(-120, Math.min(120, rawDelta))
+      const sens =
+        (e.ctrlKey || e.metaKey) && e.deltaMode === 0 && Math.abs(rawDelta) < 25 ? 0.01 : 0.0045
+      zoomTo(zoom * Math.exp(-clamped * sens), e.clientX)
+      return
+    }
+    if (e.shiftKey && zoom > 1 && Math.abs(rawDelta) > 0 && Math.abs(e.deltaX) === 0) {
+      e.preventDefault()
+      viewport.scrollLeft += rawDelta
+    }
+  },
+  { passive: false }
+)
 search.addEventListener('compositionstart', () => (composingSearch = true))
 search.addEventListener('compositionend', () => {
   composingSearch = false
@@ -2156,6 +2243,16 @@ async function readShowNeeds() {
     /* Keep current visibility if storage is unavailable. */
   }
 }
+async function readShowDepth() {
+  const current = ++showDepthRevision
+  try {
+    await showDepthWrites
+    const enabled = (await orca.storage.get(showDepthPreference)) !== false
+    if (current === showDepthRevision && showConcurrencyDepth !== enabled) applyShowDepth(enabled)
+  } catch {
+    /* Keep current depth preference if storage is unavailable. */
+  }
+}
 async function readIgnoredNeeds() {
   const current = ++ignoredRevision
   try {
@@ -2193,6 +2290,7 @@ if (orca.storage) {
   void readRange()
   void readFilters()
   void readShowNeeds()
+  void readShowDepth()
   void readIgnoredNeeds()
   void readDismissedReplies()
   orca.storage.onDidChange?.(({ key }) => {
@@ -2200,6 +2298,7 @@ if (orca.storage) {
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
     if (key === showNeedsPreference) void readShowNeeds()
+    if (key === showDepthPreference) void readShowDepth()
     if (key === ignoredNeedsPreference) void readIgnoredNeeds()
     if (key === dismissedRepliesPreference) void readDismissedReplies()
   })
@@ -2214,6 +2313,7 @@ document.addEventListener('visibilitychange', () => {
     void readRange()
     void readFilters()
     void readShowNeeds()
+    void readShowDepth()
     void readIgnoredNeeds()
     void readDismissedReplies()
   }
