@@ -1,6 +1,24 @@
-import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { apply, describe, empty, GAP, observe, total, type Book, type Signal, type Span } from './model.ts'
-import { assemble, type Inputs, sessionFromPane, sidebarHost } from './source.ts'
+import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import {
+  activeNeeds,
+  apply,
+  describe,
+  empty,
+  GAP,
+  ignoredActiveNeeds,
+  needDuration,
+  observe,
+  scopedNeeds,
+  scopedUnreadReplies,
+  total,
+  type Book,
+  type NeedRecord,
+  type Signal,
+  type Span
+} from './model.ts'
+import { assemble, buildNeedIntervals, parseSessionAcks, type Inputs, sessionFromPane, sidebarHost } from './source.ts'
+import { computeUnreadReplies } from './native.ts'
+import { layoutNeeds } from './timeline.ts'
 import { restore, start, fromEvent } from './worker.ts'
 
 const t = new Date(2026, 11, 10, 12).getTime()
@@ -3032,7 +3050,8 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
           item_id TEXT,
           dispatch_state TEXT,
           dispatch_fence INTEGER,
-          submitted_at INTEGER
+          submitted_at INTEGER,
+          admitted_personal INTEGER DEFAULT 0
         );
         CREATE INDEX journal_submission_acceptance ON journal_submission_attempts(session_id, epoch, dispatch_state);
       `)
@@ -3068,12 +3087,12 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
         sidWorker, 1, 1, 'wturn-1', 'wopen-1', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', 4200,
         JSON.stringify({ body: { startedAt: 3600, outcome: 'success' } })
       )
-      const insSub = db.prepare('INSERT INTO journal_submission_attempts VALUES (?, ?, ?, ?, ?, ?)')
-      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1920)
-      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1950)
-      insSub.run(sidBot, 1, 'open-1', 'rejected', 1, 1999)
-      insSub.run(sidBot, 1, 'open-1', 'accepted', 99, 2500)
-      insSub.run(sidBot, 1, 'open-2', 'accepted', 2, 3960)
+      const insSub = db.prepare('INSERT INTO journal_submission_attempts VALUES (?, ?, ?, ?, ?, ?, ?)')
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1920, 0)
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1950, 1)
+      insSub.run(sidBot, 1, 'open-1', 'rejected', 1, 1999, 0)
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 99, 2500, 0)
+      insSub.run(sidBot, 1, 'open-2', 'accepted', 2, 3960, 0)
     } finally {
       db.close()
     }
@@ -3085,11 +3104,13 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
     assert.equal('parent' in rows[0], false)
     assert.equal(rows[0].uid, '1/6')
     assert.equal(rows[0].submitted, 3960)
+    assert.equal(rows[0].personal, 0)
     assert.equal(rows[0].pending, 'approval')
     assert.equal(rows[0].pendingAt, 4100)
     assert.equal(rows[0].retries, 0)
     assert.equal(rows[1].uid, '1/1')
     assert.equal(rows[1].submitted, 1950)
+    assert.equal(rows[1].personal, 1)
     assert.equal(rows[1].pending, null)
     assert.equal(rows[1].retries, 2)
 
@@ -3135,7 +3156,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.4.12')
+  assert.equal(VERSION, '1.5.0')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3339,7 +3360,7 @@ function releaseFixture(
       requests.push({ url: String(url), headers: init?.headers, signal: init?.signal })
       if (String(url).includes('/info/refs?')) return options.smart?.(String(url)) ?? new Response('0000')
       if (options.api) return options.api(String(url))
-      return Response.json((options.tags ?? ['v1.5.0']).map((name) => ({ name })))
+      return Response.json((options.tags ?? ['v1.6.0']).map((name) => ({ name })))
     },
     async exec(file, args, opts) {
       commands.push({ file, args, timeout: opts.timeout, hidden: opts.windowsHide })
@@ -3352,7 +3373,7 @@ function releaseFixture(
         if (options.listing) await options.listing
         if (updates && options.after === null) throw Error('worker reloading')
         const after = updates > 1 ? (options.retryAfter ?? options.after) : options.after
-        const version = updates ? (after ?? '1.5.0') : plugin.version
+        const version = updates ? (after ?? '1.6.0') : plugin.version
         const plugins = [{ pluginKey: 'other.plugin' }, { ...plugin, version }]
         return { stdout: JSON.stringify({ ok: true, result: { plugins } }) }
       }
@@ -3413,8 +3434,8 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   finish()
   const available = await f.settle()
   assert.equal(available.stage, 'available')
-  assert.equal(available.version, '1.5.0')
-  assert.equal(available.message, '发现新版本 v1.5.0')
+  assert.equal(available.version, '1.6.0')
+  assert.equal(available.message, '发现新版本 v1.6.0')
   assert.deepEqual(f.args(), [listArgs])
   assert.deepEqual(f.urls(), tagUrls(defaultRepo))
   assert.deepEqual(f.requests[1].headers, { 'User-Agent': 'git/2.40.0' })
@@ -3429,8 +3450,8 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   assert.equal(f.engine.request('install'), installing)
   const updated = await f.settle()
   assert.equal(updated.stage, 'updated')
-  assert.equal(updated.current, '1.5.0')
-  assert.equal(updated.version, '1.5.0')
+  assert.equal(updated.current, '1.6.0')
+  assert.equal(updated.version, '1.6.0')
   assert.equal(updated.notes, '')
   assert.equal(f.engine.request('install'), updated)
   assert.deepEqual(f.changes, [checking, available, installing, updated])
@@ -3446,7 +3467,7 @@ const pendingFetch = () => new Promise<Response>(() => {})
 
 test('the first stable HTTP result wins and cancels an outstanding request without starting Git', async () => {
   const apiWins = releaseFixture({ smart: pendingFetch })
-  assert.equal((await apiWins.check()).version, '1.5.0')
+  assert.equal((await apiWins.check()).version, '1.6.0')
   assert.equal(apiWins.requests[1].signal?.aborted, true)
   assert.deepEqual(apiWins.args(), [listArgs])
   for (const api of [
@@ -3480,7 +3501,7 @@ test('a fork cancels the default lookup and uses only the author repository for 
 })
 
 test('equal and older tags never offer installation, even after a previously available release', async () => {
-  const tags = ['v1.5.0']
+  const tags = ['v1.6.0']
   const f = releaseFixture({ tags })
   assert.equal((await f.check()).stage, 'available')
   tags[0] = 'v' + VERSION
@@ -3554,12 +3575,12 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
 })
 
 test('an outdated marketplace install refreshes once, retries and verifies the new version', async () => {
-  const f = releaseFixture({ after: VERSION, retryAfter: '1.5.0' })
+  const f = releaseFixture({ after: VERSION, retryAfter: '1.6.0' })
   await f.check()
   const result = await f.install()
   assert.equal(result.stage, 'updated')
-  assert.equal(result.current, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.5.0，等待面板重新加载')
+  assert.equal(result.current, '1.6.0')
+  assert.equal(result.message, '已更新至 v1.6.0，等待面板重新加载')
   assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs, installArgs, listArgs])
   assert.deepEqual(
     f.commands.map((c) => c.timeout),
@@ -3577,14 +3598,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.4.13']) {
+    for (const after of [VERSION, '1.5.1']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.4.13')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.1')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3600,7 +3621,7 @@ test('missing or unsafe catalog arguments skip refresh, and a safe reference can
     await f.check()
     const result = await f.install()
     assert.equal(result.stage, 'manual')
-    assert.equal(result.message, '社区市场暂未同步至 v1.5.0')
+    assert.equal(result.message, '社区市场暂未同步至 v1.6.0')
     assert.deepEqual(f.args(), [listArgs, installArgs, listArgs])
   }
   const f = releaseFixture({
@@ -3609,7 +3630,7 @@ test('missing or unsafe catalog arguments skip refresh, and a safe reference can
       source: { kind: 'marketplace', marketplace: { reference: catalog.reference } }
     },
     after: VERSION,
-    retryAfter: '1.5.1'
+    retryAfter: '1.6.1'
   })
   await f.check()
   assert.equal((await f.install()).stage, 'updated')
@@ -3634,27 +3655,27 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.4.13' })
+  const partial = releaseFixture({ after: '1.5.1' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.4.13')
-  assert.equal(result.version, '1.5.0')
-  assert.equal(result.message, '已更新至 v1.4.13')
+  assert.equal(result.current, '1.5.1')
+  assert.equal(result.version, '1.6.0')
+  assert.equal(result.message, '已更新至 v1.5.1')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
   const unchanged = await lag.install()
   assert.equal(unchanged.stage, 'manual')
-  assert.equal(unchanged.message, '社区市场暂未同步至 v1.5.0')
-  assert.equal(unchanged.version, '1.5.0')
+  assert.equal(unchanged.message, '社区市场暂未同步至 v1.6.0')
+  assert.equal(unchanged.version, '1.6.0')
   assert.match(unchanged.notes, /从 Git URL 添加/)
   assert.deepEqual(lag.args(), [listArgs, installArgs, listArgs, catalogArgs, installArgs, listArgs])
 })
 
 test('Git updates bypass the catalog and verify the installed version even for a pinned branch', async () => {
   const plugin = { pluginKey: releaseKey, source: { kind: 'git', url: 'https://github.com/Fork/direct.git' } }
-  for (const after of [VERSION, '1.5.1']) {
+  for (const after of [VERSION, '1.6.1']) {
     const f = releaseFixture({ plugin, after })
     assert.equal((await f.check()).stage, 'available')
     assert.deepEqual(f.urls(), [...tagUrls(defaultRepo), ...tagUrls('Fork/direct')])
@@ -3702,7 +3723,7 @@ test('status can recover an update even if the panel event cannot be delivered',
   })
   assert.equal((await f.check()).stage, 'available')
   assert.equal((await f.install()).stage, 'updated')
-  assert.equal(f.engine.request('status').current, '1.5.0')
+  assert.equal(f.engine.request('status').current, '1.6.0')
 })
 
 test('worker broadcasts release transitions immediately and stops delivering events after shutdown', async () => {
@@ -3774,6 +3795,357 @@ test('worker release requests stay idle during snapshots and ticks and are dispo
   try {
     await assert.rejects(worker.request('attendance.release', { action: 'status' }))
   } finally {
+    await worker.deactivate()
+  }
+})
+
+test('buildNeedIntervals reconstructs historical, active and snoozed needs_you windows without titles', () => {
+  const now = t + 3600_000
+  const cutoff = t - 86400_000
+  const rows = [
+    // Multiple transitions + currently open
+    {
+      uid: 'u1',
+      number: 101,
+      botId: 'b',
+      chatId: sid,
+      status: 'needs_you',
+      snoozedUntil: null,
+      createdAt: t - 5000,
+      updatedAt: t + 1200_000,
+      closedAt: null,
+      evAt: t,
+      evFrom: 'working',
+      evTo: 'needs_you'
+    },
+    {
+      uid: 'u1',
+      number: 101,
+      botId: 'b',
+      chatId: sid,
+      status: 'needs_you',
+      snoozedUntil: null,
+      createdAt: t - 5000,
+      updatedAt: t + 1200_000,
+      closedAt: null,
+      evAt: t + 600_000,
+      evFrom: 'needs_you',
+      evTo: 'working'
+    },
+    {
+      uid: 'u1',
+      number: 101,
+      botId: 'b',
+      chatId: sid,
+      status: 'needs_you',
+      snoozedUntil: null,
+      createdAt: t - 5000,
+      updatedAt: t + 1200_000,
+      closedAt: null,
+      evAt: t + 1200_000,
+      evFrom: 'working',
+      evTo: 'needs_you'
+    },
+    // Snoozed item retains snoozedUntil when in the future
+    {
+      uid: 'u2',
+      number: 102,
+      botId: 'b',
+      chatId: solo,
+      status: 'needs_you',
+      snoozedUntil: now + 3600_000,
+      createdAt: t,
+      updatedAt: t + 100_000,
+      closedAt: null,
+      evAt: null,
+      evFrom: null,
+      evTo: null
+    },
+    // Closed item whose first event leaves needs_you falls back to createdAt
+    {
+      uid: 'u3',
+      number: 103,
+      botId: 'b',
+      chatId: solo,
+      status: 'done',
+      snoozedUntil: null,
+      createdAt: t + 10_000,
+      updatedAt: t + 90_000,
+      closedAt: t + 90_000,
+      evAt: t + 50_000,
+      evFrom: 'needs_you',
+      evTo: 'done'
+    }
+  ]
+  const intervals = buildNeedIntervals(rows, now, cutoff)
+  assert.equal(intervals.length, 4)
+  const u1Closed = intervals.find((x) => x.uid === 'u1' && x.end > 0)
+  const u1Open = intervals.find((x) => x.uid === 'u1' && x.end === 0)
+  const u2 = intervals.find((x) => x.uid === 'u2')
+  const u3 = intervals.find((x) => x.uid === 'u3')
+  assert.deepEqual([u1Closed?.start, u1Closed?.end], [t, t + 600_000])
+  assert.deepEqual([u1Open?.start, u1Open?.end], [t + 1200_000, 0])
+  assert.equal(u2?.snoozedUntil, now + 3600_000)
+  assert.deepEqual([u3?.start, u3?.end], [t + 10_000, t + 50_000])
+})
+
+test('parseSessionAcks extracts max timestamp per valid session pane and ignores malformed values', () => {
+  const acks = parseSessionAcks(
+    JSON.stringify({
+      ['structured-agent-session-' + solo + ':p1']: 1000,
+      ['structured-agent-session-' + solo + ':p2']: 2500,
+      ['structured-agent-session-' + sid + ':p3']: 3200,
+      'terminal:not-a-session': 9999,
+      ['structured-agent-session-' + other + ':p4']: 'bad'
+    })
+  )
+  assert.deepEqual(acks, { [solo]: 2500, [sid]: 3200 })
+  assert.deepEqual(parseSessionAcks('{bad-json'), {})
+})
+
+test('computeUnreadReplies keeps only human-triggered unread replies and merges incrementally', () => {
+  const now = t + 3600_000
+  const wsA = 'folder:' + testId(1)
+  const bots = [
+    { id: 'local/b', host: 'local', name: 'A', workspace: wsA, agent: 'codex', ok: true }
+  ]
+  const links = new Map([[sid, { gid: 'g', bot: 'b', former: 0 }]])
+  const directHuman = {
+    workspace: wsA,
+    sid: solo,
+    start: t + 1000,
+    end: t + 60_000,
+    phase: 'completed',
+    result: 'success',
+    last: 'settled',
+    at: t + 60_000,
+    personal: 1
+  }
+  const directBotMail = {
+    workspace: wsA,
+    sid: testId(7),
+    start: t + 2000,
+    end: t + 70_000,
+    phase: 'completed',
+    result: 'success',
+    last: 'settled',
+    at: t + 70_000,
+    personal: 0
+  }
+  const groupHuman = {
+    workspace: wsA,
+    sid,
+    start: t + 105_000,
+    end: t + 180_000,
+    phase: 'completed',
+    result: 'success',
+    last: 'settled',
+    at: t + 180_000,
+    personal: 0
+  }
+  const groupBotChatter = {
+    workspace: wsA,
+    sid: other,
+    start: t + 200_000,
+    end: t + 240_000,
+    phase: 'completed',
+    result: 'success',
+    last: 'settled',
+    at: t + 240_000,
+    personal: 0
+  }
+  const ownerGroupTurns = [{ gid: 'g', sid, at: t + 100_000 }]
+  const first = computeUnreadReplies(
+    [directHuman, directBotMail, groupHuman, groupBotChatter],
+    bots,
+    links,
+    ownerGroupTurns,
+    { [solo]: t + 10_000 },
+    new Set(),
+    now
+  )
+  assert.deepEqual(
+    first.map((r) => [r.sid, r.group, r.end]),
+    [
+      [sid, 'local/g', t + 180_000],
+      [solo, '', t + 60_000]
+    ]
+  )
+  // Incremental refresh clears acked chat and running chat while preserving still-unread chat.
+  const second = computeUnreadReplies(
+    [],
+    bots,
+    links,
+    ownerGroupTurns,
+    { [solo]: t + 60_000 },
+    new Set([sid]),
+    now + 5000,
+    first
+  )
+  assert.deepEqual(second, [])
+})
+
+test('scopedNeeds, activeNeeds, needDuration and layoutNeeds handle ignoring, snoozing and 3-level intensity', () => {
+  const now = t + 3600_000
+  const needs: NeedRecord[] = [
+    { uid: 'n1', number: 1, bot: 'local/b', group: 'local/g', chatId: sid, start: t, end: 0 },
+    { uid: 'n2', number: 2, bot: 'local/b', group: '', chatId: solo, start: t + 600_000, end: t + 1800_000 },
+    { uid: 'n3', number: 3, bot: 'local/c', group: 'local/g', chatId: other, start: t + 900_000, end: 0 },
+    {
+      uid: 'n4',
+      number: 4,
+      bot: 'local/b',
+      group: '',
+      chatId: solo,
+      start: t + 1000,
+      end: 0,
+      snoozedUntil: now + 60_000
+    }
+  ]
+  const b: Book = { ...empty(), needsYou: needs }
+  const ignored = new Set(['n1'])
+  assert.deepEqual(
+    activeNeeds(b, ignored, now).map((x) => x.uid),
+    ['n3']
+  )
+  assert.deepEqual(
+    ignoredActiveNeeds(b, ignored, now).map((x) => x.uid),
+    ['n1']
+  )
+  assert.deepEqual(
+    scopedNeeds(b, ignored, now, { host: 'peer' }),
+    []
+  )
+  // Deduplicated duration of n2 [600s..1800s] union n3 [900s..3600s] = 3000s.
+  assert.equal(needDuration(scopedNeeds(b, ignored, now), t, now, now), 3_000_000)
+  // 3 concurrent items with none ignored produce level 1 -> 2 -> 3 -> 2 segments.
+  const segs = layoutNeeds(scopedNeeds(b, new Set(), now), { from: t, to: now }, 360, now)
+  assert.deepEqual(
+    segs.map((s) => s.level),
+    [1, 2, 3, 2]
+  )
+  // Unread reply filtering honors local dismiss timestamps and host scope.
+  const b2: Book = {
+    ...empty(),
+    unreadReplies: [
+      { key: 'local/b|' + solo, bot: 'local/b', group: '', sid: solo, end: t + 5000, ackAt: 0 },
+      { key: 'local/b|' + sid, bot: 'local/b', group: 'local/g', sid, end: t + 9000, ackAt: 0 }
+    ]
+  }
+  assert.deepEqual(
+    scopedUnreadReplies(b2, { ['local/b|' + solo]: t + 5000 }).map((r) => r.sid),
+    [sid]
+  )
+  assert.deepEqual(scopedUnreadReplies(b2, {}, { host: 'runtime:123' }), [])
+})
+
+test('attendance.jump validates local allowlists, focuses live chat panes and falls back to workspace.open', async () => {
+  const botWs = 'folder:' + testId(1)
+  const grpWs = 'folder:' + testId(2)
+  const hostCalls: { method: string; params: unknown }[] = []
+  let focusResult = true
+  let failCode = ''
+  const host = mockHost({
+    results: {
+      'agents.list': (params: unknown) => {
+        hostCalls.push({ method: 'agents.list', params })
+        return {
+          agents: [
+            {
+              terminalId: 'term-exact-1',
+              title: null,
+              agent: 'codex',
+              state: 'done',
+              stateStartedAt: t,
+              sessionId: solo
+            }
+          ]
+        }
+      },
+      'terminal.focus': (params: unknown) => {
+        hostCalls.push({ method: 'terminal.focus', params })
+        return { focused: focusResult }
+      },
+      'workspace.open': (params: unknown) => {
+        hostCalls.push({ method: 'workspace.open', params })
+        if (failCode) throw hostError(failCode, 'denied')
+        return { opened: true }
+      }
+    }
+  })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: 'b', name: 'A', workspace: botWs, home: solo, agent: 'codex' }],
+            members: [{ gid: 'g', name: '开发', workspace: grpWs, bot: 'b', sid, foreignCount: 0, former: 0 }],
+            turns: [],
+            page: {
+              hosts: ['local', 'runtime:' + testId(9)],
+              omitted: [],
+              partial: false,
+              rows: [
+                { host: 'local', id: botWs, bot: 'A', home: true, group: '', agents: [] },
+                { host: 'runtime:' + testId(9), id: 'folder:' + testId(8), bot: 'Remote', home: true, group: '', agents: [] }
+              ]
+            }
+          }),
+          () => t,
+          0
+        )
+      }
+    },
+    { host }
+  )
+  try {
+    // 1. Direct chat jump focuses exact terminal when open
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: solo }),
+      { ok: true }
+    )
+    assert.deepEqual(host.refusals, [])
+    assert.deepEqual(host.calls.filter((c) => c.method !== 'statusBar.update' && !c.method.startsWith('storage.')), [
+      { method: 'agents.list', params: { workspaceId: botWs } },
+      { method: 'terminal.focus', params: { terminalId: 'term-exact-1' } }
+    ])
+    // 2. Falls back to workspace.open when terminal.focus returns false
+    focusResult = false
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: solo }),
+      { ok: true }
+    )
+    assert.deepEqual(hostCalls.at(-1), { method: 'workspace.open', params: { workspaceId: botWs } })
+    // 3. Group jump opens group folder workspace
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'group', groupId: 'local/g' }),
+      { ok: true }
+    )
+    assert.deepEqual(hostCalls.at(-1), { method: 'workspace.open', params: { workspaceId: grpWs } })
+    // 4. Rejects unknown IDs and remote targets without calling workspace.open
+    const before = hostCalls.length
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'bot', botId: 'local/missing' }),
+      { ok: false, reason: 'not_found' }
+    )
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'bot',
+        botId: 'runtime:' + testId(9) + '/folder:' + testId(8)
+      }),
+      { ok: false, reason: 'remote' }
+    )
+    assert.equal(hostCalls.length, before)
+    // 5. Surfaces permission denial cleanly
+    failCode = 'capability_denied'
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'bot', botId: 'local/b' }),
+      { ok: false, reason: 'permission' }
+    )
+  } finally {
+    await stop()
     await worker.deactivate()
   }
 })

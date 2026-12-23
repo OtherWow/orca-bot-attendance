@@ -5,7 +5,16 @@ import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
 import { childEnv, orcaDataDir, orcaPaths } from './entry.ts'
-import { RETENTION, validTime, type Bot, type Group, type Point, type Sample, type Signal } from './model.ts'
+import {
+  RETENTION,
+  UNREAD_WINDOW,
+  validTime,
+  type Bot,
+  type Group,
+  type Point,
+  type Sample,
+  type Signal
+} from './model.ts'
 
 const root = orcaDataDir()
 type SqlParam = string | number
@@ -157,11 +166,30 @@ type Roster = Pick<Bot, 'id' | 'name' | 'workspace' | 'agent' | 'model' | 'effor
   home: string
 }
 export type DirectoryEntry = Pick<Bot, 'id' | 'name' | 'agent' | 'paused' | 'specialty'> & { server: string }
-type Member = { gid: string; name: string; bot: string; sid: string; foreignCount: number; former: number }
+type Member = {
+  gid: string
+  name: string
+  workspace?: string
+  bot: string
+  sid: string
+  foreignCount: number
+  former: number
+}
+export type RawNeedInterval = {
+  uid: string
+  number: number
+  botId: string
+  chatId: string
+  start: number
+  end: number
+  snoozedUntil?: number
+}
+export type GroupOwnerTurn = { gid: string; sid: string; at: number }
 export type LocalTurn = {
   parent?: string
   uid?: string
   submitted?: number
+  personal?: number
   requested?: number
   current?: number
   activity?: number
@@ -196,6 +224,10 @@ export type Inputs = {
   members: Member[] | null
   turns: LocalTurn[] | null
   page: Page | null
+  needsYou?: RawNeedInterval[] | null
+  groupOwnerTurns?: GroupOwnerTurn[] | null
+  sessionAcks?: Record<string, number> | null
+  incremental?: boolean
 }
 
 function asObj(value: unknown): Record<string, unknown> | null {
@@ -561,13 +593,214 @@ function groups() {
   return sql<Member>(
     'orchestration.db',
     `
-    SELECT g.id gid,record->>'name' name,m.value->>'botId' bot,m.value->>'sessionId' sid,
+    SELECT g.id gid,record->>'name' name,
+           CASE WHEN record->>'$.folderWorkspaceId' IS NOT NULL AND record->>'$.folderWorkspaceId' != ''
+                THEN 'folder:'||(record->>'$.folderWorkspaceId') ELSE '' END workspace,
+           m.value->>'botId' bot,m.value->>'sessionId' sid,
            json_array_length(record,'$.remoteMembers') foreignCount,0 former
     FROM bot_groups g LEFT JOIN json_each(g.record,'$.members') m WHERE record->>'hostId'='local'
     UNION ALL
-    SELECT g.id,record->>'name',NULL,f.value,0,1 FROM bot_groups g,json_each(g.record,'$.formerSessionIds') f
+    SELECT g.id,record->>'name',
+           CASE WHEN record->>'$.folderWorkspaceId' IS NOT NULL AND record->>'$.folderWorkspaceId' != ''
+                THEN 'folder:'||(record->>'$.folderWorkspaceId') ELSE '' END,
+           NULL,f.value,0,1 FROM bot_groups g,json_each(g.record,'$.formerSessionIds') f
     WHERE record->>'hostId'='local'`
   )
+}
+
+export type NeedEventRow = {
+  uid: string
+  number: number
+  botId: string
+  chatId: string | null
+  status: string
+  snoozedUntil: number | null
+  createdAt: number
+  updatedAt: number
+  closedAt: number | null
+  evAt: number | null
+  evFrom: string | null
+  evTo: string | null
+}
+
+// Reconstruct exact needs_you intervals from items + status events without ever
+// reading item titles, descriptions or comments.
+export function buildNeedIntervals(
+  rows: readonly NeedEventRow[],
+  now: number,
+  cutoff: number
+): RawNeedInterval[] {
+  const byUid = new Map<
+    string,
+    {
+      meta: Pick<NeedEventRow, 'uid' | 'number' | 'botId' | 'chatId' | 'status' | 'snoozedUntil' | 'createdAt' | 'updatedAt' | 'closedAt'>
+      events: { at: number; from: string; to: string }[]
+    }
+  >()
+  for (const r of rows) {
+    if (typeof r.uid !== 'string' || !r.uid || typeof r.botId !== 'string' || !r.botId) continue
+    let entry = byUid.get(r.uid)
+    if (!entry) {
+      entry = {
+        meta: {
+          uid: r.uid,
+          number: Number.isSafeInteger(r.number) ? r.number : 0,
+          botId: r.botId,
+          chatId: typeof r.chatId === 'string' ? r.chatId : '',
+          status: typeof r.status === 'string' ? r.status : '',
+          snoozedUntil: typeof r.snoozedUntil === 'number' && Number.isSafeInteger(r.snoozedUntil) ? r.snoozedUntil : null,
+          createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
+          updatedAt: typeof r.updatedAt === 'number' ? r.updatedAt : 0,
+          closedAt: typeof r.closedAt === 'number' ? r.closedAt : null
+        },
+        events: []
+      }
+      byUid.set(r.uid, entry)
+    }
+    if (typeof r.evAt === 'number' && Number.isSafeInteger(r.evAt) && r.evAt > 0 && r.evAt <= now) {
+      entry.events.push({
+        at: r.evAt,
+        from: typeof r.evFrom === 'string' ? r.evFrom : '',
+        to: typeof r.evTo === 'string' ? r.evTo : ''
+      })
+    }
+  }
+  const out: RawNeedInterval[] = []
+  for (const { meta, events } of byUid.values()) {
+    events.sort((a, b) => a.at - b.at)
+    let openAt = 0
+    for (const ev of events) {
+      if (ev.to === 'needs_you') {
+        if (!openAt) openAt = ev.at
+      } else if (ev.from === 'needs_you') {
+        const start = openAt || (validTime(meta.createdAt, ev.at) ? meta.createdAt : 0)
+        if (start && ev.at > start && ev.at >= cutoff) {
+          out.push({
+            uid: meta.uid,
+            number: meta.number,
+            botId: meta.botId,
+            chatId: meta.chatId || '',
+            start,
+            end: ev.at
+          })
+        }
+        openAt = 0
+      }
+    }
+    if (meta.status === 'needs_you') {
+      const start =
+        openAt ||
+        (validTime(meta.updatedAt, now) ? meta.updatedAt : validTime(meta.createdAt, now) ? meta.createdAt : 0)
+      if (start) {
+        out.push({
+          uid: meta.uid,
+          number: meta.number,
+          botId: meta.botId,
+          chatId: meta.chatId || '',
+          start,
+          end: 0,
+          ...(meta.snoozedUntil && meta.snoozedUntil > now ? { snoozedUntil: meta.snoozedUntil } : {})
+        })
+      }
+    } else if (openAt) {
+      const end =
+        meta.closedAt && validTime(meta.closedAt, now) && meta.closedAt > openAt
+          ? meta.closedAt
+          : validTime(meta.updatedAt, now) && meta.updatedAt > openAt
+            ? meta.updatedAt
+            : 0
+      if (end && end >= cutoff) {
+        out.push({
+          uid: meta.uid,
+          number: meta.number,
+          botId: meta.botId,
+          chatId: meta.chatId || '',
+          start: openAt,
+          end
+        })
+      }
+    }
+  }
+  return out
+    .sort((a, b) => (a.end === 0 ? Infinity : a.end) - (b.end === 0 ? Infinity : b.end))
+    .slice(-400)
+}
+
+export async function readNeedsYou(baseRoot = root, now = Date.now()): Promise<RawNeedInterval[]> {
+  const cutoff = now - RETENTION
+  const rows = await querySqlite<NeedEventRow>(
+    join(baseRoot, 'bot-items.sqlite'),
+    `
+    WITH scoped AS MATERIALIZED (
+      SELECT uid, number, owner_bot_id botId, chat_id chatId, status, snoozed_until snoozedUntil,
+             created_at createdAt, updated_at updatedAt, closed_at closedAt
+      FROM items
+      WHERE status = 'needs_you' OR updated_at >= ? OR closed_at >= ?
+    )
+    SELECT s.uid, s.number, s.botId, s.chatId, s.status, s.snoozedUntil, s.createdAt, s.updatedAt, s.closedAt,
+           e.created_at evAt, e.data->>'$.from' evFrom, e.data->>'$.to' evTo
+    FROM scoped s
+    LEFT JOIN item_events e ON e.item_uid = s.uid AND e.kind = 'status'
+    ORDER BY s.uid, e.created_at ASC`,
+    [cutoff, cutoff]
+  )
+  return buildNeedIntervals(rows, now, cutoff)
+}
+
+export async function readGroupOwnerTurns(
+  baseRoot = root,
+  cutoff = Date.now() - UNREAD_WINDOW
+): Promise<GroupOwnerTurn[]> {
+  const rows = await querySqlite<{ gid: string; sid: string; at: number }>(
+    join(baseRoot, 'orchestration.db'),
+    `
+    WITH tail AS MATERIALIZED (
+      SELECT sequence, group_id, record FROM bot_group_messages ORDER BY sequence DESC LIMIT 1500
+    )
+    SELECT tail.group_id gid, t.value->>'$.sessionId' sid, tail.record->>'$.createdAt' at
+    FROM tail, json_each(tail.record, '$.turns') t
+    WHERE tail.record->>'$.author.kind' = 'owner'
+      AND (tail.record->>'$.createdAt') >= ?`,
+    [cutoff]
+  )
+  return rows.filter(
+    (r) =>
+      typeof r.gid === 'string' &&
+      typeof r.sid === 'string' &&
+      sidPattern.test(r.sid) &&
+      typeof r.at === 'number' &&
+      Number.isSafeInteger(r.at) &&
+      r.at > 0
+  )
+}
+
+export function parseSessionAcks(raw: unknown): Record<string, number> {
+  let obj = raw
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw)
+    } catch {
+      return {}
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {}
+  const out: Record<string, number> = {}
+  for (const [pane, at] of Object.entries(obj)) {
+    if (typeof at !== 'number' || !Number.isSafeInteger(at) || at <= 0) continue
+    const sid = sessionFromPane(pane)
+    if (!sid) continue
+    if (!out[sid] || at > out[sid]) out[sid] = at
+  }
+  return out
+}
+
+export async function readSessionAcks(baseRoot = root): Promise<Record<string, number>> {
+  const dbPath = join(baseRoot, await profileStatePath(baseRoot))
+  const rows = await querySqlite<{ ack: string | null }>(
+    dbPath,
+    "SELECT payload->>'$.acknowledgedAgentsByPaneKey' ack FROM profile_state_documents WHERE domain='ui'"
+  )
+  return rows.length ? parseSessionAcks(rows[0].ack) : {}
 }
 export type TurnBinding = {
   parent: string
@@ -640,7 +873,9 @@ export function buildTurnsQuery(
       SELECT DISTINCT sid,epoch FROM top_turns
     ),
     sub_agg AS MATERIALIZED (
-      SELECT a.session_id,a.epoch,a.item_id,a.dispatch_fence,max(a.submitted_at) submitted
+      SELECT a.session_id,a.epoch,a.item_id,a.dispatch_fence,
+        max(a.submitted_at) submitted,
+        max(a.admitted_personal) personal
       FROM sessions s
       CROSS JOIN journal_submission_attempts a ON a.session_id=s.sid AND a.epoch=s.epoch
       WHERE a.dispatch_state='accepted' AND a.item_id IS NOT NULL AND a.dispatch_fence IS NOT NULL
@@ -655,7 +890,7 @@ export function buildTurnsQuery(
       GROUP BY st.session_id,st.epoch,st.turn_item_id
     )
     SELECT ${outerColumns},t.sid,t.start,t.uid,t.requested,t.current,t.activity,
-      sa.submitted,
+      sa.submitted,sa.personal,
       CASE WHEN t.phase='running' THEN
         (SELECT q.kind FROM journal_items q INDEXED BY journal_items_status_pending
           WHERE q.session_id=t.sid AND q.epoch=t.epoch AND q.turn_item_id=t.item_id
@@ -802,6 +1037,7 @@ const outsideSeen = new Map<string, Set<string>>()
 const peerBindings = new Map<string, Binding[]>()
 const checkedBindings = new Map<string, { at: number; signature: string }>()
 export const dispatchFile = join(root, 'orchestration.db')
+export const itemsFile = join(root, 'bot-items.sqlite')
 const selector = (host: string) =>
   host === 'local' ? 'local' : /^runtime:[a-f0-9-]{36}$/i.test(host) ? host.slice(8) : ''
 function metadata<T>(host: string, project: (raw: unknown) => T, flags: string[]) {
@@ -951,24 +1187,50 @@ export function localReader() {
     // Always include unfinished turns. Replay the last minute on incremental reads,
     // periodically recheck older corrections, and reconcile all on wake or startup.
     const all = refresh || now - full >= 300_000 || now - lastRead > 60_000 || now < lastRead
-    const history = names ? await optional(turns(names, all ? 0 : lastRead - 60_000)) : null
+    const [history, needsYou, groupOwnerTurns, sessionAcks] = await Promise.all([
+      names ? optional(turns(names, all ? 0 : lastRead - 60_000)) : Promise.resolve(null),
+      optional(readNeedsYou(root, now)),
+      optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
+      optional(readSessionAcks(root))
+    ])
     if (history) {
       lastRead = now
       if (all) full = now
     }
-    return { roster: names, members, turns: history, page: null }
+    return {
+      roster: names,
+      members,
+      turns: history,
+      page: null,
+      needsYou,
+      groupOwnerTurns,
+      sessionAcks,
+      incremental: !all
+    }
   }
 }
 
 export async function collect(): Promise<Inputs> {
+  const now = Date.now()
   const list = optional(roster())
-  const [bots, members, history, snapshot] = await Promise.all([
+  const [bots, members, history, snapshot, needsYou, groupOwnerTurns, sessionAcks] = await Promise.all([
     list,
     optional(groups()),
     list.then((b) => (b ? optional(turns(b)) : null)),
-    optional(page())
+    optional(page()),
+    optional(readNeedsYou(root, now)),
+    optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
+    optional(readSessionAcks(root))
   ])
-  return { roster: bots, members, turns: history, page: snapshot }
+  return {
+    roster: bots,
+    members,
+    turns: history,
+    page: snapshot,
+    needsYou,
+    groupOwnerTurns,
+    sessionAcks
+  }
 }
 export const key = (host: string, id: string) => host + '/' + id
 const sidPattern = /^(?:bot-group-member-)?[0-9a-f-]{36}$/i
@@ -1017,7 +1279,18 @@ export function assemble(input: Inputs, now: number): Sample {
     const id = local(m.gid)
     let group = groups.find((g) => g.id === id)
     if (!group) {
-      group = { id, name: m.name, host: 'local', members: [], complete: !!roster && !m.foreignCount }
+      const workspace =
+        typeof m.workspace === 'string' && /^folder:[a-f0-9-]{36}$/i.test(m.workspace)
+          ? m.workspace
+          : undefined
+      group = {
+        id,
+        name: m.name,
+        host: 'local',
+        ...(workspace ? { workspace } : {}),
+        members: [],
+        complete: !!roster && !m.foreignCount
+      }
       groups.push(group)
     }
     if (!m.sid) continue

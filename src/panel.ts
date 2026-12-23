@@ -1,19 +1,30 @@
 import type { PluginPanelEvents } from 'orca'
 import {
+  activeNeeds,
   activity,
   describe,
   empty,
   hostName,
+  ignoredActiveNeeds,
+  isNeedActive,
   LOCAL_TTL,
   midnightBJ,
+  needDuration,
+  scopedNeeds,
+  scopedUnreadReplies,
   total,
+  UNREAD_WINDOW,
   type Book,
+  type NeedFilter,
+  type NeedRecord,
   type Row,
-  type Span
+  type Span,
+  type UnreadReply
 } from './model.ts'
 
 import {
   layout,
+  layoutNeeds,
   cap,
   contours,
   fitPiece,
@@ -27,6 +38,7 @@ import {
   rolling,
   timeAt,
   probeTime,
+  type NeedSegment,
   type Period,
   type RecordPart
 } from './timeline.ts'
@@ -98,7 +110,14 @@ const chart = $('chart'),
 let visibleRows: Row[] = []
 let previousScope = ''
 let reviewing = false
+let viewingNeeds = false
 let partialRecords: { row: Row; part: RecordPart }[] = []
+let currentScopeFilter: NeedFilter = {}
+let currentScopedNeeds: NeedRecord[] = []
+let currentActiveNeeds: NeedRecord[] = []
+let currentIgnoredActiveNeeds: NeedRecord[] = []
+let currentUnreadReplies: UnreadReply[] = []
+let byNeedKey = new Map<string, NeedSegment>()
 function review() {
   const entries = partialRecords.slice(0, limit)
   const left = partialRecords.length - entries.length
@@ -129,10 +148,98 @@ function openDrawer(title: string) {
 }
 $('incomplete').onclick = () => {
   dismiss()
+  viewingNeeds = false
   reviewing = true
   limit = 60
   review()
   openDrawer('记录不完整')
+}
+function botName(id: string) {
+  return book.bots.find((b) => b.id === id)?.name || '未知 Bot'
+}
+function waitAge(ms: number) {
+  const sec = Math.max(0, Math.floor(ms / 1000))
+  if (sec < 60) return '<1m'
+  const min = Math.floor(sec / 60)
+  if (min < 60) return min + 'm'
+  const h = Math.floor(min / 60)
+  const remM = min % 60
+  if (h < 24) return remM ? h + 'h ' + remM + 'm' : h + 'h'
+  const d = Math.floor(h / 24)
+  const remH = h % 24
+  return remH ? d + 'd ' + remH + 'h' : d + 'd'
+}
+function jumpAttrsForNeed(n: NeedRecord) {
+  const g = n.group && n.group !== '?' ? book.groups.find((x) => x.id === n.group) : undefined
+  if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}"`
+  return `data-jump-kind="chat" data-jump-bot="${esc(n.bot)}" data-jump-chat="${esc(n.chatId)}"`
+}
+function jumpAttrsForReply(r: UnreadReply) {
+  const g = r.group && r.group !== '?' ? book.groups.find((x) => x.id === r.group) : undefined
+  const dismissAttrs = `data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}"`
+  if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}" ${dismissAttrs}`
+  return `data-jump-kind="chat" data-jump-bot="${esc(r.bot)}" data-jump-chat="${esc(r.sid)}" ${dismissAttrs}`
+}
+function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
+  const groupTag = n.group && n.group !== '?' ? tag(n.group) : ''
+  const waited = mode === 'history' ? duration(Math.max(0, (n.end || now) - n.start)) : waitAge(now - n.start)
+  const meta =
+    mode === 'history'
+      ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : '等待中') + ' · ' + waited
+      : '已等 ' + waited + ' · 始于 ' + tipClock(n.start)
+  const num = n.number > 0 ? `<span class="pop-num mono">#${n.number}</span>` : ''
+  const actionBtn =
+    mode === 'ignored'
+      ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">恢复</button>`
+      : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">忽略</button>`
+  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}</div><div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
+}
+function renderNeedsDrawer() {
+  const todayStart = midnightBJ(now)
+  const todayTotal = needDuration(currentScopedNeeds, todayStart, now, now)
+  const active = currentActiveNeeds
+    .slice()
+    .sort((a, b) => a.start - b.start || a.number - b.number)
+  const ignored = currentIgnoredActiveNeeds
+    .slice()
+    .sort((a, b) => a.start - b.start || a.number - b.number)
+  const recent = currentScopedNeeds
+    .filter((n) => n.end > 0 && n.end >= now - 86400_000)
+    .sort((a, b) => b.end - a.end)
+    .slice(0, 30)
+  const html = `
+    <div class="stats">
+      <div><small>当前等我确认</small><time>${active.length} 条</time></div>
+      <div><small>今日等待总计</small><time>${duration(todayTotal)}</time></div>
+    </div>
+    <p class="sub">仅统计本机确认事项（去重并发、不计入 Bot 工时），不含事项正文内容。</p>
+    <div class="drawer-section-head"><h3>当前等待中 <small>· ${active.length} 条</small></h3></div>
+    <div class="drawer-list">${active.length ? active.map((n) => needRowHtml(n, 'active')).join('') : '<div class="empty">当前没有待你确认的事项</div>'}</div>
+    ${
+      ignored.length
+        ? `<div class="drawer-section-head"><h3>已忽略 <small>· ${ignored.length} 条</small></h3>${
+            ignored.length > 1
+              ? '<button type="button" class="pop-link" data-restore-all-needs="1">全部恢复</button>'
+              : ''
+          }</div><div class="drawer-list">${ignored.map((n) => needRowHtml(n, 'ignored')).join('')}</div>`
+        : ''
+    }
+    ${
+      recent.length
+        ? `<div class="drawer-section-head"><h3>近 24h 已处理 <small>· ${recent.length} 条</small></h3></div><div class="drawer-list">${recent
+            .map((n) => needRowHtml(n, 'history'))
+            .join('')}</div>`
+        : ''
+    }`
+  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+}
+function openNeedsDrawer() {
+  dismiss()
+  reviewing = false
+  selected = ''
+  viewingNeeds = true
+  renderNeedsDrawer()
+  openDrawer('等我确认')
 }
 function source(g: string) {
   if (!g) return '单独会话'
@@ -201,8 +308,12 @@ function detail(r: Row) {
     ...r.pauses.map((p) => ({ ...p, result: p.result === 'blocked' ? 'paused' : 'awaiting' }))
   ].sort((a, b) => b.until - a.until)
   const remaining = records.length - limit
+  const jumpBtn =
+    r.bot.host === 'local'
+      ? `<button type="button" class="jump-bot-btn" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">打开窗口 ↗</button>`
+      : ''
   $('detail').innerHTML = `
-    <div class="summary">${identity(r)}${status(r)}</div>
+    <div class="summary">${identity(r)}${status(r)}${jumpBtn}</div>
     <div class="caps"><small>所属群组</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? '无已知群组' : '成员名册未同步') + '</small>'}</div>
     <div class="stats"><div><small>今日时长</small><time>${duration(r.today)}</time></div><div><small>进行中</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
     <p class="sub">${focus} · 并发不重复计时</p>${notes}${outside}
@@ -346,6 +457,7 @@ function render() {
     chart.matches(':hover') ||
     chart.contains(document.activeElement) ||
     pinned ||
+    !!interactiveMode ||
     !!hotMember ||
     viewport.scrollTop > 0 ||
     (zoom > 1 && !!centeredView && Math.abs(centeredView.focus - 0.5) > 0.001)
@@ -356,6 +468,38 @@ function render() {
   previousScope = scopeKey
   visibleRows = shown
   const origin = scope?.host || host.value
+  currentScopeFilter = {
+    host: origin || undefined,
+    group: group.value || undefined,
+    botIds: q ? new Set(items.map((r) => r.bot.id)) : undefined
+  }
+  currentScopedNeeds = scopedNeeds(book, ignoredNeeds, now, currentScopeFilter)
+  currentActiveNeeds = activeNeeds(book, ignoredNeeds, now, currentScopeFilter)
+  currentIgnoredActiveNeeds = ignoredActiveNeeds(book, ignoredNeeds, now, currentScopeFilter)
+  currentUnreadReplies = scopedUnreadReplies(book, dismissedReplies, currentScopeFilter)
+  const localScope = !origin || origin === 'local'
+  const needsPill = $<HTMLButtonElement>('needsPill')
+  const showNeedsPill = localScope && (currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
+  needsPill.hidden = !showNeedsPill
+  if (showNeedsPill) {
+    const activeCount = currentActiveNeeds.length
+    const ignoredCount = currentIgnoredActiveNeeds.length
+    needsPill.classList.toggle('muted', activeCount === 0)
+    needsPill.textContent =
+      activeCount > 0 ? '等我确认 ' + activeCount : '等我确认 0（忽略 ' + ignoredCount + '）'
+    needsPill.title =
+      '当前等我确认 ' + activeCount + ' 条' + (ignoredCount ? ' · 已忽略 ' + ignoredCount + ' 条' : '')
+  }
+  const unreadPill = $<HTMLButtonElement>('unreadPill')
+  const showUnreadPill = localScope && currentUnreadReplies.length > 0
+  unreadPill.hidden = !showUnreadPill
+  if (showUnreadPill) {
+    unreadPill.textContent = '已答复待看 ' + currentUnreadReplies.length
+    unreadPill.title = '你发消息后 Bot 已完成回复且尚未查阅的会话'
+  }
+  const toggleNeedsBtn = $<HTMLButtonElement>('toggleNeeds')
+  toggleNeedsBtn.hidden = !localScope || !(book.needsYou?.length ?? 0)
+  toggleNeedsBtn.setAttribute('aria-checked', String(showNeedsYou))
   const summary = activity(book, items, now, {
     host: origin,
     pending: book.peerPending,
@@ -430,6 +574,25 @@ function render() {
       )
   }
   draw(shown)
+  if (tipCloseTimer === 0) {
+    if (interactiveMode === 'needs-pill') {
+      if (currentActiveNeeds.length || currentIgnoredActiveNeeds.length) showNeedsPillTip(pinned, true)
+      else dismiss()
+    } else if (interactiveMode === 'unread-pill') {
+      if (currentUnreadReplies.length) showUnreadPillTip(pinned, true)
+      else dismiss()
+    } else if (interactiveMode === 'needs-seg') {
+      const btn = Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
+        (b) => b.dataset.nyKey === activeNeedSegKey
+      )
+      if (btn) showNeedSegmentTip(btn, pinned, true)
+      else dismiss()
+    }
+  }
+  if (viewingNeeds) {
+    if (drawer.open) renderNeedsDrawer()
+    return
+  }
   if (reviewing) return
   const current = book.bots.find((b) => b.id === selected)
   if (current) detail(describe(book, current, group.value, now))
@@ -495,12 +658,166 @@ merge.onclick = () => {
     .then(() => orca.storage.set(preference, next))
     .catch(() => toast('本次已切换，偏好未能保存'))
 }
+const showNeedsPreference = 'panel.showNeedsYou'
+const ignoredNeedsPreference = 'panel.ignoredNeedsYou'
+const dismissedRepliesPreference = 'panel.dismissedReplies'
+let showNeedsYou = true
+let ignoredNeeds = new Set<string>()
+let dismissedReplies: Record<string, number> = {}
+let showNeedsRevision = 0,
+  ignoredRevision = 0,
+  dismissedRevision = 0
+let showNeedsWrites = Promise.resolve(),
+  ignoredWrites = Promise.resolve(),
+  dismissedWrites = Promise.resolve()
+const toggleNeeds = $('toggleNeeds')
+function applyShowNeeds(value: boolean) {
+  showNeedsYou = value
+  toggleNeeds.setAttribute('aria-checked', String(value))
+  dismiss()
+  render()
+}
+toggleNeeds.onclick = () => {
+  const next = !showNeedsYou
+  showNeedsRevision++
+  applyShowNeeds(next)
+  if (!orca.storage) return
+  showNeedsWrites = showNeedsWrites
+    .then(() => orca.storage.set(showNeedsPreference, next))
+    .catch(() => {
+      showNeedsRevision++
+      toast('本次已切换，偏好未能保存')
+    })
+}
+function normalizeIgnored(raw: unknown): Set<string> {
+  if (!Array.isArray(raw)) return new Set()
+  const out = new Set<string>()
+  for (const item of raw) {
+    if (typeof item === 'string' && item && item.length <= 80) out.add(item)
+    if (out.size >= 200) break
+  }
+  return out
+}
+function normalizeDismissed(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const cutoff = Date.now() - UNREAD_WINDOW
+  const out: Record<string, number> = {}
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(
+      ([k, v]) =>
+        typeof k === 'string' &&
+        k.length > 0 &&
+        k.length <= 160 &&
+        typeof v === 'number' &&
+        Number.isSafeInteger(v) &&
+        v >= cutoff
+    )
+    .sort((a, b) => (b[1] as number) - (a[1] as number))
+    .slice(0, 100)
+  for (const [k, v] of entries) out[k] = v as number
+  return out
+}
+function saveIgnoredNeeds() {
+  if (!orca.storage) return
+  const payload = [...ignoredNeeds].slice(-200)
+  ignoredWrites = ignoredWrites
+    .then(() => orca.storage.set(ignoredNeedsPreference, payload))
+    .catch(() => {
+      ignoredRevision++
+      toast('忽略设置未能保存')
+    })
+}
+function ignoreNeed(uid: string) {
+  if (!uid || ignoredNeeds.has(uid)) return
+  ignoredRevision++
+  ignoredNeeds.add(uid)
+  saveIgnoredNeeds()
+  render()
+  toast('已忽略该条，可在「等我确认」抽屉随时恢复')
+}
+function restoreNeed(uid: string) {
+  if (!ignoredNeeds.delete(uid)) return
+  ignoredRevision++
+  saveIgnoredNeeds()
+  render()
+}
+function restoreAllNeeds() {
+  if (!ignoredNeeds.size) return
+  ignoredRevision++
+  ignoredNeeds.clear()
+  saveIgnoredNeeds()
+  render()
+  toast('已恢复全部忽略事项')
+}
+function saveDismissedReplies() {
+  dismissedReplies = normalizeDismissed(dismissedReplies)
+  if (!orca.storage) return
+  const payload = { ...dismissedReplies }
+  dismissedWrites = dismissedWrites
+    .then(() => orca.storage.set(dismissedRepliesPreference, payload))
+    .catch(() => {
+      dismissedRevision++
+      toast('已读状态未能保存')
+    })
+}
+function dismissReply(key: string, end: number) {
+  if (!key || !Number.isSafeInteger(end) || end <= 0) return
+  if ((dismissedReplies[key] ?? 0) >= end) return
+  dismissedRevision++
+  dismissedReplies[key] = end
+  saveDismissedReplies()
+  render()
+}
+function dismissAllReplies() {
+  if (!currentUnreadReplies.length) return
+  dismissedRevision++
+  for (const r of currentUnreadReplies) dismissedReplies[r.key] = Math.max(dismissedReplies[r.key] ?? 0, r.end)
+  saveDismissedReplies()
+  dismiss()
+  render()
+}
+async function jumpTo(req: {
+  kind: 'bot' | 'group' | 'chat'
+  botId?: string
+  groupId?: string
+  chatId?: string
+}) {
+  try {
+    const res = await orca.plugin.request('attendance.jump', req)
+    if (res?.ok) {
+      dismiss()
+      return
+    }
+    if (res?.reason === 'permission') toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
+    else if (res?.reason === 'remote') toast('暂仅支持跳转本机窗口')
+    else toast('未找到可打开的对应窗口')
+  } catch {
+    toast('窗口跳转失败，请确认插件权限已授权')
+  }
+}
 const tip = $('tip'),
   allParts = $('allParts')
 let choices: string[] = []
 let hotMember: HTMLButtonElement | undefined
 let hot = '',
   pinned = false
+let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' = ''
+let activeNeedSegKey = ''
+let tipCloseTimer = 0
+function cancelDismiss() {
+  if (tipCloseTimer) {
+    clearTimeout(tipCloseTimer)
+    tipCloseTimer = 0
+  }
+}
+function scheduleDismiss() {
+  cancelDismiss()
+  if (pinned || !interactiveMode) return
+  tipCloseTimer = window.setTimeout(() => {
+    tipCloseTimer = 0
+    if (!pinned) dismiss()
+  }, 220)
+}
 type PieceInfo = { part: RecordPart; start: number; end: number }
 type TargetInfo = PieceInfo & { name: string; host: string; cluster?: PieceInfo[] }
 let byKey = new Map<string, TargetInfo>()
@@ -565,13 +882,133 @@ function clearMember() {
   tip.classList.remove('member-card')
 }
 function dismiss() {
+  cancelDismiss()
   clearMember()
+  interactiveMode = ''
+  activeNeedSegKey = ''
   overGap = false
   choices = []
   hot = ''
   pinned = false
+  tip.classList.remove('interactive', 'pinned')
   tip.hidden = true
   chart.querySelector('.picked')?.classList.remove('picked')
+}
+function placePopover(rect: DOMRect) {
+  tip.style.left = '0px'
+  tip.style.top = '0px'
+  const width = tip.offsetWidth,
+    height = tip.offsetHeight
+  const left = Math.max(6, Math.min(innerWidth - width - 6, rect.left + rect.width / 2 - width / 2))
+  const fitsBelow = rect.bottom + height + 10 <= innerHeight
+  const top = fitsBelow ? rect.bottom + 6 : Math.max(6, rect.top - height - 6)
+  tip.style.left = left + 'px'
+  tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, top)) + 'px'
+}
+function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
+  const box = $('tipText')
+  if (box.innerHTML !== html) {
+    const prevScroll = box.querySelector('.pop-list')?.scrollTop ?? 0
+    box.innerHTML = html
+    const nextList = box.querySelector('.pop-list')
+    if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll
+  }
+  tip.classList.add('interactive')
+  tip.classList.toggle('pinned', pinned)
+  tip.hidden = false
+  if (!fromTick && anchor) placePopover(anchor)
+}
+function showNeedsPillTip(pin = false, fromTick = false) {
+  if (drawer.open || upgrade.open) return dismiss()
+  if (!fromTick) cancelDismiss()
+  clearMember()
+  clearProbe()
+  chart.querySelector('.picked')?.classList.remove('picked')
+  hot = ''
+  activeNeedSegKey = ''
+  interactiveMode = 'needs-pill'
+  pinned = pin
+  allParts.hidden = true
+  const active = currentActiveNeeds
+    .slice()
+    .sort((a, b) => a.start - b.start || a.number - b.number)
+  const ignoredCount = currentIgnoredActiveNeeds.length
+  const rows = active.slice(0, 8).map((n) => needRowHtml(n, 'active')).join('')
+  const moreNote = active.length > 8 ? `<div class="pop-sub">其余 ${active.length - 8} 条请打开完整抽屉查看</div>` : ''
+  const html = `
+    <div class="pop-head"><strong>等我确认 · 当前 ${active.length} 条</strong><span class="pop-num">${ignoredCount ? '已忽略 ' + ignoredCount : ''}</span></div>
+    <div class="pop-list">${rows || '<div class="pop-sub">当前无未忽略的等待事项</div>'}</div>
+    ${moreNote}
+    <div class="pop-foot"><span>忽略后立即从时间轨移除</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '查看详情 ›'}</button></div>`
+  setInteractiveHtml(html, fromTick, $('needsPill').getBoundingClientRect())
+}
+function showUnreadPillTip(pin = false, fromTick = false) {
+  if (drawer.open || upgrade.open) return dismiss()
+  if (!fromTick) cancelDismiss()
+  clearMember()
+  clearProbe()
+  chart.querySelector('.picked')?.classList.remove('picked')
+  hot = ''
+  activeNeedSegKey = ''
+  interactiveMode = 'unread-pill'
+  pinned = pin
+  allParts.hidden = true
+  const list = currentUnreadReplies.slice(0, 10)
+  const rows = list
+    .map((r) => {
+      const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
+      const meta = '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
+      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div><div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
+    })
+    .join('')
+  const html = `
+    <div class="pop-head"><strong>已答复待看 · ${currentUnreadReplies.length} 条</strong></div>
+    <div class="pop-sub">仅展示你发消息后 Bot 已回复且尚未查阅的会话</div>
+    <div class="pop-list">${rows}</div>
+    ${
+      currentUnreadReplies.length > 1
+        ? '<div class="pop-foot"><span>切入对应窗口后自动清除</span><button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button></div>'
+        : '<div class="pop-foot"><span>点击跳转直达对应窗口并标为已读</span></div>'
+    }`
+  setInteractiveHtml(html, fromTick, $('unreadPill').getBoundingClientRect())
+}
+function showNeedSegmentTip(button: HTMLButtonElement, pin = false, fromTick = false) {
+  const key = button.dataset.nyKey || ''
+  const seg = byNeedKey.get(key)
+  if (!seg || drawer.open || upgrade.open) return dismiss()
+  if (!fromTick) cancelDismiss()
+  clearMember()
+  chart.querySelector('.picked')?.classList.remove('picked')
+  button.classList.add('picked')
+  hot = ''
+  interactiveMode = 'needs-seg'
+  activeNeedSegKey = key
+  pinned = pin
+  allParts.hidden = true
+  const ongoing = seg.records.some((r) => isNeedActive(r, now))
+  const rangeStr = tipClock(seg.a) + ' → ' + (ongoing ? '截至 ' : '') + tipClock(seg.b)
+  const durStr = duration(seg.b - seg.a)
+  if (fromTick && !tip.hidden) {
+    const durEl = tip.querySelector<HTMLElement>('.ny-seg-dur')
+    const rangeEl = tip.querySelector<HTMLElement>('.ny-seg-range')
+    if (durEl && rangeEl && durEl.dataset.segKey === key) {
+      if (durEl.textContent !== durStr) durEl.textContent = durStr
+      if (rangeEl.textContent !== rangeStr) rangeEl.textContent = rangeStr
+      return
+    }
+  }
+  const rows = seg.records
+    .slice(0, 6)
+    .map((n) => needRowHtml(n, isNeedActive(n, now) ? 'active' : 'history'))
+    .join('')
+  const ignoredCount = currentIgnoredActiveNeeds.length
+  const html = `
+    <div class="pop-head"><strong>等我确认时段 · ${seg.records.length} 条</strong><span class="pop-num mono ny-seg-dur" data-seg-key="${esc(key)}">${durStr}</span></div>
+    <div class="pop-sub mono ny-seg-range">${esc(rangeStr)}</div>
+    <div class="pop-list">${rows}</div>
+    ${seg.records.length > 6 ? `<div class="pop-sub">其余 ${seg.records.length - 6} 条请打开详情抽屉查看</div>` : ''}
+    <div class="pop-foot"><span>不计入 Bot 工作时长</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '查看详情 ›'}</button></div>`
+  setInteractiveHtml(html, fromTick, button.getBoundingClientRect())
 }
 function tipRow({ part, start, end }: PieceInfo, label: string, current = false) {
   const length = part.pause
@@ -680,7 +1117,11 @@ function showMemberCard(button: HTMLButtonElement) {
   tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
 }
 function showTip(button: HTMLElement) {
+  cancelDismiss()
   clearMember()
+  interactiveMode = ''
+  activeNeedSegKey = ''
+  tip.classList.remove('interactive')
   const key = button.dataset.key || ''
   const data = byKey.get(key)
   if (!data) return dismiss()
@@ -875,6 +1316,7 @@ function draw(rows: Row[]) {
     current +
     '</div></div>'
   byKey = new Map()
+  byNeedKey = new Map()
   if (!reviewing)
     partialRecords = rows
       .flatMap((row) => incomplete(row, period).map((part) => ({ row, part })))
@@ -884,14 +1326,75 @@ function draw(rows: Row[]) {
   reviewButton.setAttribute('aria-label', '查看 ' + partialRecords.length + ' 条不完整记录')
   reviewButton.disabled = !partialRecords.length
   const barHeight = vw < 450 ? 15 : 16
+  const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
+  const needSegments =
+    showNeedsYou && localScope
+      ? layoutNeeds(
+          currentScopedNeeds,
+          period,
+          dataWidth,
+          now,
+          rolling(range) ? window.devicePixelRatio : 0,
+          paintLimit
+        )
+      : []
+  const showNeedsTrack =
+    showNeedsYou &&
+    localScope &&
+    (needSegments.length > 0 || currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
   // A fixed track per member, independent of task count, concurrency and zoom.
   const available =
     innerHeight - viewport.getBoundingClientRect().top - document.querySelector('footer')!.offsetHeight - 62
   const height = Math.max(
     25,
-    Math.min(vw < 450 ? 31 : vw < 850 ? 34 : 36, Math.floor(available / Math.max(1, rows.length)))
+    Math.min(
+      vw < 450 ? 31 : vw < 850 ? 34 : 36,
+      Math.floor(available / Math.max(1, rows.length + (showNeedsTrack ? 1 : 0)))
+    )
   )
   const center = (height - barHeight) / 2
+  let needsTrack = ''
+  if (showNeedsTrack) {
+    const nyPos = (seg: NeedSegment) => {
+      const ry = cap(seg.w).y
+      const corners = (l: number, r: number) => [l, r, r, l].map((v) => v + 'px').join(' ')
+      return (
+        'left:' +
+        seg.x +
+        'px;width:' +
+        seg.w +
+        'px;top:' +
+        center +
+        'px;height:' +
+        barHeight +
+        'px;border-radius:' +
+        corners(seg.startRadius, seg.endRadius) +
+        ' / ' +
+        corners(seg.startRadius ? ry : 0, seg.endRadius ? ry : 0)
+      )
+    }
+    const nyBars = needSegments
+      .map((seg) => `<i aria-hidden="true" class="ny-seg lvl-${seg.level}" style="${nyPos(seg)}"></i>`)
+      .join('')
+    const nyTargets = needSegments
+      .map((seg) => {
+        byNeedKey.set(seg.key, seg)
+        const labelText = `等我确认 · ${seg.records.length} 条 · ${tipClock(seg.a)} → ${tipClock(seg.b)}`
+        return `<button type="button" class="ny-target" data-ny-key="${esc(seg.key)}" style="${nyPos(seg)}" aria-label="${esc(labelText)}"></button>`
+      })
+      .join('')
+    const activeCount = currentActiveNeeds.length
+    const badge = activeCount ? `<em class="ny-badge mono">${activeCount}</em>` : ''
+    const rowLabel =
+      '等我确认 · 当前 ' +
+      activeCount +
+      ' 条' +
+      (currentIgnoredActiveNeeds.length ? ' · 已忽略 ' + currentIgnoredActiveNeeds.length + ' 条' : '')
+    needsTrack =
+      `<div class="track needs-you-track" data-kind="needs-you" style="height:${height}px">` +
+      `<div class="member ny-member"><button type="button" id="nyRowBtn" class="ny-row-btn${activeCount ? ' has-active' : ''}" aria-label="${esc(rowLabel)}"><b class="ny-dot"></b><span>等我确认</span>${badge}</button></div>` +
+      `<div class="rail">${grid}${nyBars}${nyTargets}${current}</div></div>`
+  }
   const body = rows
     .map((r) => {
       const { items, targets, gridOrigin } = layout(
@@ -1038,10 +1541,12 @@ function draw(rows: Row[]) {
     })
     .join('')
   const focus = document.activeElement as HTMLElement | null
-  const activeKey = chart.contains(focus) ? focus?.dataset.key || focus?.dataset.bot : ''
+  const activeKey = chart.contains(focus)
+    ? focus?.dataset.key || focus?.dataset.bot || focus?.dataset.nyKey
+    : ''
   // Preserve hit targets and keyboard focus across second-by-second updates.
   const next = document.createElement('template')
-  next.innerHTML = header + body
+  next.innerHTML = header + needsTrack + body
   function patch(parent: Element, frag: Element | DocumentFragment) {
     const fresh = Array.from(frag.children)
     while (parent.children.length > fresh.length) parent.lastElementChild?.remove()
@@ -1050,7 +1555,9 @@ function draw(rows: Row[]) {
       if (!old) parent.append(node)
       else if (
         old.tagName !== node.tagName ||
+        old.getAttribute('data-kind') !== node.getAttribute('data-kind') ||
         old.getAttribute('data-key') !== node.getAttribute('data-key') ||
+        old.getAttribute('data-ny-key') !== node.getAttribute('data-ny-key') ||
         old.getAttribute('data-bot') !== node.getAttribute('data-bot')
       )
         old.replaceWith(node)
@@ -1069,7 +1576,7 @@ function draw(rows: Row[]) {
   updateProbe()
   if (activeKey && !chart.contains(document.activeElement))
     Array.from(chart.querySelectorAll('button'))
-      .find((b) => (b.dataset.key || b.dataset.bot) === activeKey)
+      .find((b) => (b.dataset.key || b.dataset.bot || b.dataset.nyKey) === activeKey)
       ?.focus({ preventScroll: true })
   if (hotMember) showMemberCard(hotMember)
   else if (hot) {
@@ -1081,6 +1588,9 @@ function draw(rows: Row[]) {
 function memberButton(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('button.member')
 }
+function needSegment(e: Event) {
+  return (e.target as Element).closest<HTMLButtonElement>('.ny-target')
+}
 function segment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.target')
 }
@@ -1090,7 +1600,7 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
   overGap = false
   const target = e.target as Element
   const direct = segment(e)
-  const rail = target.closest<HTMLElement>('.track:not(.scale) .rail')
+  const rail = target.closest<HTMLElement>('.track:not(.scale):not(.needs-you-track) .rail')
   if (!rail || (e.type === 'click' && e.detail === 0)) return direct
   if (rolling(range)) {
     const bounds = rail.getBoundingClientRect()
@@ -1136,6 +1646,12 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
 }
 function hover(e: PointerEvent) {
   if (pinned || e.pointerType !== 'mouse') return
+  const ny = needSegment(e)
+  if (ny) {
+    cancelDismiss()
+    if (interactiveMode !== 'needs-seg' || activeNeedSegKey !== ny.dataset.nyKey) showNeedSegmentTip(ny)
+    return
+  }
   const member = memberButton(e)
   if (member) {
     if (hotMember !== member) showMemberCard(member)
@@ -1153,16 +1669,99 @@ function hover(e: PointerEvent) {
       old.some((k, i) => choices[i] !== k))
   )
     showTip(b)
+  else if (!b && interactiveMode === 'needs-seg') scheduleDismiss()
   else if (!b && hot && !segmentFocused()) dismiss()
 }
 const segmentFocused = () => document.activeElement?.matches('.target:focus-visible')
 chart.addEventListener('pointerover', hover)
 chart.addEventListener('pointermove', hover)
 chart.addEventListener('pointerleave', () => {
-  if (!pinned && (hotMember || !segmentFocused())) dismiss()
+  if (pinned) return
+  if (interactiveMode === 'needs-seg') {
+    scheduleDismiss()
+    return
+  }
+  if (hotMember || !segmentFocused()) dismiss()
 })
+tip.addEventListener('pointerenter', cancelDismiss)
+tip.addEventListener('pointerleave', () => {
+  if (!pinned && interactiveMode) scheduleDismiss()
+})
+const needsPillEl = $<HTMLButtonElement>('needsPill')
+const unreadPillEl = $<HTMLButtonElement>('unreadPill')
+needsPillEl.addEventListener('pointerenter', (e) => {
+  if (e.pointerType !== 'mouse' || pinned) return
+  showNeedsPillTip(false)
+})
+needsPillEl.addEventListener('pointerleave', () => {
+  if (!pinned && interactiveMode === 'needs-pill') scheduleDismiss()
+})
+needsPillEl.onclick = () => {
+  if (pinned && interactiveMode === 'needs-pill') dismiss()
+  else showNeedsPillTip(true)
+}
+unreadPillEl.addEventListener('pointerenter', (e) => {
+  if (e.pointerType !== 'mouse' || pinned) return
+  showUnreadPillTip(false)
+})
+unreadPillEl.addEventListener('pointerleave', () => {
+  if (!pinned && interactiveMode === 'unread-pill') scheduleDismiss()
+})
+unreadPillEl.onclick = () => {
+  if (pinned && interactiveMode === 'unread-pill') dismiss()
+  else showUnreadPillTip(true)
+}
+function handleInteractiveAction(e: Event) {
+  const el = (e.target as Element).closest<HTMLElement>(
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer]'
+  )
+  if (!el) return false
+  if (el.dataset.openNeedsDrawer) {
+    openNeedsDrawer()
+    return true
+  }
+  if (el.dataset.restoreAllNeeds) {
+    restoreAllNeeds()
+    return true
+  }
+  if (el.dataset.restoreNeed) {
+    restoreNeed(el.dataset.restoreNeed)
+    return true
+  }
+  if (el.dataset.ignoreNeed) {
+    ignoreNeed(el.dataset.ignoreNeed)
+    return true
+  }
+  if (el.dataset.dismissAllReplies) {
+    dismissAllReplies()
+    return true
+  }
+  if (el.dataset.jumpKind) {
+    const kind = el.dataset.jumpKind as 'bot' | 'group' | 'chat'
+    if (el.dataset.dismissReply && el.dataset.dismissEnd) {
+      dismissReply(el.dataset.dismissReply, Number(el.dataset.dismissEnd))
+    }
+    void jumpTo({
+      kind,
+      botId: el.dataset.jumpBot || undefined,
+      groupId: el.dataset.jumpGroup || undefined,
+      chatId: el.dataset.jumpChat || undefined
+    })
+    return true
+  }
+  if (el.dataset.dismissReply && el.dataset.dismissEnd) {
+    dismissReply(el.dataset.dismissReply, Number(el.dataset.dismissEnd))
+    return true
+  }
+  return false
+}
+tip.onclick = (e) => {
+  void handleInteractiveAction(e)
+}
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
+  const ny = needSegment(e)
+  if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
   const member = memberButton(e)
   if (!pinned && member?.matches(':focus-visible')) return showMemberCard(member)
   const b = segment(e)
@@ -1175,13 +1774,14 @@ chart.addEventListener('focusin', (e) => {
     showTip(b)
   }
 })
-chart.addEventListener('focusout', () => {
-  if (!pinned) dismiss()
+chart.addEventListener('focusout', (e) => {
+  if (!pinned && !tip.contains(e.relatedTarget as Node | null)) dismiss()
 })
 document.addEventListener('pointerdown', (e) => {
-  if (tip.contains(e.target as Node)) return
+  const node = e.target as Node
+  if (tip.contains(node) || needsPillEl.contains(node) || unreadPillEl.contains(node)) return
   pressed = pinned ? hot : ''
-  if (!hit(e)) dismiss()
+  if (!hit(e) && !needSegment(e)) dismiss()
 })
 document.addEventListener('keydown', (e) => {
   const data = e.key === 'Enter' && segment(e) ? byKey.get(segment(e)!.dataset.key!) : undefined
@@ -1197,6 +1797,16 @@ document.addEventListener('keydown', (e) => {
 viewport.addEventListener('scroll', dismiss)
 document.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => (el.innerHTML = icon(el.dataset.i!)))
 function showMember(e: MouseEvent) {
+  const ny = needSegment(e)
+  if (ny) {
+    if (pinned && interactiveMode === 'needs-seg' && activeNeedSegKey === ny.dataset.nyKey) dismiss()
+    else showNeedSegmentTip(ny, true)
+    return
+  }
+  if ((e.target as Element).closest('#nyRowBtn')) {
+    openNeedsDrawer()
+    return
+  }
   const btn = hit(e, pressed) ?? (e.target as Element).closest('button')
   pressed = ''
   if (!btn) return
@@ -1208,6 +1818,7 @@ function showMember(e: MouseEvent) {
     }
   } else if (btn.dataset.bot) {
     dismiss()
+    viewingNeeds = false
     selected = btn.dataset.bot
     limit = 30
     render()
@@ -1217,8 +1828,9 @@ function showMember(e: MouseEvent) {
 chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
-  const refreshReview = reviewing
+  const refreshReview = reviewing || viewingNeeds
   reviewing = false
+  viewingNeeds = false
   selected = ''
   if (refreshReview) render()
 }
@@ -1292,6 +1904,7 @@ upgrade.addEventListener('close', () => {
 })
 
 $('detail').onclick = (e) => {
+  if (handleInteractiveAction(e)) return
   if ((e.target as HTMLElement).id === 'more') {
     limit += 30
     if (reviewing) review()
@@ -1456,15 +2069,62 @@ async function readFilters() {
     /* Keep the current filters if storage is unavailable. */
   }
 }
+async function readShowNeeds() {
+  const current = ++showNeedsRevision
+  try {
+    await showNeedsWrites
+    const enabled = (await orca.storage.get(showNeedsPreference)) !== false
+    if (current === showNeedsRevision && showNeedsYou !== enabled) applyShowNeeds(enabled)
+  } catch {
+    /* Keep current visibility if storage is unavailable. */
+  }
+}
+async function readIgnoredNeeds() {
+  const current = ++ignoredRevision
+  try {
+    await ignoredWrites
+    const saved = normalizeIgnored(await orca.storage.get(ignoredNeedsPreference))
+    if (current === ignoredRevision) {
+      const same = saved.size === ignoredNeeds.size && [...saved].every((id) => ignoredNeeds.has(id))
+      if (!same) {
+        ignoredNeeds = saved
+        render()
+      }
+    }
+  } catch {
+    /* Keep current ignored set if storage is unavailable. */
+  }
+}
+async function readDismissedReplies() {
+  const current = ++dismissedRevision
+  try {
+    await dismissedWrites
+    const saved = normalizeDismissed(await orca.storage.get(dismissedRepliesPreference))
+    if (current === dismissedRevision) {
+      if (JSON.stringify(saved) !== JSON.stringify(dismissedReplies)) {
+        dismissedReplies = saved
+        render()
+      }
+    }
+  } catch {
+    /* Keep current dismissed replies if storage is unavailable. */
+  }
+}
 render()
 if (orca.storage) {
   void readPreference()
   void readRange()
   void readFilters()
+  void readShowNeeds()
+  void readIgnoredNeeds()
+  void readDismissedReplies()
   orca.storage.onDidChange?.(({ key }) => {
     if (key === preference) void readPreference()
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
+    if (key === showNeedsPreference) void readShowNeeds()
+    if (key === ignoredNeedsPreference) void readIgnoredNeeds()
+    if (key === dismissedRepliesPreference) void readDismissedReplies()
   })
 }
 orca.plugin.on('attendance.update', () => void sync())
@@ -1476,6 +2136,9 @@ document.addEventListener('visibilitychange', () => {
     void readPreference()
     void readRange()
     void readFilters()
+    void readShowNeeds()
+    void readIgnoredNeeds()
+    void readDismissedReplies()
   }
 })
 setInterval(() => {

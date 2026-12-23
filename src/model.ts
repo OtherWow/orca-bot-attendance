@@ -6,6 +6,7 @@ export const LOCAL_TTL = 90_000
 export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
+export const UNREAD_WINDOW = 7 * 86400_000
 export type Bot = {
   id: string
   host: string
@@ -18,7 +19,32 @@ export type Bot = {
   paused?: boolean
   specialty?: string
 }
-export type Group = { id: string; name: string; host: string; members: string[]; complete: boolean }
+export type Group = {
+  id: string
+  name: string
+  host: string
+  workspace?: string
+  members: string[]
+  complete: boolean
+}
+export type NeedRecord = {
+  uid: string
+  number: number
+  bot: string
+  group: string
+  chatId: string
+  start: number
+  end: number
+  snoozedUntil?: number
+}
+export type UnreadReply = {
+  key: string
+  bot: string
+  group: string
+  sid: string
+  end: number
+  ackAt: number
+}
 export type State = 'working' | 'done' | 'waiting' | 'blocked'
 export type Point = { state: State; at: number; outcome: string }
 export type Identity = { worker?: boolean; bot: string; sid: string; group: string }
@@ -72,6 +98,8 @@ export type Book = {
   sessions: Session[]
   history: Span[]
   pauses?: Span[]
+  needsYou?: NeedRecord[]
+  unreadReplies?: UnreadReply[]
   at: number
   warnings: string[]
 }
@@ -416,4 +444,87 @@ export function statusBarSummary(
   const warning =
     summary.uncertain || (!scope && book.warnings.some((w) => !offline.size || w !== '配对主机未覆盖'))
   return { ...summary, host, total: rows.length, offlineCount: offline.size, warning }
+}
+
+export type NeedFilter = { host?: string; group?: string; botIds?: ReadonlySet<string> }
+
+export function isNeedActive(record: NeedRecord, now: number) {
+  return record.end === 0 && (!record.snoozedUntil || record.snoozedUntil <= now)
+}
+
+export function matchLocalScope(
+  entry: { bot: string; group: string },
+  filter: NeedFilter = {}
+) {
+  if (filter.host && filter.host !== 'local') return false
+  if (filter.group && entry.group !== filter.group) return false
+  if (filter.botIds && !filter.botIds.has(entry.bot)) return false
+  return true
+}
+
+export function scopedNeeds(
+  book: Book,
+  ignored: ReadonlySet<string>,
+  now: number,
+  filter: NeedFilter = {}
+): NeedRecord[] {
+  return (book.needsYou ?? []).filter(
+    (n) =>
+      !ignored.has(n.uid) &&
+      matchLocalScope(n, filter) &&
+      (n.end > 0 || isNeedActive(n, now))
+  )
+}
+
+export function activeNeeds(
+  book: Book,
+  ignored: ReadonlySet<string>,
+  now: number,
+  filter: NeedFilter = {}
+): NeedRecord[] {
+  return scopedNeeds(book, ignored, now, filter).filter((n) => isNeedActive(n, now))
+}
+
+export function ignoredActiveNeeds(
+  book: Book,
+  ignored: ReadonlySet<string>,
+  now: number,
+  filter: NeedFilter = {}
+): NeedRecord[] {
+  const seen = new Set<string>()
+  const out: NeedRecord[] = []
+  for (const n of book.needsYou ?? []) {
+    if (!ignored.has(n.uid) || !matchLocalScope(n, filter)) continue
+    if (n.end === 0 && !isNeedActive(n, now)) continue
+    if (seen.has(n.uid)) continue
+    seen.add(n.uid)
+    out.push(n)
+  }
+  return out
+}
+
+export function scopedUnreadReplies(
+  book: Book,
+  dismissed: Readonly<Record<string, number>>,
+  filter: NeedFilter = {}
+): UnreadReply[] {
+  return (book.unreadReplies ?? []).filter(
+    (r) => matchLocalScope(r, filter) && (dismissed[r.key] ?? 0) < r.end
+  )
+}
+
+export function needDuration(records: readonly NeedRecord[], from: number, to: number, now: number) {
+  const ranges: Interval[] = []
+  for (const n of records) {
+    const end = n.end || now
+    if (end <= from || n.start >= to || n.start >= end) continue
+    ranges.push([Math.max(from, n.start), Math.min(to, end)])
+  }
+  let sum = 0,
+    through = from
+  for (const [l, r] of ranges.sort((a, b) => a[0] - b[0])) {
+    sum += Math.max(0, r - Math.max(through, l))
+    through = Math.max(through, r)
+  }
+  return sum
 }

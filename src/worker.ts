@@ -17,6 +17,7 @@ import {
 import {
   discoverLocal,
   dispatchFile,
+  itemsFile,
   peerPulse,
   type Pulse,
   assemble,
@@ -38,6 +39,10 @@ declare module 'orca' {
     'attendance.read': { output: Book }
     'attendance.refresh': { output: Book }
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
+    'attendance.jump': {
+      input: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string }
+      output: { ok: boolean; reason?: string }
+    }
   }
   interface PluginPanelEvents {
     'attendance.update': { at: number }
@@ -175,6 +180,8 @@ export function start(
       book.hostNames,
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid]),
+      book.needsYou?.map((n) => [n.uid, n.start, n.end, n.snoozedUntil ?? 0]),
+      book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt]),
       book.warnings
     ])
     const changed = signature !== lastState
@@ -483,7 +490,7 @@ export function start(
       void ready.then(() => refresh())
     }, 300)
   }
-  const files = [journalFile, journalFile + '-wal']
+  const files = [journalFile, journalFile + '-wal', itemsFile, itemsFile + '-wal']
   const ownershipFiles = [dispatchFile, dispatchFile + '-wal']
   const sidebarFiles: string[] = []
   let sidebarTimer: ReturnType<typeof setTimeout> | undefined
@@ -492,6 +499,7 @@ export function start(
     sidebarTimer = setTimeout(() => {
       sidebarTimer = undefined
       void ready.then(() => syncSidebarHost())
+      if (peerRead && book.unreadReplies?.length) dirty()
     }, 150)
   }
   let checkTimer: ReturnType<typeof setTimeout> | undefined
@@ -595,6 +603,61 @@ export function start(
     await Promise.all([refresh(true), pollPeers(true)])
     return JSON.parse(JSON.stringify(snapshot())) as Book
   })
+  const jump = orca.panels.handle('attendance.jump', async (req) => {
+    await ready
+    await queue
+    if (!req || typeof req !== 'object') return { ok: false, reason: 'invalid' }
+    const validFolder = (ws?: string) => typeof ws === 'string' && /^folder:[a-f0-9-]{36}$/i.test(ws)
+    const openWorkspace = async (workspaceId: string) => {
+      try {
+        await orca.host.call('workspace.open', { workspaceId })
+        return { ok: true }
+      } catch (err) {
+        const code = (err as { code?: string })?.code
+        if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted')
+          return { ok: false, reason: 'permission' }
+        return { ok: false, reason: 'failed' }
+      }
+    }
+    if (req.kind === 'group') {
+      const target = book.groups.find((g) => g.id === req.groupId)
+      if (!target) return { ok: false, reason: 'not_found' }
+      if (target.host !== 'local') return { ok: false, reason: 'remote' }
+      if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
+      return openWorkspace(target.workspace!)
+    }
+    if (req.kind === 'bot' || req.kind === 'chat') {
+      const target = book.bots.find((b) => b.id === req.botId)
+      if (!target) return { ok: false, reason: 'not_found' }
+      if (target.host !== 'local') return { ok: false, reason: 'remote' }
+      if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
+      if (
+        req.kind === 'chat' &&
+        typeof req.chatId === 'string' &&
+        /^(?:bot-group-member-)?[0-9a-f-]{36}$/i.test(req.chatId) &&
+        orca.host.has?.('terminal.focus') !== false
+      ) {
+        try {
+          const listed = (await orca.host.call('agents.list', {
+            workspaceId: target.workspace
+          })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
+          const match = listed?.agents?.find(
+            (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
+          )
+          if (match?.terminalId) {
+            const res = (await orca.host.call('terminal.focus', {
+              terminalId: match.terminalId
+            })) as { focused?: boolean }
+            if (res?.focused) return { ok: true }
+          }
+        } catch {
+          // Fall back cleanly to opening the Bot's home workspace.
+        }
+      }
+      return openWorkspace(target.workspace)
+    }
+    return { ok: false, reason: 'invalid' }
+  })
   const subscription = orca.events.on('agent.status.changed', async (e) => {
     const sid = sessionFromPane(e.paneKey)
     if (!sid || stopped) return
@@ -655,6 +718,7 @@ export function start(
     packed.dispose()
     handle.dispose()
     manual.dispose()
+    jump.dispose()
     subscription.dispose()
     filterSubscription?.dispose()
     await queue

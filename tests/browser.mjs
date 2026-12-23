@@ -58,13 +58,14 @@ try {
         plugin: {
           on() {},
           request: async (name, opts) => {
+            if (name === 'attendance.jump') return { ok: true }
             if (name === 'attendance.release') {
               window.releaseCalls.push(opts.action)
               return {
                 stage: 'available',
-                current: '1.4.12',
-                version: '1.4.13',
-                message: '发现新版本 v1.4.13',
+                current: '1.5.0',
+                version: '1.5.1',
+                message: '发现新版本 v1.5.1',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -81,7 +82,7 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.4.12')
+  assert.equal(await page.innerText('#version'), 'v1.5.0')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')
@@ -130,7 +131,10 @@ try {
 
     if ([673, 390, 300].includes(width)) await shot('screen-' + width)
   }
-  await page.setViewportSize({ width: 673, height: Math.max(860, book.bots.length * 25 + 260) })
+  await page.setViewportSize({
+    width: 673,
+    height: Math.max(860, (book.bots.length + (book.needsYou?.length ? 1 : 0)) * 25 + 310)
+  })
   await page.waitForFunction(
     () =>
       document.getElementById('viewport').clientWidth - document.getElementById('chart').offsetWidth === 16

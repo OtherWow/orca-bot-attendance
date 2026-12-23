@@ -6,6 +6,7 @@ import {
   assemble,
   outcome,
   sessionFromPane,
+  type GroupOwnerTurn,
   type Inputs,
   type LocalTurn
 } from './source.ts'
@@ -18,14 +19,17 @@ import {
   origin,
   RETENTION,
   same,
+  UNREAD_WINDOW,
   validTime,
   type Bot,
   type Book,
   type Identity,
   type Interval,
+  type NeedRecord,
   type Point,
   type Session,
-  type Span
+  type Span,
+  type UnreadReply
 } from './model.ts'
 
 const local = (id: string) => id.startsWith('local/')
@@ -286,9 +290,118 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
     }
   }
   for (const s of b.sessions) if (local(s.bot) && s.state !== 'done' && !found.has(s.sid)) s.lost = true
+  if (Array.isArray(data.needsYou)) {
+    const botIds = new Set(b.bots.filter((v) => v.host === 'local').map((v) => v.id))
+    const nextNeeds: NeedRecord[] = []
+    for (const item of data.needsYou) {
+      const botId = 'local/' + item.botId
+      if (!botIds.has(botId)) continue
+      const m = item.chatId ? links.get(item.chatId) : undefined
+      const group =
+        m && (m.former || 'local/' + m.bot === botId)
+          ? 'local/' + m.gid
+          : item.chatId.startsWith('bot-group-member-')
+            ? '?'
+            : ''
+      nextNeeds.push({
+        uid: item.uid,
+        number: item.number,
+        bot: botId,
+        group,
+        chatId: item.chatId,
+        start: item.start,
+        end: item.end,
+        ...(item.snoozedUntil ? { snoozedUntil: item.snoozedUntil } : {})
+      })
+    }
+    b.needsYou = nextNeeds
+  }
+  if (data.sessionAcks) {
+    const runningSids = new Set<string>(found)
+    for (const s of b.sessions) {
+      if (local(s.bot) && s.state !== 'done' && !s.lost) runningSids.add(s.sid)
+    }
+    b.unreadReplies = computeUnreadReplies(
+      data.turns,
+      sample.bots,
+      links,
+      data.groupOwnerTurns ?? [],
+      data.sessionAcks,
+      runningSids,
+      now,
+      data.incremental ? b.unreadReplies : undefined
+    )
+  }
   b.localAt = now
   b.localWarnings = warnings
   finish(b, now)
+}
+
+export function computeUnreadReplies(
+  turns: readonly LocalTurn[],
+  bots: readonly Bot[],
+  links: ReadonlyMap<string, { gid: string; bot: string; former: number }>,
+  groupOwnerTurns: readonly GroupOwnerTurn[],
+  sessionAcks: Readonly<Record<string, number>>,
+  runningSids: ReadonlySet<string>,
+  now: number,
+  previous?: readonly UnreadReply[]
+): UnreadReply[] {
+  const cutoff = now - UNREAD_WINDOW
+  const ownerTimesBySid = new Map<string, number[]>()
+  for (const row of groupOwnerTurns) {
+    let list = ownerTimesBySid.get(row.sid)
+    if (!list) {
+      list = []
+      ownerTimesBySid.set(row.sid, list)
+    }
+    list.push(row.at)
+  }
+  const byKey = new Map<string, UnreadReply>()
+  if (previous) {
+    for (const item of previous) {
+      if (item.end < cutoff || runningSids.has(item.sid)) continue
+      const ackAt = sessionAcks[item.sid] ?? 0
+      if (item.end > ackAt) byKey.set(item.key, { ...item, ackAt })
+    }
+  }
+  for (const t of turns) {
+    if (t.parent || !t.end || t.phase !== 'completed' || t.result === 'unconfirmed') continue
+    if (!validTime(t.end, now) || t.end < cutoff || runningSids.has(t.sid)) continue
+    const bot = bots.find((v) => v.workspace === t.workspace)
+    if (!bot || !/^(bot-group-member-)?[a-f0-9-]{36}$/i.test(t.sid)) continue
+    const isGroup = t.sid.startsWith('bot-group-member-')
+    let human = false
+    if (!isGroup) {
+      human = t.personal === 1
+    } else {
+      const ownerTimes = ownerTimesBySid.get(t.sid)
+      if (ownerTimes) {
+        for (const ownerAt of ownerTimes) {
+          if (ownerAt <= t.end && t.start >= ownerAt - 5000 && t.start <= ownerAt + 300_000) {
+            human = true
+            break
+          }
+        }
+      }
+    }
+    if (!human) continue
+    const ackAt = sessionAcks[t.sid] ?? 0
+    if (t.end <= ackAt) continue
+    const m = links.get(t.sid)
+    const group =
+      m && (m.former || 'local/' + m.bot === bot.id)
+        ? 'local/' + m.gid
+        : isGroup
+          ? '?'
+          : ''
+    const key = bot.id + '|' + t.sid
+    const prev = byKey.get(key)
+    if (!prev || t.end > prev.end) {
+      byKey.set(key, { key, bot: bot.id, group, sid: t.sid, end: t.end, ackAt })
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.end - a.end).slice(0, 60)
 }
 
 export function syncPeers(

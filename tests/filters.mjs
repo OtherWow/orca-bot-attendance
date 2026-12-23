@@ -92,10 +92,11 @@ try {
       const mock = {
         writes: [],
         rangeWrites: [],
+        jumpCalls: [],
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.4.12', version: '1.4.13', notes: '', ...next }
+          return { current: '1.5.0', version: '1.5.1', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -136,6 +137,10 @@ try {
             if (name === 'attendance.release.changed') mock.releaseChanged = listener
           },
           async request(name, opts) {
+            if (name === 'attendance.jump') {
+              mock.jumpCalls.push(opts)
+              return { ok: true }
+            }
             if (name === 'attendance.release') {
               mock.releaseCalls.push(opts.action)
               const next = mock.releases.shift()
@@ -280,7 +285,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.4.12')
+  assert.equal(await page.innerText('footer #version'), 'v1.5.0')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -388,19 +393,19 @@ try {
     const dialog = page.getByRole('dialog', { name: '工作面板更新' })
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.12')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.0')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
     await push({ stage: 'checking', message: '正在检查更新…' })
-    await push({ stage: 'available', message: '发现新版本 v1.4.13', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.5.1', notes: '通过 Orca 更新' })
     await page.evaluate(() => {
       window.mock.resume()
       delete window.mock.release
     })
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.4.13', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.1', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.4.13')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.1')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     for (const light of [false, true]) {
@@ -425,12 +430,12 @@ try {
     await push({ stage: 'installing', message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…' })
     assert.ok(await page.isDisabled('#getRelease'))
     await push({ stage: 'installing', message: '目录已刷新，正在通过 Orca 安装更新…' })
-    await push({ stage: 'updated', current: '1.4.13', message: '已更新至 v1.4.13，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.5.1', message: '已更新至 v1.5.1，等待面板重新加载' })
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.4.13')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.4.13')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.4.13，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.5.1')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.1')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.1，等待面板重新加载')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
@@ -439,7 +444,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.4.13' })
+      await queue({ stage, message, notes, current: '1.5.1' })
       await page.click('#getRelease')
       assert.equal(await page.innerText('#updateMessage'), message)
       assert.equal(await page.textContent('#releaseNotes'), notes)
@@ -464,7 +469,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.4.12', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.5.0', 'ignore pushes while closed')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
     await queue(
@@ -705,6 +710,109 @@ try {
   assert.deepEqual(await written(), ['new', 'd', 'dev'])
   assert.deepEqual(await saved(), { ...defaults, search: 'dev' })
   await check({ ...defaults, search: 'dev' })
+
+  // Verify needs-you pinned track, interactive hover-bridge popover, ignore/restore, unread replies and jump.
+  await page.click('#clearFilters')
+  const withSignals = {
+    ...book,
+    groups: [
+      { ...book.groups[0], workspace: 'folder:00000000-1111-2222-3333-444444444441' },
+      ...book.groups.slice(1)
+    ],
+    needsYou: [
+      { uid: 'ny-1', number: 201, bot: local.id, group: 'home', chatId: 'bot-group-member-00000000-1111-2222-3333-444444444441', start: now - 3600_000, end: 0 },
+      { uid: 'ny-2', number: 202, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444442', start: now - 1800_000, end: 0 },
+      { uid: 'ny-3', number: 203, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444443', start: now - 7200_000, end: now - 5400_000 }
+    ],
+    unreadReplies: [
+      { key: local.id + '|00000000-1111-2222-3333-444444444442', bot: local.id, group: '', sid: '00000000-1111-2222-3333-444444444442', end: now - 120_000, ackAt: 0 },
+      { key: local.id + '|bot-group-member-00000000-1111-2222-3333-444444444441', bot: local.id, group: 'home', sid: 'bot-group-member-00000000-1111-2222-3333-444444444441', end: now - 60_000, ackAt: 0 }
+    ]
+  }
+  await refreshSnapshot(pack(withSignals))
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+  assert.equal(await page.locator('.needs-you-track').count(), 1)
+  assert.ok((await page.locator('.ny-seg.lvl-2').count()) >= 1)
+  // Hover-bridge: hover needsPill -> move pointer into #tip.interactive -> stays open past grace timer!
+  const pillBox = await page.locator('#needsPill').boundingBox()
+  await page.mouse.move(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
+  await page.locator('#tip.interactive').waitFor()
+  const tipBox = await page.locator('#tip.interactive').boundingBox()
+  await page.mouse.move(tipBox.x + tipBox.width / 2, tipBox.y + tipBox.height / 2)
+  await page.waitForTimeout(320)
+  assert.ok(await page.locator('#tip.interactive').isVisible(), 'interactive hovercard must stay open when pointer moves inside')
+  // Ignore item ny-1 directly inside the popover
+  await page.locator('#tip [data-ignore-need="ny-1"]').click()
+  assert.equal(await page.innerText('#needsPill'), '等我确认 1')
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.ignoredNeedsYou'))), ['ny-1'])
+  // Jump from needs-you popover dispatches attendance.jump
+  await page.locator('#tip [data-jump-kind]').first().click()
+  assert.equal((await page.evaluate(() => window.mock.jumpCalls.length)), 1)
+  assert.equal((await page.evaluate(() => window.mock.jumpCalls[0].kind)), 'chat')
+  // Open needs drawer via pinned row button and restore ignored item
+  await page.click('#nyRowBtn')
+  await page.getByRole('dialog', { name: '等我确认' }).waitFor()
+  await page.locator('#detail [data-restore-need="ny-1"]').click()
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+  await page.click('#close')
+  // Active .ny-target popover must stay pinned and update duration in-place across 1-second ticks
+  const nySegBtn = page.locator('.ny-target').last()
+  await nySegBtn.click()
+  await page.locator('#tip.interactive').waitFor()
+  const beforeDur = await page.locator('#tip .ny-seg-dur').innerText()
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.evaluate(() => document.getElementById('refresh')?.dispatchEvent(new Event('click')))
+  await page.locator('#refresh:enabled').waitFor()
+  assert.ok(await page.locator('#tip.interactive').isVisible(), 'pinned active .ny-target popover must survive time ticks')
+  assert.notEqual(await page.locator('#tip .ny-seg-dur').innerText(), beforeDur)
+  await page.clock.setFixedTime(new Date(now))
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tip'))
+  // Historical ignored item remains visible and restorable in the needs drawer
+  const histSeg = page.locator('.ny-target').first()
+  await histSeg.click()
+  await page.locator('#tip [data-ignore-need="ny-3"]').click()
+  await page.click('#nyRowBtn')
+  await page.locator('#detail [data-restore-need="ny-3"]').click()
+  await page.click('#close')
+  // Toggle needs-you track off and back on
+  await page.click('#toggleNeeds')
+  assert.equal(await page.locator('.needs-you-track').count(), 0)
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showNeedsYou'))), false)
+  await page.click('#toggleNeeds')
+  assert.equal(await page.locator('.needs-you-track').count(), 1)
+  // Unread replies pill: jump marks read + dispatches group jump; dismiss button persists
+  await page.click('#unreadPill')
+  await page.locator('#tip.interactive').waitFor()
+  await page.locator('#tip [data-jump-kind="group"]').click()
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
+  assert.equal((await page.evaluate(() => window.mock.jumpCalls.at(-1).kind)), 'group')
+  await page.click('#unreadPill')
+  await page.locator('#tip [data-dismiss-reply]').last().click()
+  assert.ok(await page.isHidden('#unreadPill'))
+  // Responsive check with pills + pinned track visible across widths in dark & light themes
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await page.locator('#unreadPill').waitFor()
+  for (const light of [false, true]) {
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    for (const width of [280, 320, 390, 673, 1080, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      const overflow = await page.evaluate(() =>
+        ['html', 'header', '.signal', '#tools', 'footer'].filter((s) => {
+          const el = document.querySelector(s)
+          return el.scrollWidth > el.clientWidth + 1
+        })
+      )
+      assert.deepEqual(overflow, [], 'signal/needs overflow at ' + width)
+    }
+    await checkContrast(page.locator('#needsPill'))
+    await checkContrast(page.locator('#unreadPill'))
+  }
+  console.log('PASS needs-you track, hover-bridge popover, ignore/restore, unread replies, jump and responsive contrast')
   assert.deepEqual(errors, [])
   console.log(
     'PASS filter persistence, startup races, synchronization, host/group, reset, IME and storage errors'
