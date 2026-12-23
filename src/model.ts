@@ -47,6 +47,15 @@ export type UnreadReply = {
   end: number
   ackAt: number
 }
+export type UnreadInterval = {
+  uid: string
+  bot: string
+  group: string
+  sid: string
+  title?: string
+  start: number
+  end: number
+}
 export type State = 'working' | 'done' | 'waiting' | 'blocked'
 export type Point = { state: State; at: number; outcome: string }
 export type Identity = { worker?: boolean; bot: string; sid: string; group: string }
@@ -102,6 +111,7 @@ export type Book = {
   pauses?: Span[]
   needsYou?: NeedRecord[]
   unreadReplies?: UnreadReply[]
+  unreadHistory?: UnreadInterval[]
   at: number
   warnings: string[]
 }
@@ -515,6 +525,34 @@ export function scopedUnreadReplies(
   return (book.unreadReplies ?? []).filter(
     (r) => matchLocalScope(r, filter) && (dismissed[r.key] ?? 0) < r.end
   )
+}
+
+export function scopedUnreadHistory(
+  book: Book,
+  dismissed: Readonly<Record<string, number>>,
+  filter: NeedFilter = {}
+): UnreadInterval[] {
+  return (book.unreadHistory ?? []).filter((r) => {
+    if (!matchLocalScope(r, filter)) return false
+    if (r.end === 0 && (dismissed[r.bot + '|' + r.sid] ?? 0) >= r.start) return false
+    return true
+  })
+}
+
+export function unreadDuration(records: readonly UnreadInterval[], from: number, to: number, now: number) {
+  const ranges: Interval[] = []
+  for (const r of records) {
+    const end = r.end || now
+    if (end <= from || r.start >= to || r.start >= end) continue
+    ranges.push([Math.max(from, r.start), Math.min(to, end)])
+  }
+  let sum = 0,
+    through = from
+  for (const [l, r] of ranges.sort((a, b) => a[0] - b[0])) {
+    sum += Math.max(0, r - Math.max(through, l))
+    through = Math.max(through, r)
+  }
+  return sum
 }
 
 export function needDuration(records: readonly NeedRecord[], from: number, to: number, now: number) {

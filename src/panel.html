@@ -20,7 +20,7 @@
    <label>状态<select id="state"><option value="all">全部</option><option value="working">进行中</option><option value="idle">空闲</option><option value="unknown">待核实</option></select></label>
    <label>排序<select id="sort"><option value="state">工作状态</option><option value="today">今日时长</option><option value="start">最近开始</option><option value="name">Bot 名称</option></select></label>
    <button id="reset">重置筛选</button>
-   <div class="switches"><span class="switch-label">显示</span><button id="toggleNeeds" role="switch" aria-checked="true" hidden title="在时间轴顶部显示「等我确认」独立行"><i aria-hidden="true"></i>等我确认</button><button id="toggleDepth" role="switch" aria-checked="true" title="按 1 / 2 / 3+ 并发路数加深时间条颜色，关闭后恢复单色"><i aria-hidden="true"></i>并发深浅</button><button id="merge" role="switch" aria-checked="true" title="将间距不超过 3 像素的相邻时段连起来显示，间隔不计时"><i aria-hidden="true"></i>合并相邻</button></div>
+   <div class="switches"><span class="switch-label">显示</span><button id="toggleNeeds" role="switch" aria-checked="true" hidden title="在时间轴顶部显示「等我确认」独立行"><i aria-hidden="true"></i>等我确认</button><button id="toggleUnread" role="switch" aria-checked="true" hidden title="在时间轴顶部显示「已答复待看」独立行"><i aria-hidden="true"></i>已答复待看</button><button id="toggleDepth" role="switch" aria-checked="true" title="按 1 / 2 / 3+ 并发路数加深时间条颜色，关闭后恢复单色"><i aria-hidden="true"></i>并发深浅</button><button id="merge" role="switch" aria-checked="true" title="将间距不超过 3 像素的相邻时段连起来显示，间隔不计时"><i aria-hidden="true"></i>合并相邻</button></div>
   </div>
  </header>
  <div id="notice" role="status"></div>
@@ -33,7 +33,7 @@
   <div id="empty" hidden></div>
   <footer>
    <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段</span>
-   <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.5.2</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>
+   <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.5.3</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>
   </footer>
  </section>
 </main>
@@ -44,7 +44,7 @@
 <dialog id="upgrade" aria-labelledby="upgradeTitle">
  <div class="line detail-head"><strong id="upgradeTitle">工作面板更新</strong><button id="dismissUpgrade" aria-label="关闭更新"><i data-i="close"></i></button></div>
  <section>
-  <div id="currentVersion">当前版本 v1.5.2</div>
+  <div id="currentVersion">当前版本 v1.5.3</div>
   <p id="updateMessage" role="status"></p>
   <p id="releaseNotes"></p>
   <div class="update-actions"><button id="getRelease">重新检查</button><button id="applyRelease" hidden></button></div>

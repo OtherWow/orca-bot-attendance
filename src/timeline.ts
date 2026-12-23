@@ -1,4 +1,4 @@
-import { counted, total, HOUR, midnightBJ, type NeedRecord, type Row, type Span } from './model.ts'
+import { counted, total, HOUR, midnightBJ, type NeedRecord, type Row, type Span, type UnreadInterval } from './model.ts'
 export const dateBJ = (ms: number) => new Date(ms + 8 * HOUR).toISOString().slice(0, 10)
 export const clock = (ms: number) => new Date(ms + 8 * HOUR).toISOString().slice(11, 19)
 export const stamp = (ms: number) => (ms ? dateBJ(ms) + ' ' + clock(ms) : '未确认')
@@ -427,6 +427,110 @@ export function layoutNeeds(
     const radius = cap(w).x
     const level = Math.min(3, s.records.length) as 1 | 2 | 3
     const baseKey = 'ny|' + s.records.map((r) => r.uid + '@' + r.start + ':' + r.end).join(',')
+    const occ = seenKeys.get(baseKey) ?? 0
+    seenKeys.set(baseKey, occ + 1)
+    return {
+      key: baseKey + '#' + occ,
+      a: s.a,
+      b: s.b,
+      x,
+      w,
+      startRadius: radius,
+      endRadius: radius,
+      level,
+      records: s.records
+    }
+  })
+  for (let i = 1; i < out.length; i++) {
+    if (out[i - 1].b === out[i].a) out[i - 1].endRadius = out[i].startRadius = 0
+  }
+  return out
+}
+
+export type UnreadSegment = {
+  key: string
+  a: number
+  b: number
+  x: number
+  w: number
+  startRadius: number
+  endRadius: number
+  level: 1 | 2 | 3
+  records: UnreadInterval[]
+}
+
+// Sweep-line projection for the pinned unread-replies track: computes concurrent
+// waiting intensity (1 / 2 / 3+) without touching Bot work totals.
+export function layoutUnread(
+  records: readonly UnreadInterval[],
+  period: Period,
+  width: number,
+  now: number,
+  density = 0,
+  paintLimit = width
+): UnreadSegment[] {
+  const { from, to } = period
+  if (width <= 0 || to <= from) return []
+  const clamped: { record: UnreadInterval; a: number; b: number }[] = []
+  const points = new Set<number>()
+  for (const record of records) {
+    const end = record.end || now
+    if (end <= from || record.start >= to || record.start >= end) continue
+    const a = Math.max(from, record.start)
+    const b = Math.min(to, end)
+    if (a >= b) continue
+    clamped.push({ record, a, b })
+    points.add(a)
+    points.add(b)
+  }
+  if (!clamped.length) return []
+  const sorted = [...points].sort((x, y) => x - y)
+  const slices: { a: number; b: number; records: UnreadInterval[] }[] = []
+  for (let i = 0; i + 1 < sorted.length; i++) {
+    const a = sorted[i],
+      b = sorted[i + 1]
+    if (a >= b) continue
+    const active = clamped
+      .filter((c) => c.a <= a && c.b >= b)
+      .map((c) => c.record)
+      .sort((x, y) => (x.end === 0 ? 0 : 1) - (y.end === 0 ? 0 : 1) || x.start - y.start || x.uid.localeCompare(y.uid))
+    if (!active.length) continue
+    const prev = slices.at(-1)
+    if (
+      prev &&
+      prev.b === a &&
+      prev.records.length === active.length &&
+      prev.records.every((r, idx) => r.uid === active[idx].uid && r.start === active[idx].start)
+    ) {
+      prev.b = b
+    } else {
+      slices.push({ a, b, records: active })
+    }
+  }
+  const scale = width / (to - from)
+  const origin = from * scale
+  const phase = density > 0 ? origin - Math.round(origin * density) / density : 0
+  const maxRight = Math.max(0, Math.min(width, paintLimit))
+  const seenKeys = new Map<string, number>()
+  const out = slices.map((s) => {
+    const real = (s.b - s.a) * scale
+    let w = Math.min(maxRight, Math.max(MIN_WIDTH, real))
+    const ongoing = s.records.some((r) => r.end === 0)
+    const left = real < MIN_WIDTH && ongoing ? (s.b - from) * scale - w : (s.a - from) * scale
+    let x = Math.max(0, Math.min(Math.max(0, maxRight - w), left))
+    if (density > 0) {
+      const edge = (px: number) => Math.round((px + phase) * 64) / 64
+      if (s.a === from && s.b < to) w = Math.min(maxRight, Math.max(MIN_WIDTH, edge(real)))
+      else if (s.b === to) {
+        x = Math.max(0, Math.min(Math.max(0, maxRight - MIN_WIDTH), edge((s.a - from) * scale)))
+        w = Math.max(0, maxRight - x)
+      } else {
+        x = Math.max(0, Math.min(Math.max(0, maxRight - w), edge(left)))
+      }
+    }
+    const radius = cap(w).x
+    const level = Math.min(3, s.records.length) as 1 | 2 | 3
+    const baseKey = 'ur|' + s.records.map((r) => r.uid + '@' + r.start + ':' + r.end).join(',')
     const occ = seenKeys.get(baseKey) ?? 0
     seenKeys.set(baseKey, occ + 1)
     return {

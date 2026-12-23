@@ -96,7 +96,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.5.2', version: '1.5.3', notes: '', ...next }
+          return { current: '1.5.3', version: '1.5.4', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -289,7 +289,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.5.2')
+  assert.equal(await page.innerText('footer #version'), 'v1.5.3')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -397,19 +397,19 @@ try {
     const dialog = page.getByRole('dialog', { name: '工作面板更新' })
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.2')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.3')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
     await push({ stage: 'checking', message: '正在检查更新…' })
-    await push({ stage: 'available', message: '发现新版本 v1.5.3', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.5.4', notes: '通过 Orca 更新' })
     await page.evaluate(() => {
       window.mock.resume()
       delete window.mock.release
     })
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.3', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.4', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.3')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.4')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     for (const light of [false, true]) {
@@ -434,12 +434,12 @@ try {
     await push({ stage: 'installing', message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…' })
     assert.ok(await page.isDisabled('#getRelease'))
     await push({ stage: 'installing', message: '目录已刷新，正在通过 Orca 安装更新…' })
-    await push({ stage: 'updated', current: '1.5.3', message: '已更新至 v1.5.3，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.5.4', message: '已更新至 v1.5.4，等待面板重新加载' })
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.5.3')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.3')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.3，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.5.4')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.4')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.4，等待面板重新加载')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
@@ -448,7 +448,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.5.3' })
+      await queue({ stage, message, notes, current: '1.5.4' })
       await page.click('#getRelease')
       assert.equal(await page.innerText('#updateMessage'), message)
       assert.equal(await page.textContent('#releaseNotes'), notes)
@@ -473,7 +473,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.5.2', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.5.3', 'ignore pushes while closed')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
     await queue(
@@ -736,6 +736,11 @@ try {
     unreadReplies: [
       { key: local.id + '|00000000-1111-2222-3333-444444444442', bot: local.id, group: '', sid: '00000000-1111-2222-3333-444444444442', title: '主聊天', end: now - 120_000, ackAt: 0 },
       { key: local.id + '|bot-group-member-00000000-1111-2222-3333-444444444441', bot: local.id, group: 'home', sid: 'bot-group-member-00000000-1111-2222-3333-444444444441', end: now - 60_000, ackAt: 0 }
+    ],
+    unreadHistory: [
+      { uid: 'ur-hist-1', bot: local.id, group: '', sid: '00000000-1111-2222-3333-444444444442', title: '主聊天', start: now - 5400_000, end: now - 4200_000 },
+      { uid: 'ur-act-1', bot: local.id, group: '', sid: '00000000-1111-2222-3333-444444444442', title: '主聊天', start: now - 120_000, end: 0 },
+      { uid: 'ur-act-2', bot: local.id, group: 'home', sid: 'bot-group-member-00000000-1111-2222-3333-444444444441', start: now - 60_000, end: 0 }
     ]
   }
   await refreshSnapshot(pack(withSignals))
@@ -866,15 +871,47 @@ try {
   await page.click('#nyRowBtn')
   await page.locator('#detail [data-restore-need="ny-3"]').click()
   await page.click('#close')
-  // Toggle needs-you track off and back on (inside 「自定义」)
+  // Toggle needs-you and unread-replies tracks off and back on (inside 「自定义」), checking --ur-top shift
+  const urTopBoth = await page.evaluate(() => getComputedStyle(document.getElementById('chart')).getPropertyValue('--ur-top').trim())
   await page.click('#filter')
   await page.click('#toggleNeeds')
   assert.equal(await page.locator('.needs-you-track').count(), 0)
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showNeedsYou'))), false)
+  const urTopSolo = await page.evaluate(() => getComputedStyle(document.getElementById('chart')).getPropertyValue('--ur-top').trim())
+  assert.equal(urTopSolo, '46px')
+  assert.notEqual(urTopBoth, urTopSolo)
   await page.click('#toggleNeeds')
   assert.equal(await page.locator('.needs-you-track').count(), 1)
+  assert.equal(await page.locator('.unread-track').count(), 1)
+  assert.ok((await page.locator('.ur-seg.lvl-2').count()) >= 1)
+  await page.click('#toggleUnread')
+  assert.equal(await page.locator('.unread-track').count(), 0)
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showUnreadTrack'))), false)
+  await page.evaluate(() => {
+    localStorage.setItem('panel.showUnreadTrack', 'true')
+    window.mock.notify({ key: 'panel.showUnreadTrack' })
+  })
+  await page.waitForFunction(() => document.querySelectorAll('.unread-track').length === 1)
   await page.click('#filter')
-  // Unread replies pill: shows in-memory chat title, jump marks read + dispatches group jump; dismiss button persists
+  // Clicking historical cyan segment opens unread-seg popover with 已查阅 chip; active segment updates live on tick; #urRowBtn opens drawer
+  await page.locator('.ur-target').first().click()
+  await page.locator('#tip.interactive').waitFor()
+  assert.equal(await page.locator('#tip .pop-status.done').innerText(), '已查阅')
+  assert.match(await page.locator('#tip.interactive').innerText(), /主聊天/)
+  await page.locator('.ur-target').last().click()
+  await page.locator('#tip.interactive .ur-seg-dur').waitFor()
+  const beforeUrDur = await page.locator('#tip .ur-seg-dur').innerText()
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.evaluate(() => document.getElementById('refresh')?.dispatchEvent(new Event('click')))
+  await page.locator('#refresh:enabled').waitFor()
+  assert.ok(await page.locator('#tip.interactive').isVisible(), 'pinned active .ur-target popover must survive time ticks')
+  assert.notEqual(await page.locator('#tip .ur-seg-dur').innerText(), beforeUrDur)
+  await page.clock.setFixedTime(new Date(now))
+  await page.click('#urRowBtn')
+  await page.locator('dialog[open]').waitFor()
+  assert.equal(await page.innerText('#drawer-title'), '已答复待看')
+  await page.click('#close')
+  // Unread replies pill: shows in-memory chat title, jump marks read + dispatches group jump; dismiss removes active bars from .unread-track too
   await page.click('#unreadPill')
   await page.locator('#tip.interactive').waitFor()
   assert.match(await page.locator('#tip.interactive').innerText(), /主聊天/)
@@ -884,6 +921,7 @@ try {
   await page.click('#unreadPill')
   await page.locator('#tip [data-dismiss-reply]').last().click()
   assert.ok(await page.isHidden('#unreadPill'))
+  assert.equal(await page.locator('.ur-seg.lvl-2').count(), 0, 'dismissing active unread replies must remove active bars from .unread-track')
   // Responsive check with pills + pinned track visible across widths in dark & light themes
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')

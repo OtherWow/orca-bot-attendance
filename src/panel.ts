@@ -11,20 +11,24 @@ import {
   midnightBJ,
   needDuration,
   scopedNeeds,
+  scopedUnreadHistory,
   scopedUnreadReplies,
   total,
   UNREAD_WINDOW,
+  unreadDuration,
   type Book,
   type NeedFilter,
   type NeedRecord,
   type Row,
   type Span,
+  type UnreadInterval,
   type UnreadReply
 } from './model.ts'
 
 import {
   layout,
   layoutNeeds,
+  layoutUnread,
   cap,
   contours,
   fitPiece,
@@ -40,7 +44,8 @@ import {
   probeTime,
   type NeedSegment,
   type Period,
-  type RecordPart
+  type RecordPart,
+  type UnreadSegment
 } from './timeline.ts'
 const icons: Record<string, string> = {
   bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
@@ -111,13 +116,16 @@ let visibleRows: Row[] = []
 let previousScope = ''
 let reviewing = false
 let viewingNeeds = false
+let viewingUnread = false
 let partialRecords: { row: Row; part: RecordPart }[] = []
 let currentScopeFilter: NeedFilter = {}
 let currentScopedNeeds: NeedRecord[] = []
 let currentActiveNeeds: NeedRecord[] = []
 let currentIgnoredActiveNeeds: NeedRecord[] = []
 let currentUnreadReplies: UnreadReply[] = []
+let currentScopedUnreadHistory: UnreadInterval[] = []
 let byNeedKey = new Map<string, NeedSegment>()
+let byUnreadKey = new Map<string, UnreadSegment>()
 function review() {
   const entries = partialRecords.slice(0, limit)
   const left = partialRecords.length - entries.length
@@ -149,6 +157,7 @@ function openDrawer(title: string) {
 $('incomplete').onclick = () => {
   dismiss()
   viewingNeeds = false
+  viewingUnread = false
   reviewing = true
   limit = 60
   review()
@@ -238,10 +247,70 @@ function renderNeedsDrawer() {
 function openNeedsDrawer() {
   dismiss()
   reviewing = false
+  viewingUnread = false
   selected = ''
   viewingNeeds = true
   renderNeedsDrawer()
   openDrawer('等我确认')
+}
+function jumpAttrsForUnreadInterval(u: UnreadInterval) {
+  const g = u.group && u.group !== '?' ? book.groups.find((x) => x.id === u.group) : undefined
+  const dismissAttrs =
+    u.end === 0 ? ` data-dismiss-reply="${esc(u.bot + '|' + u.sid)}" data-dismiss-end="${u.start}"` : ''
+  if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}"${dismissAttrs}`
+  return `data-jump-kind="chat" data-jump-bot="${esc(u.bot)}" data-jump-chat="${esc(u.sid)}"${dismissAttrs}`
+}
+function unreadIntervalRowHtml(u: UnreadInterval) {
+  const active = u.end === 0
+  const groupTag = u.group && u.group !== '?' ? tag(u.group) : ''
+  const titleHtml = u.title ? `<div class="pop-item-title" title="${esc(u.title)}">${esc(u.title)}</div>` : ''
+  const waited = active ? waitAge(now - u.start) : duration(Math.max(0, u.end - u.start))
+  const meta = active
+    ? '回复于 ' + tipClock(u.start) + ' · 待看 ' + waited
+    : tipClock(u.start) + ' → ' + tipClock(u.end) + ' · 等待 ' + waited
+  const statusChip = active ? '' : '<span class="pop-status done">已查阅</span>'
+  const dismissBtn = active
+    ? `<button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(u.bot + '|' + u.sid)}" data-dismiss-end="${u.start}">已读</button>`
+    : ''
+  return `<div class="pop-row${active ? '' : ' is-history'}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(u.bot))}</span>${groupTag}${statusChip}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForUnreadInterval(u)}>跳转</button>${dismissBtn}</div></div>`
+}
+function renderUnreadDrawer() {
+  const todayStart = midnightBJ(now)
+  const todayTotal = unreadDuration(currentScopedUnreadHistory, todayStart, now, now)
+  const active = currentScopedUnreadHistory.filter((u) => u.end === 0).sort((a, b) => b.start - a.start)
+  const recent = currentScopedUnreadHistory
+    .filter((u) => u.end > 0 && u.end >= now - 86400_000)
+    .sort((a, b) => b.end - a.end)
+    .slice(0, 30)
+  const html = `
+    <div class="stats">
+      <div><small>当前待看</small><time>${currentUnreadReplies.length} 条</time></div>
+      <div><small>今日待看总计</small><time>${duration(todayTotal)}</time></div>
+    </div>
+    <p class="sub">仅统计你发消息后 Bot 已回复的等待查阅时段（去重并发、不计入 Bot 工时）；会话名仅在本机内存态展示、不写入插件存储。</p>
+    <div class="drawer-section-head"><h3>当前待看 <small>· ${active.length} 条</small></h3>${
+      currentUnreadReplies.length > 1
+        ? '<button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button>'
+        : ''
+    }</div>
+    <div class="drawer-list">${active.length ? active.map((u) => unreadIntervalRowHtml(u)).join('') : '<div class="empty">当前没有待你查阅的回复</div>'}</div>
+    ${
+      recent.length
+        ? `<div class="drawer-section-head"><h3>近 24h 已查阅 <small>· ${recent.length} 条</small></h3></div><div class="drawer-list">${recent
+            .map((u) => unreadIntervalRowHtml(u))
+            .join('')}</div>`
+        : ''
+    }`
+  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+}
+function openUnreadDrawer() {
+  dismiss()
+  reviewing = false
+  viewingNeeds = false
+  selected = ''
+  viewingUnread = true
+  renderUnreadDrawer()
+  openDrawer('已答复待看')
 }
 function source(g: string) {
   if (!g) return '单独会话'
@@ -479,6 +548,7 @@ function render() {
   currentActiveNeeds = activeNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentIgnoredActiveNeeds = ignoredActiveNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentUnreadReplies = scopedUnreadReplies(book, dismissedReplies, currentScopeFilter)
+  currentScopedUnreadHistory = scopedUnreadHistory(book, dismissedReplies, currentScopeFilter)
   const localScope = !origin || origin === 'local'
   const needsPill = $<HTMLButtonElement>('needsPill')
   const showNeedsPill = localScope && (currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
@@ -502,6 +572,10 @@ function render() {
   const toggleNeedsBtn = $<HTMLButtonElement>('toggleNeeds')
   toggleNeedsBtn.hidden = !localScope || !(book.needsYou?.length ?? 0)
   toggleNeedsBtn.setAttribute('aria-checked', String(showNeedsYou))
+  const toggleUnreadBtn = $<HTMLButtonElement>('toggleUnread')
+  toggleUnreadBtn.hidden =
+    !localScope || (!(book.unreadHistory?.length ?? 0) && !(book.unreadReplies?.length ?? 0))
+  toggleUnreadBtn.setAttribute('aria-checked', String(showUnreadTrack))
   const summary = activity(book, items, now, {
     host: origin,
     pending: book.peerPending,
@@ -591,10 +665,20 @@ function render() {
       )
       if (btn) showNeedSegmentTip(btn, pinned, true)
       else dismiss()
+    } else if (interactiveMode === 'unread-seg') {
+      const btn = Array.from(chart.querySelectorAll<HTMLButtonElement>('.ur-target')).find(
+        (b) => b.dataset.urKey === activeUnreadSegKey
+      )
+      if (btn) showUnreadSegmentTip(btn, pinned, true)
+      else dismiss()
     }
   }
   if (viewingNeeds) {
     if (drawer.open) renderNeedsDrawer()
+    return
+  }
+  if (viewingUnread) {
+    if (drawer.open) renderUnreadDrawer()
     return
   }
   if (reviewing) return
@@ -663,26 +747,37 @@ merge.onclick = () => {
     .catch(() => toast('本次已切换，偏好未能保存'))
 }
 const showNeedsPreference = 'panel.showNeedsYou'
+const showUnreadPreference = 'panel.showUnreadTrack'
 const showDepthPreference = 'panel.showConcurrencyDepth'
 const ignoredNeedsPreference = 'panel.ignoredNeedsYou'
 const dismissedRepliesPreference = 'panel.dismissedReplies'
 let showNeedsYou = true
+let showUnreadTrack = true
 let showConcurrencyDepth = true
 let ignoredNeeds = new Set<string>()
 let dismissedReplies: Record<string, number> = {}
 let showNeedsRevision = 0,
+  showUnreadRevision = 0,
   showDepthRevision = 0,
   ignoredRevision = 0,
   dismissedRevision = 0
 let showNeedsWrites = Promise.resolve(),
+  showUnreadWrites = Promise.resolve(),
   showDepthWrites = Promise.resolve(),
   ignoredWrites = Promise.resolve(),
   dismissedWrites = Promise.resolve()
 const toggleNeeds = $('toggleNeeds')
+const toggleUnread = $('toggleUnread')
 const toggleDepth = $('toggleDepth')
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
   toggleNeeds.setAttribute('aria-checked', String(value))
+  dismiss()
+  render()
+}
+function applyShowUnread(value: boolean) {
+  showUnreadTrack = value
+  toggleUnread.setAttribute('aria-checked', String(value))
   dismiss()
   render()
 }
@@ -700,6 +795,18 @@ toggleNeeds.onclick = () => {
     .then(() => orca.storage.set(showNeedsPreference, next))
     .catch(() => {
       showNeedsRevision++
+      toast('本次已切换，偏好未能保存')
+    })
+}
+toggleUnread.onclick = () => {
+  const next = !showUnreadTrack
+  showUnreadRevision++
+  applyShowUnread(next)
+  if (!orca.storage) return
+  showUnreadWrites = showUnreadWrites
+    .then(() => orca.storage.set(showUnreadPreference, next))
+    .catch(() => {
+      showUnreadRevision++
       toast('本次已切换，偏好未能保存')
     })
 }
@@ -837,8 +944,9 @@ let choices: string[] = []
 let hotMember: HTMLButtonElement | undefined
 let hot = '',
   pinned = false
-let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' | 'member-card' = ''
+let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' | 'unread-seg' | 'member-card' = ''
 let activeNeedSegKey = ''
+let activeUnreadSegKey = ''
 let tipCloseTimer = 0
 function cancelDismiss() {
   if (tipCloseTimer) {
@@ -922,6 +1030,7 @@ function dismiss() {
   clearMember()
   interactiveMode = ''
   activeNeedSegKey = ''
+  activeUnreadSegKey = ''
   overGap = false
   choices = []
   hot = ''
@@ -1004,10 +1113,48 @@ function showUnreadPillTip(pin = false, fromTick = false) {
     <div class="pop-list">${rows}</div>
     ${
       currentUnreadReplies.length > 1
-        ? '<div class="pop-foot"><span>切入对应窗口后自动清除</span><button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button></div>'
-        : '<div class="pop-foot"><span>点击跳转直达对应窗口并标为已读</span></div>'
+        ? '<div class="pop-foot"><button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button><button type="button" class="pop-link" data-open-unread-drawer="1">查看历史 ›</button></div>'
+        : '<div class="pop-foot"><span>切入对应窗口后自动清除</span><button type="button" class="pop-link" data-open-unread-drawer="1">查看历史 ›</button></div>'
     }`
   setInteractiveHtml(html, fromTick, $('unreadPill').getBoundingClientRect())
+}
+function showUnreadSegmentTip(button: HTMLButtonElement, pin = false, fromTick = false) {
+  const key = button.dataset.urKey || ''
+  const seg = byUnreadKey.get(key)
+  if (!seg || drawer.open || upgrade.open) return dismiss()
+  if (!fromTick) cancelDismiss()
+  clearMember()
+  chart.querySelector('.picked')?.classList.remove('picked')
+  button.classList.add('picked')
+  hot = ''
+  activeNeedSegKey = ''
+  interactiveMode = 'unread-seg'
+  activeUnreadSegKey = key
+  pinned = pin
+  allParts.hidden = true
+  const ongoing = seg.records.some((r) => r.end === 0) && seg.b >= now - 1500
+  const rangeStr = tipClock(seg.a) + ' → ' + (ongoing ? '截至 ' : '') + tipClock(seg.b)
+  const durStr = duration(seg.b - seg.a)
+  if (fromTick && !tip.hidden) {
+    const durEl = tip.querySelector<HTMLElement>('.ur-seg-dur')
+    const rangeEl = tip.querySelector<HTMLElement>('.ur-seg-range')
+    if (durEl && rangeEl && durEl.dataset.segKey === key) {
+      if (durEl.textContent !== durStr) durEl.textContent = durStr
+      if (rangeEl.textContent !== rangeStr) rangeEl.textContent = rangeStr
+      return
+    }
+  }
+  const rows = seg.records
+    .slice(0, 6)
+    .map((u) => unreadIntervalRowHtml(u))
+    .join('')
+  const html = `
+    <div class="pop-head"><strong>已答复待看时段 · ${seg.records.length} 条</strong><span class="pop-num mono ur-seg-dur" data-seg-key="${esc(key)}">${durStr}</span></div>
+    <div class="pop-sub mono ur-seg-range">${esc(rangeStr)}</div>
+    <div class="pop-list">${rows}</div>
+    ${seg.records.length > 6 ? `<div class="pop-sub">其余 ${seg.records.length - 6} 条请打开详情抽屉查看</div>` : ''}
+    <div class="pop-foot"><span>不计入 Bot 工作时长</span><button type="button" class="pop-link" data-open-unread-drawer="1">查看详情 ›</button></div>`
+  setInteractiveHtml(html, fromTick, button.getBoundingClientRect())
 }
 function showNeedSegmentTip(button: HTMLButtonElement, pin = false, fromTick = false) {
   const key = button.dataset.nyKey || ''
@@ -1184,6 +1331,7 @@ function showTip(button: HTMLElement) {
   clearMember()
   interactiveMode = ''
   activeNeedSegKey = ''
+  activeUnreadSegKey = ''
   tip.classList.remove('interactive')
   const key = button.dataset.key || ''
   const data = byKey.get(key)
@@ -1380,6 +1528,7 @@ function draw(rows: Row[]) {
     '</div></div>'
   byKey = new Map()
   byNeedKey = new Map()
+  byUnreadKey = new Map()
   if (!reviewing)
     partialRecords = rows
       .flatMap((row) => incomplete(row, period).map((part) => ({ row, part })))
@@ -1405,16 +1554,31 @@ function draw(rows: Row[]) {
     showNeedsYou &&
     localScope &&
     (needSegments.length > 0 || currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
+  const unreadSegments =
+    showUnreadTrack && localScope
+      ? layoutUnread(
+          currentScopedUnreadHistory,
+          period,
+          dataWidth,
+          now,
+          rolling(range) ? window.devicePixelRatio : 0,
+          paintLimit
+        )
+      : []
+  const showUnreadTrackRow =
+    showUnreadTrack && localScope && (unreadSegments.length > 0 || currentUnreadReplies.length > 0)
   // A fixed track per member, independent of task count, concurrency and zoom.
   const available =
     innerHeight - viewport.getBoundingClientRect().top - document.querySelector('footer')!.offsetHeight - 62
+  const pinnedRows = (showNeedsTrack ? 1 : 0) + (showUnreadTrackRow ? 1 : 0)
   const height = Math.max(
     25,
     Math.min(
       vw < 450 ? 31 : vw < 850 ? 34 : 36,
-      Math.floor(available / Math.max(1, rows.length + (showNeedsTrack ? 1 : 0)))
+      Math.floor(available / Math.max(1, rows.length + pinnedRows))
     )
   )
+  chart.style.setProperty('--ur-top', (showNeedsTrack ? 46 + height : 46) + 'px')
   const center = (height - barHeight) / 2
   let needsTrack = ''
   if (showNeedsTrack) {
@@ -1457,6 +1621,44 @@ function draw(rows: Row[]) {
       `<div class="track needs-you-track" data-kind="needs-you" style="height:${height}px">` +
       `<div class="member ny-member"><button type="button" id="nyRowBtn" class="ny-row-btn${activeCount ? ' has-active' : ''}" aria-label="${esc(rowLabel)}"><b class="ny-dot"></b><span>等我确认</span>${badge}</button></div>` +
       `<div class="rail">${grid}${nyBars}${nyTargets}${current}</div></div>`
+  }
+  let unreadTrack = ''
+  if (showUnreadTrackRow) {
+    const urPos = (seg: UnreadSegment) => {
+      const ry = cap(seg.w).y
+      const corners = (l: number, r: number) => [l, r, r, l].map((v) => v + 'px').join(' ')
+      return (
+        'left:' +
+        seg.x +
+        'px;width:' +
+        seg.w +
+        'px;top:' +
+        center +
+        'px;height:' +
+        barHeight +
+        'px;border-radius:' +
+        corners(seg.startRadius, seg.endRadius) +
+        ' / ' +
+        corners(seg.startRadius ? ry : 0, seg.endRadius ? ry : 0)
+      )
+    }
+    const urBars = unreadSegments
+      .map((seg) => `<i aria-hidden="true" class="ur-seg lvl-${seg.level}" style="${urPos(seg)}"></i>`)
+      .join('')
+    const urTargets = unreadSegments
+      .map((seg) => {
+        byUnreadKey.set(seg.key, seg)
+        const labelText = `已答复待看 · ${seg.records.length} 条 · ${tipClock(seg.a)} → ${tipClock(seg.b)}`
+        return `<button type="button" class="ur-target" data-ur-key="${esc(seg.key)}" style="${urPos(seg)}" aria-label="${esc(labelText)}"></button>`
+      })
+      .join('')
+    const activeCount = currentUnreadReplies.length
+    const badge = activeCount ? `<em class="ur-badge mono">${activeCount}</em>` : ''
+    const rowLabel = '已答复待看 · 当前 ' + activeCount + ' 条'
+    unreadTrack =
+      `<div class="track unread-track" data-kind="unread-replies" style="height:${height}px">` +
+      `<div class="member ur-member"><button type="button" id="urRowBtn" class="ur-row-btn${activeCount ? ' has-active' : ''}" aria-label="${esc(rowLabel)}"><b class="ur-dot"></b><span>已答复待看</span>${badge}</button></div>` +
+      `<div class="rail">${grid}${urBars}${urTargets}${current}</div></div>`
   }
   const body = rows
     .map((r) => {
@@ -1645,11 +1847,11 @@ function draw(rows: Row[]) {
     .join('')
   const focus = document.activeElement as HTMLElement | null
   const activeKey = chart.contains(focus)
-    ? focus?.dataset.key || focus?.dataset.bot || focus?.dataset.nyKey
+    ? focus?.dataset.key || focus?.dataset.bot || focus?.dataset.nyKey || focus?.dataset.urKey
     : ''
   // Preserve hit targets and keyboard focus across second-by-second updates.
   const next = document.createElement('template')
-  next.innerHTML = header + needsTrack + body
+  next.innerHTML = header + needsTrack + unreadTrack + body
   function patch(parent: Element, frag: Element | DocumentFragment) {
     const fresh = Array.from(frag.children)
     while (parent.children.length > fresh.length) parent.lastElementChild?.remove()
@@ -1661,6 +1863,7 @@ function draw(rows: Row[]) {
         old.getAttribute('data-kind') !== node.getAttribute('data-kind') ||
         old.getAttribute('data-key') !== node.getAttribute('data-key') ||
         old.getAttribute('data-ny-key') !== node.getAttribute('data-ny-key') ||
+        old.getAttribute('data-ur-key') !== node.getAttribute('data-ur-key') ||
         old.getAttribute('data-bot') !== node.getAttribute('data-bot')
       )
         old.replaceWith(node)
@@ -1681,7 +1884,7 @@ function draw(rows: Row[]) {
   updateProbe()
   if (activeKey && !chart.contains(document.activeElement))
     Array.from(chart.querySelectorAll('button'))
-      .find((b) => (b.dataset.key || b.dataset.bot || b.dataset.nyKey) === activeKey)
+      .find((b) => (b.dataset.key || b.dataset.bot || b.dataset.nyKey || b.dataset.urKey) === activeKey)
       ?.focus({ preventScroll: true })
   if (hotMember) showMemberCard(hotMember, true)
   else if (hot) {
@@ -1696,6 +1899,9 @@ function memberButton(e: Event) {
 function needSegment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.ny-target')
 }
+function unreadSegment(e: Event) {
+  return (e.target as Element).closest<HTMLButtonElement>('.ur-target')
+}
 function segment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.target')
 }
@@ -1705,7 +1911,7 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
   overGap = false
   const target = e.target as Element
   const direct = segment(e)
-  const rail = target.closest<HTMLElement>('.track:not(.scale):not(.needs-you-track) .rail')
+  const rail = target.closest<HTMLElement>('.track:not(.scale):not(.needs-you-track):not(.unread-track) .rail')
   if (!rail || (e.type === 'click' && e.detail === 0)) return direct
   if (rolling(range)) {
     const bounds = rail.getBoundingClientRect()
@@ -1757,6 +1963,12 @@ function hover(e: PointerEvent) {
     if (interactiveMode !== 'needs-seg' || activeNeedSegKey !== ny.dataset.nyKey) showNeedSegmentTip(ny)
     return
   }
+  const ur = unreadSegment(e)
+  if (ur) {
+    cancelDismiss()
+    if (interactiveMode !== 'unread-seg' || activeUnreadSegKey !== ur.dataset.urKey) showUnreadSegmentTip(ur)
+    return
+  }
   const member = memberButton(e)
   if (member) {
     cancelDismiss()
@@ -1774,7 +1986,8 @@ function hover(e: PointerEvent) {
       old.some((k, i) => choices[i] !== k))
   )
     showTip(b)
-  else if (!b && (interactiveMode === 'needs-seg' || interactiveMode === 'member-card')) scheduleDismiss()
+  else if (!b && (interactiveMode === 'needs-seg' || interactiveMode === 'unread-seg' || interactiveMode === 'member-card'))
+    scheduleDismiss()
   else if (!b && hot && !segmentFocused()) dismiss()
 }
 const segmentFocused = () => document.activeElement?.matches('.target:focus-visible')
@@ -1782,7 +1995,7 @@ chart.addEventListener('pointerover', hover)
 chart.addEventListener('pointermove', hover)
 chart.addEventListener('pointerleave', () => {
   if (pinned) return
-  if (interactiveMode === 'needs-seg' || interactiveMode === 'member-card') {
+  if (interactiveMode === 'needs-seg' || interactiveMode === 'unread-seg' || interactiveMode === 'member-card') {
     scheduleDismiss()
     return
   }
@@ -1818,11 +2031,15 @@ unreadPillEl.onclick = () => {
 }
 function handleInteractiveAction(e: Event) {
   const el = (e.target as Element).closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer]'
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-unread-drawer]'
   )
   if (!el) return false
   if (el.dataset.openNeedsDrawer) {
     openNeedsDrawer()
+    return true
+  }
+  if (el.dataset.openUnreadDrawer) {
+    openUnreadDrawer()
     return true
   }
   if (el.dataset.restoreAllNeeds) {
@@ -1866,6 +2083,8 @@ let pressed = ''
 chart.addEventListener('focusin', (e) => {
   const ny = needSegment(e)
   if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
+  const ur = unreadSegment(e)
+  if (!pinned && ur?.matches(':focus-visible')) return showUnreadSegmentTip(ur, false)
   const member = memberButton(e)
   if (!pinned && member?.matches(':focus-visible')) return showMemberCard(member)
   const b = segment(e)
@@ -1885,7 +2104,7 @@ document.addEventListener('pointerdown', (e) => {
   const node = e.target as Node
   if (tip.contains(node) || needsPillEl.contains(node) || unreadPillEl.contains(node)) return
   pressed = pinned ? hot : ''
-  if (!hit(e) && !needSegment(e)) dismiss()
+  if (!hit(e) && !needSegment(e) && !unreadSegment(e)) dismiss()
 })
 document.addEventListener('keydown', (e) => {
   const data = e.key === 'Enter' && segment(e) ? byKey.get(segment(e)!.dataset.key!) : undefined
@@ -1907,8 +2126,18 @@ function showMember(e: MouseEvent) {
     else showNeedSegmentTip(ny, true)
     return
   }
+  const ur = unreadSegment(e)
+  if (ur) {
+    if (pinned && interactiveMode === 'unread-seg' && activeUnreadSegKey === ur.dataset.urKey) dismiss()
+    else showUnreadSegmentTip(ur, true)
+    return
+  }
   if ((e.target as Element).closest('#nyRowBtn')) {
     openNeedsDrawer()
+    return
+  }
+  if ((e.target as Element).closest('#urRowBtn')) {
+    openUnreadDrawer()
     return
   }
   const btn = hit(e, pressed) ?? (e.target as Element).closest('button')
@@ -1923,6 +2152,7 @@ function showMember(e: MouseEvent) {
   } else if (btn.dataset.bot) {
     dismiss()
     viewingNeeds = false
+    viewingUnread = false
     selected = btn.dataset.bot
     limit = 30
     render()
@@ -1932,9 +2162,10 @@ function showMember(e: MouseEvent) {
 chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
-  const refreshReview = reviewing || viewingNeeds
+  const refreshReview = reviewing || viewingNeeds || viewingUnread
   reviewing = false
   viewingNeeds = false
+  viewingUnread = false
   selected = ''
   if (refreshReview) render()
 }
@@ -2243,6 +2474,16 @@ async function readShowNeeds() {
     /* Keep current visibility if storage is unavailable. */
   }
 }
+async function readShowUnread() {
+  const current = ++showUnreadRevision
+  try {
+    await showUnreadWrites
+    const enabled = (await orca.storage.get(showUnreadPreference)) !== false
+    if (current === showUnreadRevision && showUnreadTrack !== enabled) applyShowUnread(enabled)
+  } catch {
+    /* Keep current visibility if storage is unavailable. */
+  }
+}
 async function readShowDepth() {
   const current = ++showDepthRevision
   try {
@@ -2290,6 +2531,7 @@ if (orca.storage) {
   void readRange()
   void readFilters()
   void readShowNeeds()
+  void readShowUnread()
   void readShowDepth()
   void readIgnoredNeeds()
   void readDismissedReplies()
@@ -2298,6 +2540,7 @@ if (orca.storage) {
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
     if (key === showNeedsPreference) void readShowNeeds()
+    if (key === showUnreadPreference) void readShowUnread()
     if (key === showDepthPreference) void readShowDepth()
     if (key === ignoredNeedsPreference) void readIgnoredNeeds()
     if (key === dismissedRepliesPreference) void readDismissedReplies()
@@ -2313,6 +2556,7 @@ document.addEventListener('visibilitychange', () => {
     void readRange()
     void readFilters()
     void readShowNeeds()
+    void readShowUnread()
     void readShowDepth()
     void readIgnoredNeeds()
     void readDismissedReplies()

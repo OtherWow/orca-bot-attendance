@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-attendance",
   "name": "Bot 工作面板",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "按 Bot 和来源群组查看工作时段、等我确认轨、已答复待看与一键跳转，支持本机与配对主机。",
   "license": "MIT",
   "author": {

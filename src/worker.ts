@@ -67,11 +67,13 @@ function panelFilters(raw: JsonValue) {
 const persistable = (b: Book): Book => {
   const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
   const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
-  if (!stripNeeds && !stripReplies) return b
+  const stripHistory = !!b.unreadHistory?.some((u) => u.title !== undefined)
+  if (!stripNeeds && !stripReplies && !stripHistory) return b
   return {
     ...b,
     ...(stripNeeds ? { needsYou: b.needsYou!.map(({ title: _title, ...rest }) => rest) } : {}),
-    ...(stripReplies ? { unreadReplies: b.unreadReplies!.map(({ title: _title, ...rest }) => rest) } : {})
+    ...(stripReplies ? { unreadReplies: b.unreadReplies!.map(({ title: _title, ...rest }) => rest) } : {}),
+    ...(stripHistory ? { unreadHistory: b.unreadHistory!.map(({ title: _title, ...rest }) => rest) } : {})
   }
 }
 const encode = (b: Book) => deflateRawSync(JSON.stringify(b)).toString('base64')
@@ -192,6 +194,7 @@ export function start(
       book.liveOnly?.map((s) => [s.bot, s.sid]),
       book.needsYou?.map((n) => [n.uid, n.start, n.end, n.snoozedUntil ?? 0, n.title ?? '']),
       book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt, r.title ?? '']),
+      book.unreadHistory?.map((u) => [u.uid, u.start, u.end, u.title ?? '']),
       book.warnings
     ])
     const changed = signature !== lastState

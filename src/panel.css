@@ -414,6 +414,10 @@ h3 {
   --ny-3: #f5b547;
   --ny-text: #f3c46b;
   --unread: #7cc4ff;
+  --ur-1: #5bc4f54d;
+  --ur-2: #5bc4f58f;
+  --ur-3: #5bc4f5d9;
+  --ur-text: #7cd4fc;
   --toolbar: #1c1d20;
   --tick: #2d3035;
   --selected: #2d3036;
@@ -433,6 +437,10 @@ h3 {
   --ny-3: #9d5708;
   --ny-text: #834a08;
   --unread: #195b8c;
+  --ur-1: #1976b440;
+  --ur-2: #1976b480;
+  --ur-3: #0e588c;
+  --ur-text: #195b8c;
   --tick: #e1e5ed;
 }
 main {
@@ -466,22 +474,24 @@ header,
 header {
   flex: none;
   flex-wrap: wrap;
-  padding: 7px 12px;
-  gap: 6px 10px;
+  padding: 8px 12px;
+  gap: 7px 10px;
 }
 .overview {
+  order: 1;
+  flex: 1 1 auto;
   min-width: 0;
   gap: 8px;
 }
 h1 {
-  font-size: 13.5px;
+  font-size: 14px;
   letter-spacing: -0.01em;
   font-weight: 650;
   margin: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: clamp(120px, 18vw, 280px);
+  max-width: clamp(140px, 34vw, 340px);
 }
 .date {
   padding: 0;
@@ -534,6 +544,7 @@ h1 {
   color: var(--soft);
   white-space: nowrap;
   font-size: 11px;
+  margin-left: auto;
 }
 .fresh time {
   font-size: 11px;
@@ -548,19 +559,20 @@ h1 {
   white-space: nowrap;
 }
 .signal {
+  order: 3;
+  flex: 1 0 100%;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 6px 7px;
   min-width: 0;
 }
-@media (min-width: 581px) {
-  .overview {
-    padding-right: 10px;
-    border-right: 1px solid var(--edge);
-  }
-}
-@media (max-width: 1120px) {
+@media (max-width: 520px) {
   .date {
     display: none;
+  }
+}
+@media (max-width: 450px) {
+  .signal .fresh {
+    margin-left: 0;
   }
 }
 @media (max-width: 380px) {
@@ -570,7 +582,9 @@ h1 {
   }
 }
 .actions {
+  order: 2;
   margin-left: auto;
+  flex: none;
   gap: 6px;
 }
 .filter-group {
@@ -664,6 +678,7 @@ button:disabled {
   cursor: default;
 }
 #filters {
+  order: 4;
   flex: 1 0 100%;
   padding-top: 10px;
   border-top: 1px solid var(--rule);
@@ -1512,7 +1527,7 @@ button.member.working:hover {
   background: var(--finished);
 }
 #merge {
-  min-height: 27px;
+  min-height: 24px;
   font-size: 11.5px;
   white-space: nowrap;
   gap: 6px;
@@ -1570,18 +1585,6 @@ button.member.working:hover {
   .legend {
     flex-basis: 100%;
     margin: 0;
-  }
-  .switches {
-    flex: 1 0 100%;
-    gap: 8px;
-  }
-  #merge,
-  #toggleNeeds,
-  #toggleDepth {
-    min-height: 20px;
-    flex-direction: row;
-    gap: 4px;
-    font-size: 10.5px;
   }
   .range {
     flex: 1 1 0;
@@ -1741,8 +1744,6 @@ button.member.working:hover {
 
 /* Signal pills for needs-you and unread human-triggered replies */
 .pill-btn {
-  font-size: inherit;
-  line-height: inherit;
   cursor: pointer;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
@@ -1785,6 +1786,7 @@ button.member.working:hover {
   white-space: nowrap;
 }
 #toggleNeeds,
+#toggleUnread,
 #toggleDepth {
   min-height: 24px;
   font-size: 11.5px;
@@ -1792,6 +1794,7 @@ button.member.working:hover {
   gap: 6px;
 }
 #toggleNeeds i,
+#toggleUnread i,
 #toggleDepth i {
   width: 23px;
   height: 13px;
@@ -1800,6 +1803,7 @@ button.member.working:hover {
   border-radius: 8px;
 }
 #toggleNeeds i::before,
+#toggleUnread i::before,
 #toggleDepth i::before {
   content: '';
   width: 9px;
@@ -1811,9 +1815,111 @@ button.member.working:hover {
   justify-content: flex-end;
   background: var(--ny-2);
 }
+#toggleUnread[aria-checked='true'] i {
+  justify-content: flex-end;
+  background: var(--ur-2);
+}
 #toggleDepth[aria-checked='true'] i {
   justify-content: flex-end;
   background: var(--finished-2);
+}
+
+/* Pinned unread-replies track beneath scale / needs-you track */
+.track.unread-track {
+  position: sticky;
+  top: var(--ur-top, 46px);
+  z-index: 5;
+  background: var(--surface);
+}
+.track.unread-track .rail {
+  border-bottom: 1px solid color-mix(in srgb, var(--ur-2) 32%, var(--rule));
+  background: color-mix(in srgb, var(--ur-2) 4%, var(--surface));
+}
+.track.unread-track .ur-member {
+  padding: 0;
+  z-index: 6;
+  background: color-mix(in srgb, var(--ur-2) 5%, var(--surface));
+  border-bottom: 1px solid color-mix(in srgb, var(--ur-2) 32%, var(--rule));
+}
+.ur-row-btn {
+  width: 100%;
+  height: 100%;
+  padding: 0 8px 0 14px;
+  justify-content: flex-start;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ur-text);
+  text-align: left;
+  overflow: hidden;
+}
+.ur-row-btn:hover {
+  color: var(--ur-text);
+  background: color-mix(in srgb, var(--ur-2) 10%, transparent);
+}
+.ur-row-btn span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ur-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ur-2);
+  flex: none;
+}
+.ur-row-btn.has-active .ur-dot {
+  background: var(--ur-3);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ur-2) 22%, transparent);
+}
+.ur-badge {
+  font-style: normal;
+  font-size: 10.5px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ur-2) 20%, var(--surface));
+  color: var(--ur-text);
+  flex: none;
+  margin-left: auto;
+}
+.ur-seg,
+.ur-target {
+  position: absolute;
+  display: block;
+  appearance: none;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  overflow: hidden;
+  touch-action: manipulation;
+}
+.ur-seg {
+  pointer-events: none;
+  z-index: 2;
+}
+.ur-seg.lvl-1 {
+  background: var(--ur-1);
+}
+.ur-seg.lvl-2 {
+  background: var(--ur-2);
+}
+.ur-seg.lvl-3 {
+  background: var(--ur-3);
+}
+.ur-target {
+  z-index: 3;
+  background: transparent;
+  cursor: pointer;
+}
+.ur-target:focus-visible {
+  outline: 1px solid var(--ur-text);
+  outline-offset: 2px;
+}
+.ur-target.picked {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text), transparent 36%);
 }
 
 /* Pinned needs-you track directly beneath the time scale */
@@ -2081,23 +2187,40 @@ button.member.working:hover {
 }
 
 @media (max-width: 790px) {
-  .ny-row-btn {
+  .ny-row-btn,
+  .ur-row-btn {
     padding: 0 6px 0 10px;
     font-size: 12px;
   }
 }
 @media (max-width: 465px) {
   .switches {
-    gap: 7px;
+    gap: 6px 10px;
   }
+  #merge,
   #toggleNeeds,
+  #toggleUnread,
   #toggleDepth {
     font-size: 11px;
     gap: 4px;
   }
-  .ny-row-btn {
+  .ny-row-btn,
+  .ur-row-btn {
     padding-left: 8px;
     font-size: 11.5px;
+    gap: 4px;
+  }
+}
+@media (max-width: 361px) {
+  .switches {
+    gap: 5px 8px;
+  }
+  #merge,
+  #toggleNeeds,
+  #toggleUnread,
+  #toggleDepth {
+    min-height: 20px;
+    font-size: 10.5px;
     gap: 4px;
   }
 }
@@ -2171,7 +2294,8 @@ button.member.working:hover {
   flex: none;
 }
 @media (max-width: 320px) {
-  .ny-badge {
+  .ny-badge,
+  .ur-badge {
     display: none;
   }
   #tip.interactive {
