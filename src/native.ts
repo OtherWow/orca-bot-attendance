@@ -309,6 +309,7 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
         bot: botId,
         group,
         chatId: item.chatId,
+        ...(item.title ? { title: item.title } : {}),
         start: item.start,
         end: item.end,
         ...(item.snoozedUntil ? { snoozedUntil: item.snoozedUntil } : {})

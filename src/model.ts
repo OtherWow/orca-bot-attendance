@@ -33,6 +33,7 @@ export type NeedRecord = {
   bot: string
   group: string
   chatId: string
+  title?: string
   start: number
   end: number
   snoozedUntil?: number
@@ -365,6 +366,7 @@ export function activity(
   extras: { failed?: boolean; partial?: boolean; pending?: boolean; host?: string } = {}
 ) {
   const active = rows.filter((r) => r.active.length > 0).length
+  const tasks = rows.reduce((sum, r) => sum + r.active.length, 0)
   const waiting = rows.filter((r) => r.waiting.length > 0).length
   const unverified = rows.filter((r) => r.unknown).length
   const local = !extras.host || extras.host === 'local'
@@ -386,9 +388,10 @@ export function activity(
   )
   const uncertain = partial || pending
   const state = pending ? '同步中' : '待核实'
-  const label = active || !uncertain ? '进行中 ' + (uncertain ? '≥' : '') + active : state
-  const short = active || !uncertain ? (uncertain ? '≥' : '') + active + ' 进行中' : state
-  return { active, waiting, unverified, uncertain, label, short }
+  const suffix = tasks > active ? ' · ' + tasks + ' 并发' : ''
+  const label = active || !uncertain ? '进行中 ' + (uncertain ? '≥' : '') + active + suffix : state
+  const short = active || !uncertain ? (uncertain ? '≥' : '') + active + ' 进行中' + suffix : state
+  return { active, tasks, waiting, unverified, uncertain, label, short }
 }
 
 export function hostName(host: string, names?: Record<string, string>) {

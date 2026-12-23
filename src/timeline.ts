@@ -153,8 +153,11 @@ export function layout(row: Row, period: Period, width: number, density = 0) {
   }
   // Simultaneous work takes precedence over a wait in a different session.
   // No two runs overlap, and only exactly contiguous runs of one color join.
+  // Track concurrent depth (2 / 3+) in parallel so bars show multitasking intensity
+  // without altering deduplicated work totals or base segment geometry.
   const active = { working: 0, finished: 0, pause: 0 }
   const runs: Paint[] = []
+  const depthRuns: (Paint & { kind: 'working' | 'finished'; level: 2 | 3 })[] = []
   let previous = 0
   for (const { at, kind, delta } of changes.sort((x, y) => x.at - y.at)) {
     if (previous < at) {
@@ -163,6 +166,16 @@ export function layout(row: Row, period: Period, width: number, density = 0) {
         const last = runs.at(-1)
         if (last?.kind === color && last.b === previous) last.b = at
         else runs.push({ kind: color, a: previous, b: at })
+        if (color === 'working' || color === 'finished') {
+          const count = color === 'working' ? active.working + active.finished : active.finished
+          if (count >= 2) {
+            const level = Math.min(3, count) as 2 | 3
+            const prevDepth = depthRuns.at(-1)
+            if (prevDepth?.kind === color && prevDepth.level === level && prevDepth.b === previous)
+              prevDepth.b = at
+            else depthRuns.push({ kind: color, level, a: previous, b: at })
+          }
+        }
       }
     }
     active[kind] += delta
@@ -203,7 +216,8 @@ export function layout(row: Row, period: Period, width: number, density = 0) {
   }
   // Stabilize the 1 CSS pixel grid against rolling window translation.
   const gridOrigin = density > 0 ? Math.round(origin * density) / density : origin
-  return { items, targets: targets.map(project), gridOrigin }
+  const depths = depthRuns.filter((x) => x.b > from && x.a < to).map(project)
+  return { items, targets: targets.map(project), depths, gridOrigin }
 }
 // Touching paint gets one exterior clip. Optional visual joins bridge small
 // gaps on a CSS pixel grid, independent of the display density. Neither path

@@ -190,8 +190,13 @@ try {
     assert.match(await card.innerText(), /今日 \d+ 段 · 最近 23:25:00 → 23:55:00/)
     assert.equal(await card.locator('.profile-role').count(), 0)
     await checkTip()
+    // Hover-bridge: moving pointer into the member card keeps it open past grace window
+    const cardBox = await card.boundingBox()
+    await page.mouse.move(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2)
+    await page.waitForTimeout(280)
+    assert.ok(await card.isVisible(), 'member card must stay open when pointer moves onto it')
     await page.mouse.move(1, 1)
-    assert.ok(await tip.isHidden())
+    await tip.waitFor({ state: 'hidden' })
     await page.evaluate((value) => {
       window.snapshot = value
     }, pack(active))

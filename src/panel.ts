@@ -188,11 +188,13 @@ function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
       ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : '等待中') + ' · ' + waited
       : '已等 ' + waited + ' · 始于 ' + tipClock(n.start)
   const num = n.number > 0 ? `<span class="pop-num mono">#${n.number}</span>` : ''
+  const statusChip = mode === 'history' ? '<span class="pop-status done">已处理</span>' : ''
+  const titleHtml = n.title ? `<div class="pop-item-title" title="${esc(n.title)}">${esc(n.title)}</div>` : ''
   const actionBtn =
     mode === 'ignored'
       ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">恢复</button>`
       : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">忽略</button>`
-  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}</div><div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
+  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
 }
 function renderNeedsDrawer() {
   const todayStart = midnightBJ(now)
@@ -212,7 +214,7 @@ function renderNeedsDrawer() {
       <div><small>当前等我确认</small><time>${active.length} 条</time></div>
       <div><small>今日等待总计</small><time>${duration(todayTotal)}</time></div>
     </div>
-    <p class="sub">仅统计本机确认事项（去重并发、不计入 Bot 工时），不含事项正文内容。</p>
+    <p class="sub">仅统计本机确认事项（去重并发、不计入 Bot 工时）；事项标题仅在本机内存态展示、不写入插件存储。</p>
     <div class="drawer-section-head"><h3>当前等待中 <small>· ${active.length} 条</small></h3></div>
     <div class="drawer-list">${active.length ? active.map((n) => needRowHtml(n, 'active')).join('') : '<div class="empty">当前没有待你确认的事项</div>'}</div>
     ${
@@ -516,7 +518,9 @@ function render() {
   $('active').textContent = summary.label
   $('active').classList.toggle('live', !summary.uncertain || summary.active > 0)
   $('active').classList.toggle('unchecked', summary.uncertain && !summary.active)
-  $('active').title = summary.uncertain ? '仅统计已确认进行中的 Bot。尚有来源待核实。' : '按 Bot 去重'
+  const activeHint = summary.tasks > summary.active ? ' · 共 ' + summary.tasks + ' 个并行会话/子任务' : ''
+  $('active').title =
+    (summary.uncertain ? '仅统计已确认进行中的 Bot。尚有来源待核实。' : '按 Bot 去重') + activeHint
   const showPeer = origin
     ? origin !== 'local'
     : book.bots.some((b) => b.host !== 'local') || !!book.remoteWarnings?.length
@@ -782,17 +786,27 @@ async function jumpTo(req: {
   groupId?: string
   chatId?: string
 }) {
+  const payload: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
+    kind: req.kind
+  }
+  if (req.botId) payload.botId = req.botId
+  if (req.groupId) payload.groupId = req.groupId
+  if (req.chatId) payload.chatId = req.chatId
   try {
-    const res = await orca.plugin.request('attendance.jump', req)
+    const res = await orca.plugin.request('attendance.jump', payload)
     if (res?.ok) {
       dismiss()
       return
     }
     if (res?.reason === 'permission') toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
     else if (res?.reason === 'remote') toast('暂仅支持跳转本机窗口')
+    else if (res?.reason === 'failed') toast('窗口跳转失败，请稍后重试')
     else toast('未找到可打开的对应窗口')
-  } catch {
-    toast('窗口跳转失败，请确认插件权限已授权')
+  } catch (err) {
+    const code = (err as { code?: string })?.code
+    if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted')
+      toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
+    else toast('窗口跳转失败，请稍后重试')
   }
 }
 const tip = $('tip'),
@@ -801,7 +815,7 @@ let choices: string[] = []
 let hotMember: HTMLButtonElement | undefined
 let hot = '',
   pinned = false
-let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' = ''
+let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' | 'member-card' = ''
 let activeNeedSegKey = ''
 let tipCloseTimer = 0
 function cancelDismiss() {
@@ -985,7 +999,7 @@ function showNeedSegmentTip(button: HTMLButtonElement, pin = false, fromTick = f
   activeNeedSegKey = key
   pinned = pin
   allParts.hidden = true
-  const ongoing = seg.records.some((r) => isNeedActive(r, now))
+  const ongoing = seg.records.some((r) => isNeedActive(r, now)) && seg.b >= now - 1500
   const rangeStr = tipClock(seg.a) + ' → ' + (ongoing ? '截至 ' : '') + tipClock(seg.b)
   const durStr = duration(seg.b - seg.a)
   if (fromTick && !tip.hidden) {
@@ -1077,6 +1091,10 @@ function memberCard(r: Row) {
   ].filter(Boolean)
   const count = r.active.length > 1 ? ' ×' + r.active.length : ''
   const specialty = typeof bot.specialty === 'string' ? bot.specialty.trim() : ''
+  const jumpAction =
+    bot.host === 'local'
+      ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(bot.id)}">打开窗口 ↗</button>`
+      : ''
   return `<div class="profile-head">${avatar(bot.agent)}
     <strong>${esc(bot.name)}</strong>
     <div class="profile-badges"><span class="state ${esc(r.state)}"><b class="dot"></b>${esc(labelText(r.state) + count)}</span>
@@ -1085,27 +1103,49 @@ function memberCard(r: Row) {
     ${specialty ? '<p class="profile-role">' + esc(specialty) + '</p>' : ''}
     ${group.value ? '<small>仅统计「' + esc(source(group.value)) + '」</small>' : ''}
     <div class="stats">
-      <div><small>今日时长</small><time>${esc(duration(r.today))}</time></div>
-      <div><small>当前进行中</small><time>${r.timed.length ? esc(duration(r.elapsed)) : '—'}</time></div>
+      <div><small>今日时长</small><time class="profile-today" data-profile-bot="${esc(bot.id)}">${esc(duration(r.today))}</time></div>
+      <div><small>当前进行中</small><time class="profile-elapsed">${r.timed.length ? esc(duration(r.elapsed)) : '—'}</time></div>
     </div>
     <p class="profile-activity">${esc(notes.join(' · '))}</p>
     ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
-    <small class="profile-hint">点击查看近 30 天工作记录</small>`
+    <div class="profile-foot"><small class="profile-hint">点击查看近 30 天工作记录</small>${jumpAction}</div>`
 }
-function showMemberCard(button: HTMLButtonElement) {
+function showMemberCard(button: HTMLButtonElement, fromTick = false) {
   const row = visibleRows.find((r) => r.bot.id === button.dataset.bot)
   if (!row || !chart.contains(button) || drawer.open || upgrade.open) return dismiss()
+  if (fromTick && tipCloseTimer !== 0) return
+  if (!fromTick) cancelDismiss()
   if (hotMember !== button) {
     dismiss()
     clearProbe()
     hotMember = button
-    tip.classList.remove('pinned')
+    interactiveMode = 'member-card'
+    tip.classList.remove('pinned', 'interactive')
     tip.classList.add('member-card')
     allParts.hidden = true
     button.setAttribute('aria-describedby', 'tipText')
   }
-  $('tipText').innerHTML = memberCard(row)
+  if (fromTick && !tip.hidden && hotMember === button) {
+    const todayEl = tip.querySelector<HTMLElement>('.profile-today')
+    const elapsedEl = tip.querySelector<HTMLElement>('.profile-elapsed')
+    const stateEl = tip.querySelector<HTMLElement>('.profile-badges .state')
+    const nextToday = duration(row.today)
+    const nextElapsed = row.timed.length ? duration(row.elapsed) : '—'
+    const nextState = labelText(row.state) + (row.active.length > 1 ? ' ×' + row.active.length : '')
+    if (
+      todayEl?.dataset.profileBot === row.bot.id &&
+      elapsedEl &&
+      stateEl?.textContent === nextState
+    ) {
+      if (todayEl.textContent !== nextToday) todayEl.textContent = nextToday
+      if (elapsedEl.textContent !== nextElapsed) elapsedEl.textContent = nextElapsed
+      return
+    }
+  }
+  const html = memberCard(row)
+  if ($('tipText').innerHTML !== html) $('tipText').innerHTML = html
   tip.hidden = false
+  if (fromTick) return
   const rect = button.getBoundingClientRect()
   const { width, height } = tip.getBoundingClientRect()
   const right = rect.right + 8
@@ -1133,7 +1173,7 @@ function showTip(button: HTMLElement) {
   html += cluster ? clusterTip(data, sortedPieces(cluster)) : singleTip(data)
   const selectedIndex = choices.indexOf(key)
   if (choices.length > 1 && selectedIndex >= 0) {
-    html += `<div class="overlap">此处 ${selectedIndex + 1} / ${choices.length} · 再点切换</div>`
+    html += `<div class="overlap">此处 ${selectedIndex + 1} / ${choices.length} · 再点切换（并发 ${choices.length} 路）</div>`
     if (!cluster) {
       for (const id of choices) {
         const sibling = byKey.get(id)
@@ -1397,7 +1437,7 @@ function draw(rows: Row[]) {
   }
   const body = rows
     .map((r) => {
-      const { items, targets, gridOrigin } = layout(
+      const { items, targets, depths, gridOrigin } = layout(
         r,
         period,
         dataWidth,
@@ -1406,12 +1446,14 @@ function draw(rows: Row[]) {
       const name = esc(r.bot.name),
         host = displayHost(r.bot.host)
       const outside = r.elsewhere.length ? ' · 其他来源进行中' : ''
+      const concurMeta = r.active.length > 1 ? ' · 并发 ' + r.active.length + ' 路' : ''
       const meta =
         name +
         ' · ' +
         esc(host) +
         ' · ' +
         labelText(r.state) +
+        concurMeta +
         (r.unclocked.length ? ' · 起点待核实，未计时' : '') +
         outside +
         ' · 今日 ' +
@@ -1435,8 +1477,19 @@ function draw(rows: Row[]) {
           corners(startRadius ? ry : 0, endRadius ? ry : 0)
         )
       }
-      const segment = (item: (typeof items)[number], style: string) =>
-        '<i aria-hidden="true" class="segment ' + item.kind + '" style="' + style + '"></i>'
+      const depthOverlay = (box: { x: number; w: number }, onlyKind?: 'working' | 'finished') =>
+        depths
+          .filter((d) => (!onlyKind || d.kind === onlyKind) && d.x + d.w > box.x && d.x < box.x + box.w)
+          .map((d) => {
+            const left = Math.max(0, d.x - box.x)
+            const right = Math.min(box.w, d.x + d.w - box.x)
+            const width = right - left
+            if (width <= 0.1) return ''
+            return `<b aria-hidden="true" class="depth ${d.kind} c${d.level}" style="left:${left}px;width:${width}px"></b>`
+          })
+          .join('')
+      const segment = (item: (typeof items)[number], style: string, inner = '') =>
+        '<i aria-hidden="true" class="segment ' + item.kind + '" style="' + style + '">' + inner + '</i>'
       const groups = contours(
         items,
         devicePixelRatio,
@@ -1446,17 +1499,37 @@ function draw(rows: Row[]) {
       )
       const bars = groups
         .map((group) => {
-          if (group.parts.length === 1) return segment(group.parts[0], position(group))
+          if (group.parts.length === 1) {
+            const p = group.parts[0]
+            const inner = p.kind === 'pause' ? '' : depthOverlay(group, p.kind)
+            return segment(p, position(group), inner)
+          }
           // Paint single-color silhouettes once. Repainting overlapping ends
           // would cancel the antialiasing of the shared rounded contour.
-          if (group.parts.every((p) => p.kind === group.parts[0].kind))
-            return segment(group.parts[0], position(group))
+          if (group.parts.every((p) => p.kind === group.parts[0].kind)) {
+            const p = group.parts[0]
+            const inner = p.kind === 'pause' ? '' : depthOverlay(group, p.kind)
+            return segment(p, position(group), inner)
+          }
           const layers = group.parts
             .filter((part) => part.kind !== 'finished')
             .map((part) => fitPiece(part, group))
-            .map((part) => segment(part, 'left:' + (part.x - group.x) + 'px;width:' + part.w + 'px'))
+            .map((part) =>
+              segment(
+                part,
+                'left:' + (part.x - group.x) + 'px;width:' + part.w + 'px',
+                part.kind === 'working' ? depthOverlay(part, 'working') : ''
+              )
+            )
             .join('')
-          return '<i aria-hidden="true" class="contour" style="' + position(group) + '">' + layers + '</i>'
+          return (
+            '<i aria-hidden="true" class="contour" style="' +
+            position(group) +
+            '">' +
+            depthOverlay(group, 'finished') +
+            layers +
+            '</i>'
+          )
         })
         .join('')
       // Map confirmed pieces (including overlapping sessions) to the
@@ -1518,6 +1591,10 @@ function draw(rows: Row[]) {
           )
         })
         .join('')
+      const concurBadge =
+        r.active.length > 1
+          ? '<em class="concur mono" title="当前并行运行 ' + r.active.length + ' 个会话/子任务">×' + r.active.length + '</em>'
+          : ''
       return (
         '<div class="track" style="height:' +
         height +
@@ -1531,6 +1608,7 @@ function draw(rows: Row[]) {
         name +
         '</span>' +
         (outside ? '<em>群外</em>' : '') +
+        concurBadge +
         '</button><div class="rail">' +
         grid +
         bars +
@@ -1578,7 +1656,7 @@ function draw(rows: Row[]) {
     Array.from(chart.querySelectorAll('button'))
       .find((b) => (b.dataset.key || b.dataset.bot || b.dataset.nyKey) === activeKey)
       ?.focus({ preventScroll: true })
-  if (hotMember) showMemberCard(hotMember)
+  if (hotMember) showMemberCard(hotMember, true)
   else if (hot) {
     const btn = Array.from(chart.querySelectorAll('button')).find((b) => b.dataset.key === hot)
     if (btn) showTip(btn)
@@ -1654,10 +1732,10 @@ function hover(e: PointerEvent) {
   }
   const member = memberButton(e)
   if (member) {
+    cancelDismiss()
     if (hotMember !== member) showMemberCard(member)
     return
   }
-  if (hotMember) dismiss()
   const old = choices,
     wasGap = overGap
   const b = hit(e)
@@ -1669,7 +1747,7 @@ function hover(e: PointerEvent) {
       old.some((k, i) => choices[i] !== k))
   )
     showTip(b)
-  else if (!b && interactiveMode === 'needs-seg') scheduleDismiss()
+  else if (!b && (interactiveMode === 'needs-seg' || interactiveMode === 'member-card')) scheduleDismiss()
   else if (!b && hot && !segmentFocused()) dismiss()
 }
 const segmentFocused = () => document.activeElement?.matches('.target:focus-visible')
@@ -1677,7 +1755,7 @@ chart.addEventListener('pointerover', hover)
 chart.addEventListener('pointermove', hover)
 chart.addEventListener('pointerleave', () => {
   if (pinned) return
-  if (interactiveMode === 'needs-seg') {
+  if (interactiveMode === 'needs-seg' || interactiveMode === 'member-card') {
     scheduleDismiss()
     return
   }
@@ -1741,12 +1819,11 @@ function handleInteractiveAction(e: Event) {
     if (el.dataset.dismissReply && el.dataset.dismissEnd) {
       dismissReply(el.dataset.dismissReply, Number(el.dataset.dismissEnd))
     }
-    void jumpTo({
-      kind,
-      botId: el.dataset.jumpBot || undefined,
-      groupId: el.dataset.jumpGroup || undefined,
-      chatId: el.dataset.jumpChat || undefined
-    })
+    const req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = { kind }
+    if (el.dataset.jumpBot) req.botId = el.dataset.jumpBot
+    if (el.dataset.jumpGroup) req.groupId = el.dataset.jumpGroup
+    if (el.dataset.jumpChat) req.chatId = el.dataset.jumpChat
+    void jumpTo(req)
     return true
   }
   if (el.dataset.dismissReply && el.dataset.dismissEnd) {

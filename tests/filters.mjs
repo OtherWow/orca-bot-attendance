@@ -96,7 +96,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.5.0', version: '1.5.1', notes: '', ...next }
+          return { current: '1.5.1', version: '1.5.2', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -138,6 +138,10 @@ try {
           },
           async request(name, opts) {
             if (name === 'attendance.jump') {
+              // Ensure payload is strict JSON (no undefined property values) as Orca host requires.
+              for (const [k, v] of Object.entries(opts || {})) {
+                if (v === undefined) throw Object.assign(Error('invalid_params: ' + k), { code: 'invalid_params' })
+              }
               mock.jumpCalls.push(opts)
               return { ok: true }
             }
@@ -285,7 +289,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.5.0')
+  assert.equal(await page.innerText('footer #version'), 'v1.5.1')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -393,19 +397,19 @@ try {
     const dialog = page.getByRole('dialog', { name: '工作面板更新' })
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.0')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.1')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
     await push({ stage: 'checking', message: '正在检查更新…' })
-    await push({ stage: 'available', message: '发现新版本 v1.5.1', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.5.2', notes: '通过 Orca 更新' })
     await page.evaluate(() => {
       window.mock.resume()
       delete window.mock.release
     })
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.1', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.2', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.1')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.2')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     for (const light of [false, true]) {
@@ -430,12 +434,12 @@ try {
     await push({ stage: 'installing', message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…' })
     assert.ok(await page.isDisabled('#getRelease'))
     await push({ stage: 'installing', message: '目录已刷新，正在通过 Orca 安装更新…' })
-    await push({ stage: 'updated', current: '1.5.1', message: '已更新至 v1.5.1，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.5.2', message: '已更新至 v1.5.2，等待面板重新加载' })
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.5.1')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.1')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.1，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.5.2')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.2')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.2，等待面板重新加载')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
@@ -444,7 +448,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.5.1' })
+      await queue({ stage, message, notes, current: '1.5.2' })
       await page.click('#getRelease')
       assert.equal(await page.innerText('#updateMessage'), message)
       assert.equal(await page.textContent('#releaseNotes'), notes)
@@ -469,7 +473,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.5.0', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.5.1', 'ignore pushes while closed')
     await page.waitForTimeout(2150)
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
     await queue(
@@ -719,10 +723,15 @@ try {
       { ...book.groups[0], workspace: 'folder:00000000-1111-2222-3333-444444444441' },
       ...book.groups.slice(1)
     ],
+    sessions: [
+      ...book.sessions,
+      { ...session(local, 'home', 'working', 25), sid: 'local-concur-1' },
+      { ...session(local, '', 'working', 12), sid: 'local-concur-2' }
+    ],
     needsYou: [
-      { uid: 'ny-1', number: 201, bot: local.id, group: 'home', chatId: 'bot-group-member-00000000-1111-2222-3333-444444444441', start: now - 3600_000, end: 0 },
-      { uid: 'ny-2', number: 202, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444442', start: now - 1800_000, end: 0 },
-      { uid: 'ny-3', number: 203, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444443', start: now - 7200_000, end: now - 5400_000 }
+      { uid: 'ny-1', number: 201, bot: local.id, group: 'home', chatId: 'bot-group-member-00000000-1111-2222-3333-444444444441', title: '确认发布 v1.5.1 权限', start: now - 3600_000, end: 0 },
+      { uid: 'ny-2', number: 202, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444442', title: '核对并发显示方案', start: now - 1800_000, end: 0 },
+      { uid: 'ny-3', number: 203, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444443', title: '已处理历史事项', start: now - 7200_000, end: now - 5400_000 }
     ],
     unreadReplies: [
       { key: local.id + '|00000000-1111-2222-3333-444444444442', bot: local.id, group: '', sid: '00000000-1111-2222-3333-444444444442', end: now - 120_000, ackAt: 0 },
@@ -732,12 +741,16 @@ try {
   await refreshSnapshot(pack(withSignals))
   assert.equal(await page.innerText('#needsPill'), '等我确认 2')
   assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+  assert.match(await page.innerText('#active'), /进行中 ≥?5 · 6 并发/)
+  assert.equal(await page.locator('button.member[data-bot="local/Dev Local"] em.concur').innerText(), '×2')
+  assert.ok((await page.locator('.depth.working.c2').count()) >= 1)
   assert.equal(await page.locator('.needs-you-track').count(), 1)
   assert.ok((await page.locator('.ny-seg.lvl-2').count()) >= 1)
   // Hover-bridge: hover needsPill -> move pointer into #tip.interactive -> stays open past grace timer!
   const pillBox = await page.locator('#needsPill').boundingBox()
   await page.mouse.move(pillBox.x + pillBox.width / 2, pillBox.y + pillBox.height / 2)
   await page.locator('#tip.interactive').waitFor()
+  assert.match(await page.locator('#tip.interactive').innerText(), /确认发布 v1\.5\.1 权限/)
   const tipBox = await page.locator('#tip.interactive').boundingBox()
   await page.mouse.move(tipBox.x + tipBox.width / 2, tipBox.y + tipBox.height / 2)
   await page.waitForTimeout(320)
@@ -772,6 +785,8 @@ try {
   // Historical ignored item remains visible and restorable in the needs drawer
   const histSeg = page.locator('.ny-target').first()
   await histSeg.click()
+  assert.equal(await page.locator('#tip .pop-status.done').innerText(), '已处理')
+  assert.doesNotMatch(await page.locator('#tip .ny-seg-range').innerText(), /截至/)
   await page.locator('#tip [data-ignore-need="ny-3"]').click()
   await page.click('#nyRowBtn')
   await page.locator('#detail [data-restore-need="ny-3"]').click()

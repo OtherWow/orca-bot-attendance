@@ -64,6 +64,13 @@ function panelFilters(raw: JsonValue) {
     sort: typeof f.sort === 'string' && ['today', 'start', 'name'].includes(f.sort) ? f.sort : 'state'
   }
 }
+const persistable = (b: Book): Book =>
+  b.needsYou?.some((n) => n.title !== undefined)
+    ? {
+        ...b,
+        needsYou: b.needsYou.map(({ title: _title, ...rest }) => rest)
+      }
+    : b
 const encode = (b: Book) => deflateRawSync(JSON.stringify(b)).toString('base64')
 export function restore(value: unknown): Book {
   if (value === null) return empty()
@@ -180,14 +187,14 @@ export function start(
       book.hostNames,
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid]),
-      book.needsYou?.map((n) => [n.uid, n.start, n.end, n.snoozedUntil ?? 0]),
+      book.needsYou?.map((n) => [n.uid, n.start, n.end, n.snoozedUntil ?? 0, n.title ?? '']),
       book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt]),
       book.warnings
     ])
     const changed = signature !== lastState
     if (writing && (changed || !persisted || now - persisted >= 24000 || issue)) {
       try {
-        await orca.storage.set(STORE, encode(book))
+        await orca.storage.set(STORE, encode(persistable(book)))
         persisted = now
         issue = ''
       } catch {

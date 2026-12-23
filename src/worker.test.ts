@@ -3156,7 +3156,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.0')
+  assert.equal(VERSION, '1.5.1')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3598,14 +3598,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.1']) {
+    for (const after of [VERSION, '1.5.2']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.1')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.2')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3655,13 +3655,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.1' })
+  const partial = releaseFixture({ after: '1.5.2' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.1')
+  assert.equal(result.current, '1.5.2')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.1')
+  assert.equal(result.message, '已更新至 v1.5.2')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
@@ -3799,7 +3799,7 @@ test('worker release requests stay idle during snapshots and ticks and are dispo
   }
 })
 
-test('buildNeedIntervals reconstructs historical, active and snoozed needs_you windows without titles', () => {
+test('buildNeedIntervals reconstructs historical, active and snoozed needs_you windows with bounded titles', () => {
   const now = t + 3600_000
   const cutoff = t - 86400_000
   const rows = [
@@ -3809,6 +3809,7 @@ test('buildNeedIntervals reconstructs historical, active and snoozed needs_you w
       number: 101,
       botId: 'b',
       chatId: sid,
+      title: '  核对   发布清单  ' + 'A'.repeat(150),
       status: 'needs_you',
       snoozedUntil: null,
       createdAt: t - 5000,
@@ -3885,6 +3886,8 @@ test('buildNeedIntervals reconstructs historical, active and snoozed needs_you w
   const u3 = intervals.find((x) => x.uid === 'u3')
   assert.deepEqual([u1Closed?.start, u1Closed?.end], [t, t + 600_000])
   assert.deepEqual([u1Open?.start, u1Open?.end], [t + 1200_000, 0])
+  assert.equal(u1Open?.title?.length, 120)
+  assert.ok(u1Open?.title?.startsWith('核对 发布清单 A'))
   assert.equal(u2?.snoozedUntil, now + 3600_000)
   assert.deepEqual([u3?.start, u3?.end], [t + 10_000, t + 50_000])
 })
@@ -4148,4 +4151,90 @@ test('attendance.jump validates local allowlists, focuses live chat panes and fa
     await stop()
     await worker.deactivate()
   }
+})
+
+test('needsYou titles are delivered in memory snapshot but stripped before persisting to storage', async () => {
+  const botWs = 'folder:' + testId(1)
+  const secretTitle = '仅内存展示的待确认事项标题'
+  const host = mockHost()
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: 'b', name: 'A', workspace: botWs, home: solo, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: null,
+            needsYou: [
+              {
+                uid: 'ny-mem-only',
+                number: 404,
+                botId: 'b',
+                chatId: solo,
+                title: secretTitle,
+                start: t - 60_000,
+                end: 0
+              }
+            ]
+          }),
+          () => t,
+          0,
+          async () => ({ hosts: ['local'], omitted: [], partial: false, rows: [] })
+        )
+      }
+    },
+    { host }
+  )
+  try {
+    const live = await worker.request('attendance.read')
+    assert.equal(live.needsYou?.length, 1)
+    assert.equal(live.needsYou?.[0].title, secretTitle)
+    const packed = await worker.request('attendance.snapshot', { refresh: false })
+    const unpacked = restore(packed)
+    assert.equal(unpacked.needsYou?.[0].title, secretTitle)
+    const storedRaw = host.data().storage['attendance.v1']
+    assert.equal(typeof storedRaw, 'string')
+    const saved = restore(storedRaw)
+    assert.equal(saved.needsYou?.length, 1)
+    assert.equal(saved.needsYou?.[0].uid, 'ny-mem-only')
+    assert.equal(saved.needsYou?.[0].title, undefined)
+    assert.equal(JSON.stringify(saved).includes(secretTitle), false)
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('activity reports total concurrent tasks and layout emits 2/3+ depth bands without duplicating work hours', () => {
+  const now = t + 3600_000
+  const b: Book = {
+    ...empty(),
+    at: now,
+    bots: [{ id: 'local/b', host: 'local', name: 'A', workspace: 'folder:' + testId(1), agent: 'codex', ok: true }],
+    sessions: [
+      { bot: 'local/b', sid: solo, group: '', state: 'working', at: t, since: t, seen: now, lost: false, outcome: '' },
+      { bot: 'local/b', sid, group: 'local/g', state: 'working', at: t + 600_000, since: t + 600_000, seen: now, lost: false, outcome: '' },
+      { bot: 'local/b', sid: other, group: 'local/g', state: 'working', at: t + 1200_000, since: t + 1200_000, seen: now, lost: false, outcome: '' }
+    ]
+  }
+  const r = describe(b, b.bots[0], '', now)
+  assert.equal(r.active.length, 3)
+  assert.equal(r.today, 3_600_000)
+  const summary = activity(b, [r], now)
+  assert.equal(summary.active, 1)
+  assert.equal(summary.tasks, 3)
+  assert.equal(summary.label, '进行中 1 · 3 并发')
+  assert.equal(summary.short, '1 进行中 · 3 并发')
+  const { items, depths } = layout(r, { from: t, to: now }, 360)
+  assert.equal(items.length, 1)
+  assert.deepEqual(
+    depths.map((d) => [d.kind, d.level, d.a - t, d.b - t]),
+    [
+      ['working', 2, 600_000, 1_200_000],
+      ['working', 3, 1_200_000, 3_600_000]
+    ]
+  )
 })

@@ -180,6 +180,7 @@ export type RawNeedInterval = {
   number: number
   botId: string
   chatId: string
+  title?: string
   start: number
   end: number
   snoozedUntil?: number
@@ -613,6 +614,7 @@ export type NeedEventRow = {
   number: number
   botId: string
   chatId: string | null
+  title?: string | null
   status: string
   snoozedUntil: number | null
   createdAt: number
@@ -623,8 +625,8 @@ export type NeedEventRow = {
   evTo: string | null
 }
 
-// Reconstruct exact needs_you intervals from items + status events without ever
-// reading item titles, descriptions or comments.
+// Reconstruct exact needs_you intervals from items + status events.
+// Titles are bounded to 120 chars for local in-memory display only (never persisted to disk).
 export function buildNeedIntervals(
   rows: readonly NeedEventRow[],
   now: number,
@@ -633,7 +635,10 @@ export function buildNeedIntervals(
   const byUid = new Map<
     string,
     {
-      meta: Pick<NeedEventRow, 'uid' | 'number' | 'botId' | 'chatId' | 'status' | 'snoozedUntil' | 'createdAt' | 'updatedAt' | 'closedAt'>
+      meta: Pick<
+        NeedEventRow,
+        'uid' | 'number' | 'botId' | 'chatId' | 'status' | 'snoozedUntil' | 'createdAt' | 'updatedAt' | 'closedAt'
+      > & { title?: string }
       events: { at: number; from: string; to: string }[]
     }
   >()
@@ -641,12 +646,14 @@ export function buildNeedIntervals(
     if (typeof r.uid !== 'string' || !r.uid || typeof r.botId !== 'string' || !r.botId) continue
     let entry = byUid.get(r.uid)
     if (!entry) {
+      const title = cleanText(r.title).replace(/\s+/g, ' ').slice(0, 120) || undefined
       entry = {
         meta: {
           uid: r.uid,
           number: Number.isSafeInteger(r.number) ? r.number : 0,
           botId: r.botId,
           chatId: typeof r.chatId === 'string' ? r.chatId : '',
+          ...(title ? { title } : {}),
           status: typeof r.status === 'string' ? r.status : '',
           snoozedUntil: typeof r.snoozedUntil === 'number' && Number.isSafeInteger(r.snoozedUntil) ? r.snoozedUntil : null,
           createdAt: typeof r.createdAt === 'number' ? r.createdAt : 0,
@@ -668,6 +675,13 @@ export function buildNeedIntervals(
   const out: RawNeedInterval[] = []
   for (const { meta, events } of byUid.values()) {
     events.sort((a, b) => a.at - b.at)
+    const base = {
+      uid: meta.uid,
+      number: meta.number,
+      botId: meta.botId,
+      chatId: meta.chatId || '',
+      ...(meta.title ? { title: meta.title } : {})
+    }
     let openAt = 0
     for (const ev of events) {
       if (ev.to === 'needs_you') {
@@ -675,14 +689,7 @@ export function buildNeedIntervals(
       } else if (ev.from === 'needs_you') {
         const start = openAt || (validTime(meta.createdAt, ev.at) ? meta.createdAt : 0)
         if (start && ev.at > start && ev.at >= cutoff) {
-          out.push({
-            uid: meta.uid,
-            number: meta.number,
-            botId: meta.botId,
-            chatId: meta.chatId || '',
-            start,
-            end: ev.at
-          })
+          out.push({ ...base, start, end: ev.at })
         }
         openAt = 0
       }
@@ -693,10 +700,7 @@ export function buildNeedIntervals(
         (validTime(meta.updatedAt, now) ? meta.updatedAt : validTime(meta.createdAt, now) ? meta.createdAt : 0)
       if (start) {
         out.push({
-          uid: meta.uid,
-          number: meta.number,
-          botId: meta.botId,
-          chatId: meta.chatId || '',
+          ...base,
           start,
           end: 0,
           ...(meta.snoozedUntil && meta.snoozedUntil > now ? { snoozedUntil: meta.snoozedUntil } : {})
@@ -710,14 +714,7 @@ export function buildNeedIntervals(
             ? meta.updatedAt
             : 0
       if (end && end >= cutoff) {
-        out.push({
-          uid: meta.uid,
-          number: meta.number,
-          botId: meta.botId,
-          chatId: meta.chatId || '',
-          start: openAt,
-          end
-        })
+        out.push({ ...base, start: openAt, end })
       }
     }
   }
@@ -732,12 +729,12 @@ export async function readNeedsYou(baseRoot = root, now = Date.now()): Promise<R
     join(baseRoot, 'bot-items.sqlite'),
     `
     WITH scoped AS MATERIALIZED (
-      SELECT uid, number, owner_bot_id botId, chat_id chatId, status, snoozed_until snoozedUntil,
+      SELECT uid, number, owner_bot_id botId, chat_id chatId, title, status, snoozed_until snoozedUntil,
              created_at createdAt, updated_at updatedAt, closed_at closedAt
       FROM items
       WHERE status = 'needs_you' OR updated_at >= ? OR closed_at >= ?
     )
-    SELECT s.uid, s.number, s.botId, s.chatId, s.status, s.snoozedUntil, s.createdAt, s.updatedAt, s.closedAt,
+    SELECT s.uid, s.number, s.botId, s.chatId, s.title, s.status, s.snoozedUntil, s.createdAt, s.updatedAt, s.closedAt,
            e.created_at evAt, e.data->>'$.from' evFrom, e.data->>'$.to' evTo
     FROM scoped s
     LEFT JOIN item_events e ON e.item_uid = s.uid AND e.kind = 'status'

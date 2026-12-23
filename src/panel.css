@@ -401,7 +401,11 @@ h3 {
 }
 :root {
   --finished: #99cfff;
+  --finished-2: #5ba8f5;
+  --finished-3: #2b7ce5;
   --running: #53d789;
+  --running-2: #2ac068;
+  --running-3: #14964c;
   --paused: #f47272;
   --sample: #f7d268;
   --now: #ed945c;
@@ -418,7 +422,11 @@ h3 {
   --toolbar: #f6f7fb;
   --selected: #e2e6ec;
   --finished: #62abea;
+  --finished-2: #2f80d4;
+  --finished-3: #1857a4;
   --running: #2dae68;
+  --running-2: #1c8b4f;
+  --running-3: #0e6837;
   --now: #b65221;
   --ny-1: #e4b56a;
   --ny-2: #cc801c;
@@ -1597,6 +1605,7 @@ button.member.working:hover {
 }
 
 #tip.member-card {
+  pointer-events: auto;
   width: 348px;
   max-width: min(360px, calc(100vw - 12px));
   background: var(--surface);
@@ -1676,9 +1685,17 @@ button.member.working:hover {
   color: var(--blue);
   border-color: var(--edge);
 }
-.profile-hint {
+.profile-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   border-top: 1px solid var(--rule);
   padding-top: 8px;
+}
+.profile-hint {
+  border-top: 0;
+  padding-top: 0;
 }
 @media (max-width: 360px) {
   #tip.member-card {
@@ -2052,8 +2069,67 @@ button.member.working:hover {
     gap: 6px;
   }
 }
+.member em.concur {
+  color: var(--mint);
+  font-size: 10.5px;
+  font-weight: 650;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--mint) 15%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--mint) 30%, transparent);
+  margin-left: auto;
+  flex: none;
+}
+.depth {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+.depth.finished.c2 {
+  background: var(--finished-2);
+}
+.depth.finished.c3 {
+  background: var(--finished-3);
+}
+.depth.working.c2 {
+  background: var(--running-2);
+}
+.depth.working.c3 {
+  background: var(--running-3);
+}
+.pop-item-title {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text);
+  margin: 2px 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.pop-row.is-history {
+  opacity: 0.84;
+}
+.pop-row.is-history .pop-item-title {
+  color: var(--dim);
+}
+.pop-status.done {
+  font-size: 10px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--lift);
+  border: 1px solid var(--edge);
+  color: var(--soft);
+  flex: none;
+}
 @media (max-width: 320px) {
-  .ny-badge {
+  .ny-badge,
+  .member em.concur {
     display: none;
   }
   #tip.interactive {
