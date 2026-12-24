@@ -9,19 +9,16 @@ import {
   needDuration,
   observe,
   scopedNeeds,
-  scopedUnreadHistory,
   scopedUnreadReplies,
   total,
-  unreadDuration,
   type Book,
   type NeedRecord,
   type Signal,
-  type Span,
-  type UnreadInterval
+  type Span
 } from './model.ts'
 import { assemble, buildNeedIntervals, parseSessionAcks, type Inputs, sessionFromPane, sidebarHost } from './source.ts'
-import { computeUnreadIntervals, computeUnreadReplies } from './native.ts'
-import { layoutNeeds, layoutUnread } from './timeline.ts'
+import { computeUnreadReplies } from './native.ts'
+import { layoutNeeds } from './timeline.ts'
 import { restore, start, fromEvent } from './worker.ts'
 
 const t = new Date(2026, 11, 10, 12).getTime()
@@ -3174,7 +3171,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.3')
+  assert.equal(VERSION, '1.5.4')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3616,14 +3613,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.4']) {
+    for (const after of [VERSION, '1.5.5']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.4')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.5')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3673,13 +3670,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.4' })
+  const partial = releaseFixture({ after: '1.5.5' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.4')
+  assert.equal(result.current, '1.5.5')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.4')
+  assert.equal(result.message, '已更新至 v1.5.5')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
@@ -4244,13 +4241,10 @@ test('needsYou and unreadReplies titles are delivered in memory snapshot but str
     assert.equal(live.needsYou?.[0].title, secretTitle)
     assert.equal(live.unreadReplies?.length, 1)
     assert.equal(live.unreadReplies?.[0].title, secretChat)
-    assert.equal(live.unreadHistory?.length, 1)
-    assert.equal(live.unreadHistory?.[0].title, secretChat)
     const packed = await worker.request('attendance.snapshot', { refresh: false })
     const unpacked = restore(packed)
     assert.equal(unpacked.needsYou?.[0].title, secretTitle)
     assert.equal(unpacked.unreadReplies?.[0].title, secretChat)
-    assert.equal(unpacked.unreadHistory?.[0].title, secretChat)
     const storedRaw = host.data().storage['attendance.v1']
     assert.equal(typeof storedRaw, 'string')
     const saved = restore(storedRaw)
@@ -4259,8 +4253,6 @@ test('needsYou and unreadReplies titles are delivered in memory snapshot but str
     assert.equal(saved.needsYou?.[0].title, undefined)
     assert.equal(saved.unreadReplies?.length, 1)
     assert.equal(saved.unreadReplies?.[0].title, undefined)
-    assert.equal(saved.unreadHistory?.length, 1)
-    assert.equal(saved.unreadHistory?.[0].title, undefined)
     assert.equal(JSON.stringify(saved).includes(secretTitle), false)
     assert.equal(JSON.stringify(saved).includes(secretChat), false)
   } finally {
@@ -4300,215 +4292,13 @@ test('activity reports total concurrent tasks and layout emits 2/3+ depth bands 
   )
 })
 
-test('computeUnreadIntervals and layoutUnread reconstruct active/historical waiting windows and 3-level intensity', () => {
-  const botWs = 'folder:' + testId(1)
-  const bots = [{ id: 'local/b', host: 'local', name: 'A', workspace: botWs, agent: 'codex', ok: true }]
-  const links = new Map([[sid, { gid: 'g', bot: 'b', former: 0 }]])
-  const now = t + 3600_000
-  const turns = [
-    {
-      workspace: botWs,
-      sid: solo,
-      uid: '1/1',
-      start: t + 300_000,
-      end: t + 600_000,
-      phase: 'completed',
-      result: 'success',
-      last: 'settled',
-      at: t + 600_000,
-      personal: 1,
-      personTurns: 2,
-      convName: 'Home'
-    },
-    {
-      workspace: botWs,
-      sid: solo,
-      uid: '1/2',
-      submitted: t + 1200_000,
-      start: t + 1250_000,
-      end: t + 1800_000,
-      phase: 'completed',
-      result: 'success',
-      last: 'settled',
-      at: t + 1800_000,
-      personal: 1,
-      personTurns: 2,
-      convName: 'Home'
-    },
-    {
-      workspace: botWs,
-      sid: testId(8),
-      uid: '1/1',
-      start: t + 1500_000,
-      end: t + 1600_000,
-      phase: 'completed',
-      result: 'success',
-      last: 'settled',
-      at: t + 1600_000,
-      personal: 1,
-      personTurns: 0,
-      convName: 'Cron'
-    },
-    {
-      workspace: botWs,
-      sid,
-      uid: '1/1',
-      start: t + 1900_000,
-      end: t + 2100_000,
-      phase: 'completed',
-      result: 'success',
-      last: 'settled',
-      at: t + 2100_000,
-      personal: 0
-    }
-  ]
-  const intervals = computeUnreadIntervals(
-    turns,
-    bots,
-    links,
-    [{ gid: 'g', sid, at: t + 1899_000 }],
-    { [sid]: t + 2700_000 },
-    new Set(),
-    now
-  )
-  assert.equal(intervals.length, 3)
-  const active = intervals.find((u) => u.end === 0)
-  assert.equal(active?.start, t + 1800_000)
-  assert.equal(active?.title, '主聊天')
-  const firstDirect = intervals.find((u) => u.start === t + 600_000)
-  assert.equal(firstDirect?.end, t + 1200_000)
-  const groupHist = intervals.find((u) => u.sid === sid)
-  assert.equal(groupHist?.end, t + 2700_000)
-
-  const later = computeUnreadIntervals(
-    turns,
-    bots,
-    links,
-    [{ gid: 'g', sid, at: t + 1899_000 }],
-    { [sid]: now + 600_000, [solo]: now + 120_000 },
-    new Set(),
-    now + 600_000,
-    intervals
-  )
-  assert.equal(later.find((u) => u.sid === sid)?.end, t + 2700_000)
-  assert.equal(later.find((u) => u.start === t + 1800_000)?.end, now + 120_000)
-
-  const bookWithUnread: Book = {
+test('restore strips legacy unreadHistory field from persisted v1.5.3 snapshots', async () => {
+  const { deflateRawSync } = await import('node:zlib')
+  const legacy = {
     ...empty(),
-    unreadHistory: [
-      ...intervals,
-      { uid: 'u3', bot: 'local/b', group: '', sid: testId(9), start: t + 2200_000, end: t + 2500_000 }
-    ]
+    unreadHistory: [{ uid: 'legacy', bot: 'local/b', group: '', sid: solo, start: t, end: t + 5000 }]
   }
-  const scoped = scopedUnreadHistory(bookWithUnread, {})
-  assert.equal(scoped.length, 4)
-  assert.equal(unreadDuration(scoped, t, now, now), 2_400_000)
-  const segs = layoutUnread(scoped, { from: t, to: now }, 360, now)
-  assert.ok(segs.some((s) => s.level === 2))
-  assert.ok(segs.some((s) => s.level === 3))
-  const afterDismiss = scopedUnreadHistory(bookWithUnread, { ['local/b|' + solo]: t + 1800_000 })
-  assert.equal(afterDismiss.length, 3)
-  assert.equal(afterDismiss.some((u) => u.end === 0), false)
-
-  // Edge cases: < 1000ms instant read skipped, runningSids closes open interval,
-  // queued follow-up (submitted < prev.end) closes prev without leaking open,
-  // and incremental read closes older open previous interval when a new turn arrives.
-  const instant = computeUnreadIntervals(
-    [
-      {
-        workspace: botWs,
-        sid: solo,
-        uid: '1/1',
-        start: t + 100_000,
-        end: t + 200_000,
-        phase: 'completed',
-        result: 'success',
-        last: 'settled',
-        at: t + 200_000,
-        personal: 1,
-        personTurns: 1
-      }
-    ],
-    bots,
-    links,
-    [],
-    { [solo]: t + 200_500 },
-    new Set(),
-    now
-  )
-  assert.equal(instant.length, 0)
-
-  const queued = computeUnreadIntervals(
-    [
-      {
-        workspace: botWs,
-        sid: solo,
-        uid: '1/1',
-        start: t + 100_000,
-        end: t + 200_000,
-        phase: 'completed',
-        result: 'success',
-        last: 'settled',
-        at: t + 200_000,
-        personal: 1,
-        personTurns: 2
-      },
-      {
-        workspace: botWs,
-        sid: solo,
-        uid: '1/2',
-        submitted: t + 190_000,
-        start: t + 200_200,
-        end: t + 300_000,
-        phase: 'completed',
-        result: 'success',
-        last: 'settled',
-        at: t + 300_000,
-        personal: 1,
-        personTurns: 2
-      }
-    ],
-    bots,
-    links,
-    [],
-    {},
-    new Set(),
-    now
-  )
-  assert.equal(queued.length, 1)
-  assert.equal(queued[0].start, t + 300_000)
-  assert.equal(queued[0].end, 0)
-
-  const closedByRunning = computeUnreadIntervals([], bots, links, [], {}, new Set([solo]), now, queued)
-  assert.equal(closedByRunning.length, 1)
-  assert.equal(closedByRunning[0].end, now)
-
-  const incClosed = computeUnreadIntervals(
-    [
-      {
-        workspace: botWs,
-        sid: solo,
-        uid: '1/3',
-        submitted: t + 450_000,
-        start: t + 460_000,
-        end: t + 500_000,
-        phase: 'completed',
-        result: 'success',
-        last: 'settled',
-        at: t + 500_000,
-        personal: 1,
-        personTurns: 3
-      }
-    ],
-    bots,
-    links,
-    [],
-    {},
-    new Set(),
-    now,
-    queued
-  )
-  assert.equal(incClosed.length, 2)
-  assert.equal(incClosed.find((u) => u.start === t + 300_000)?.end, t + 450_000)
-  assert.equal(incClosed.find((u) => u.start === t + 500_000)?.end, 0)
+  const encoded = deflateRawSync(JSON.stringify(legacy)).toString('base64')
+  const restored = restore(encoded) as Record<string, unknown>
+  assert.equal('unreadHistory' in restored, false)
 })

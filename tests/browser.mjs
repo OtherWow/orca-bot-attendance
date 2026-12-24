@@ -63,9 +63,9 @@ try {
               window.releaseCalls.push(opts.action)
               return {
                 stage: 'available',
-                current: '1.5.3',
-                version: '1.5.4',
-                message: '发现新版本 v1.5.4',
+                current: '1.5.4',
+                version: '1.5.5',
+                message: '发现新版本 v1.5.5',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -82,7 +82,7 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.5.3')
+  assert.equal(await page.innerText('#version'), 'v1.5.4')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')
@@ -133,14 +133,7 @@ try {
   }
   await page.setViewportSize({
     width: 673,
-    height: Math.max(
-      860,
-      (book.bots.length +
-        (book.needsYou?.length ? 1 : 0) +
-        (book.unreadHistory?.length || book.unreadReplies?.length ? 1 : 0)) *
-        25 +
-        310
-    )
+    height: Math.max(860, (book.bots.length + (book.needsYou?.length ? 1 : 0)) * 25 + 310)
   })
   await page.waitForFunction(
     () =>

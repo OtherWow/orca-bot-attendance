@@ -414,10 +414,6 @@ h3 {
   --ny-3: #f5b547;
   --ny-text: #f3c46b;
   --unread: #7cc4ff;
-  --ur-1: #5bc4f54d;
-  --ur-2: #5bc4f58f;
-  --ur-3: #5bc4f5d9;
-  --ur-text: #7cd4fc;
   --toolbar: #1c1d20;
   --tick: #2d3035;
   --selected: #2d3036;
@@ -437,10 +433,6 @@ h3 {
   --ny-3: #9d5708;
   --ny-text: #834a08;
   --unread: #195b8c;
-  --ur-1: #1976b440;
-  --ur-2: #1976b480;
-  --ur-3: #0e588c;
-  --ur-text: #195b8c;
   --tick: #e1e5ed;
 }
 main {
@@ -1786,7 +1778,6 @@ button.member.working:hover {
   white-space: nowrap;
 }
 #toggleNeeds,
-#toggleUnread,
 #toggleDepth {
   min-height: 24px;
   font-size: 11.5px;
@@ -1794,7 +1785,6 @@ button.member.working:hover {
   gap: 6px;
 }
 #toggleNeeds i,
-#toggleUnread i,
 #toggleDepth i {
   width: 23px;
   height: 13px;
@@ -1803,7 +1793,6 @@ button.member.working:hover {
   border-radius: 8px;
 }
 #toggleNeeds i::before,
-#toggleUnread i::before,
 #toggleDepth i::before {
   content: '';
   width: 9px;
@@ -1815,111 +1804,9 @@ button.member.working:hover {
   justify-content: flex-end;
   background: var(--ny-2);
 }
-#toggleUnread[aria-checked='true'] i {
-  justify-content: flex-end;
-  background: var(--ur-2);
-}
 #toggleDepth[aria-checked='true'] i {
   justify-content: flex-end;
   background: var(--finished-2);
-}
-
-/* Pinned unread-replies track beneath scale / needs-you track */
-.track.unread-track {
-  position: sticky;
-  top: var(--ur-top, 46px);
-  z-index: 5;
-  background: var(--surface);
-}
-.track.unread-track .rail {
-  border-bottom: 1px solid color-mix(in srgb, var(--ur-2) 32%, var(--rule));
-  background: color-mix(in srgb, var(--ur-2) 4%, var(--surface));
-}
-.track.unread-track .ur-member {
-  padding: 0;
-  z-index: 6;
-  background: color-mix(in srgb, var(--ur-2) 5%, var(--surface));
-  border-bottom: 1px solid color-mix(in srgb, var(--ur-2) 32%, var(--rule));
-}
-.ur-row-btn {
-  width: 100%;
-  height: 100%;
-  padding: 0 8px 0 14px;
-  justify-content: flex-start;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--ur-text);
-  text-align: left;
-  overflow: hidden;
-}
-.ur-row-btn:hover {
-  color: var(--ur-text);
-  background: color-mix(in srgb, var(--ur-2) 10%, transparent);
-}
-.ur-row-btn span {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ur-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--ur-2);
-  flex: none;
-}
-.ur-row-btn.has-active .ur-dot {
-  background: var(--ur-3);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ur-2) 22%, transparent);
-}
-.ur-badge {
-  font-style: normal;
-  font-size: 10.5px;
-  line-height: 15px;
-  padding: 0 5px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--ur-2) 20%, var(--surface));
-  color: var(--ur-text);
-  flex: none;
-  margin-left: auto;
-}
-.ur-seg,
-.ur-target {
-  position: absolute;
-  display: block;
-  appearance: none;
-  min-width: 0;
-  border: 0;
-  padding: 0;
-  margin: 0;
-  overflow: hidden;
-  touch-action: manipulation;
-}
-.ur-seg {
-  pointer-events: none;
-  z-index: 2;
-}
-.ur-seg.lvl-1 {
-  background: var(--ur-1);
-}
-.ur-seg.lvl-2 {
-  background: var(--ur-2);
-}
-.ur-seg.lvl-3 {
-  background: var(--ur-3);
-}
-.ur-target {
-  z-index: 3;
-  background: transparent;
-  cursor: pointer;
-}
-.ur-target:focus-visible {
-  outline: 1px solid var(--ur-text);
-  outline-offset: 2px;
-}
-.ur-target.picked {
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text), transparent 36%);
 }
 
 /* Pinned needs-you track directly beneath the time scale */
@@ -2020,17 +1907,50 @@ button.member.working:hover {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text), transparent 36%);
 }
 
-/* Interactive hovercard with hover-bridge */
+/* Interactive hovercard with hover-bridge & draggable width */
+#tipResize {
+  display: none;
+}
 #tip.interactive {
   pointer-events: auto;
-  width: 344px;
-  max-width: min(376px, calc(100vw - 14px));
+  width: min(var(--pop-w, 440px), calc(100vw - 14px));
+  max-width: min(760px, calc(100vw - 14px));
   background: var(--surface);
   color: var(--text);
-  padding: 11px 12px;
+  padding: 11px 14px 11px 12px;
   border-radius: 11px;
   line-height: 1.5;
   box-shadow: 0 10px 30px #0005, 0 2px 6px #0002;
+}
+#tip.interactive #tipResize {
+  display: block;
+  position: absolute;
+  top: 8px;
+  right: 0;
+  bottom: 8px;
+  width: 10px;
+  cursor: ew-resize;
+  touch-action: none;
+}
+#tip.interactive #tipResize::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: 3px;
+  width: 3px;
+  height: 28px;
+  transform: translateY(-50%);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--soft) 40%, transparent);
+  transition: background-color 0.12s ease, height 0.12s ease;
+}
+#tip.interactive #tipResize:hover::after,
+#tip.interactive.resizing #tipResize::after {
+  background: var(--blue);
+  height: 44px;
+}
+#tip.interactive.resizing {
+  user-select: none;
 }
 .pop-head {
   display: flex;
@@ -2052,7 +1972,7 @@ button.member.working:hover {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 240px;
+  max-height: min(320px, 55dvh);
   overflow-y: auto;
 }
 .pop-row {
@@ -2187,8 +2107,7 @@ button.member.working:hover {
 }
 
 @media (max-width: 790px) {
-  .ny-row-btn,
-  .ur-row-btn {
+  .ny-row-btn {
     padding: 0 6px 0 10px;
     font-size: 12px;
   }
@@ -2199,13 +2118,11 @@ button.member.working:hover {
   }
   #merge,
   #toggleNeeds,
-  #toggleUnread,
   #toggleDepth {
     font-size: 11px;
     gap: 4px;
   }
-  .ny-row-btn,
-  .ur-row-btn {
+  .ny-row-btn {
     padding-left: 8px;
     font-size: 11.5px;
     gap: 4px;
@@ -2217,7 +2134,6 @@ button.member.working:hover {
   }
   #merge,
   #toggleNeeds,
-  #toggleUnread,
   #toggleDepth {
     min-height: 20px;
     font-size: 10.5px;
@@ -2294,8 +2210,7 @@ button.member.working:hover {
   flex: none;
 }
 @media (max-width: 320px) {
-  .ny-badge,
-  .ur-badge {
+  .ny-badge {
     display: none;
   }
   #tip.interactive {

@@ -29,7 +29,6 @@ import {
   type Point,
   type Session,
   type Span,
-  type UnreadInterval,
   type UnreadReply
 } from './model.ts'
 
@@ -333,16 +332,6 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
       now,
       data.incremental ? b.unreadReplies : undefined
     )
-    b.unreadHistory = computeUnreadIntervals(
-      data.turns,
-      sample.bots,
-      links,
-      data.groupOwnerTurns ?? [],
-      data.sessionAcks,
-      runningSids,
-      now,
-      b.unreadHistory
-    )
   }
   b.localAt = now
   b.localWarnings = warnings
@@ -426,175 +415,6 @@ export function computeUnreadReplies(
     }
   }
   return [...byKey.values()].sort((a, b) => b.end - a.end).slice(0, 60)
-}
-
-export function computeUnreadIntervals(
-  turns: readonly LocalTurn[],
-  bots: readonly Bot[],
-  links: ReadonlyMap<string, { gid: string; bot: string; former: number }>,
-  groupOwnerTurns: readonly GroupOwnerTurn[],
-  sessionAcks: Readonly<Record<string, number>>,
-  runningSids: ReadonlySet<string>,
-  now: number,
-  previous?: readonly UnreadInterval[]
-): UnreadInterval[] {
-  const cutoff = now - UNREAD_WINDOW
-  const ownerTimesBySid = new Map<string, number[]>()
-  for (const row of groupOwnerTurns) {
-    let list = ownerTimesBySid.get(row.sid)
-    if (!list) {
-      list = []
-      ownerTimesBySid.set(row.sid, list)
-    }
-    list.push(row.at)
-  }
-  for (const list of ownerTimesBySid.values()) list.sort((a, b) => a - b)
-
-  const prevByUid = new Map<string, UnreadInterval>()
-  const byUid = new Map<string, UnreadInterval>()
-  if (previous) {
-    for (const item of previous) {
-      if ((item.end || now) < cutoff) continue
-      prevByUid.set(item.uid, item)
-    }
-  }
-
-  type HumanCompleted = {
-    uid: string
-    bot: string
-    group: string
-    sid: string
-    title?: string
-    turnStart: number
-    start: number
-  }
-  const bySid = new Map<string, HumanCompleted[]>()
-  for (const t of turns) {
-    if (t.parent || !t.end || t.phase !== 'completed' || t.result === 'unconfirmed') continue
-    if (!validTime(t.end, now) || t.end < cutoff) continue
-    const bot = bots.find((v) => v.workspace === t.workspace)
-    if (!bot || !/^(bot-group-member-)?[a-f0-9-]{36}$/i.test(t.sid)) continue
-    const isGroup = t.sid.startsWith('bot-group-member-')
-    let human = false
-    if (!isGroup) {
-      human = t.personal === 1 && typeof t.personTurns === 'number' && t.personTurns > 0
-    } else {
-      const ownerTimes = ownerTimesBySid.get(t.sid)
-      if (ownerTimes) {
-        for (const ownerAt of ownerTimes) {
-          if (ownerAt <= t.end && t.start >= ownerAt - 5000 && t.start <= ownerAt + 300_000) {
-            human = true
-            break
-          }
-        }
-      }
-    }
-    if (!human) continue
-    const m = links.get(t.sid)
-    const group =
-      m && (m.former || 'local/' + m.bot === bot.id)
-        ? 'local/' + m.gid
-        : isGroup
-          ? '?'
-          : ''
-    const rawConv = typeof t.convName === 'string' ? t.convName.trim().replace(/\s+/g, ' ').slice(0, 80) : ''
-    const title = !isGroup && rawConv ? (rawConv === 'Home' ? '主聊天' : rawConv) : undefined
-    const uid = bot.id + '|' + t.sid + '|' + t.end
-    const turnStart = Math.min(
-      t.end,
-      [t.submitted, t.requested, t.start].find((v) => typeof v === 'number' && validTime(v, now)) ?? t.end
-    )
-    let list = bySid.get(t.sid)
-    if (!list) {
-      list = []
-      bySid.set(t.sid, list)
-    }
-    list.push({ uid, bot: bot.id, group, sid: t.sid, ...(title ? { title } : {}), turnStart, start: t.end })
-  }
-
-  for (const list of bySid.values()) list.sort((a, b) => a.start - b.start)
-
-  // Reconcile previous intervals AFTER building bySid so incremental reads still
-  // close an older open interval when a follow-up turn or owner message arrives.
-  for (const item of prevByUid.values()) {
-    if (item.end > 0) {
-      byUid.set(item.uid, item)
-      continue
-    }
-    const sidList = bySid.get(item.sid) ?? []
-    const nextTurn = sidList.find((x) => x.uid !== item.uid && x.start > item.start)
-    const ownerTimes = ownerTimesBySid.get(item.sid) ?? []
-    const nextOwnerAt = ownerTimes.find((at) => at > item.start)
-    let nextHumanStart = 0
-    if (nextTurn) nextHumanStart = Math.max(item.start, nextTurn.turnStart)
-    if (nextOwnerAt && (!nextHumanStart || nextOwnerAt < nextHumanStart)) nextHumanStart = nextOwnerAt
-    const ackAt = sessionAcks[item.sid] ?? 0
-    let end = 0
-    if (nextHumanStart > 0) {
-      end = ackAt >= item.start && ackAt <= nextHumanStart ? Math.min(ackAt, now) : Math.min(nextHumanStart, now)
-    } else if (runningSids.has(item.sid)) {
-      end = ackAt >= item.start ? Math.min(ackAt, now) : now
-    } else if (ackAt >= item.start) {
-      end = Math.min(ackAt, now)
-    }
-    if (end > 0) {
-      if (end - item.start >= 1000) byUid.set(item.uid, { ...item, end })
-    } else {
-      byUid.set(item.uid, item)
-    }
-  }
-
-  for (const [sid, list] of bySid) {
-    const ackAt = sessionAcks[sid] ?? 0
-    const ownerTimes = ownerTimesBySid.get(sid) ?? []
-    for (let i = 0; i < list.length; i++) {
-      const cur = list[i]
-      const prev = prevByUid.get(cur.uid)
-      if (prev && prev.end > 0) {
-        byUid.set(cur.uid, {
-          ...prev,
-          group: cur.group,
-          ...(cur.title ? { title: cur.title } : {})
-        })
-        continue
-      }
-      const nextTurn = list[i + 1]
-      const nextOwnerAt = ownerTimes.find((at) => at > cur.start)
-      let nextHumanStart = 0
-      if (nextTurn && nextTurn.start > cur.start) nextHumanStart = Math.max(cur.start, nextTurn.turnStart)
-      if (nextOwnerAt && (!nextHumanStart || nextOwnerAt < nextHumanStart)) nextHumanStart = nextOwnerAt
-
-      let end = 0
-      if (nextHumanStart > 0) {
-        end = ackAt >= cur.start && ackAt <= nextHumanStart ? Math.min(ackAt, now) : Math.min(nextHumanStart, now)
-      } else if (runningSids.has(sid)) {
-        end = ackAt >= cur.start ? Math.min(ackAt, now) : now
-      } else if (ackAt >= cur.start) {
-        end = Math.min(ackAt, now)
-      } else {
-        end = 0
-      }
-
-      if (end > 0 && end - cur.start < 1000) {
-        byUid.delete(cur.uid)
-        continue
-      }
-      byUid.set(cur.uid, {
-        uid: cur.uid,
-        bot: cur.bot,
-        group: cur.group,
-        sid: cur.sid,
-        ...(cur.title ? { title: cur.title } : {}),
-        start: cur.start,
-        end
-      })
-    }
-  }
-
-  return [...byUid.values()]
-    .filter((r) => (r.end || now) >= cutoff && (r.end === 0 || r.end > r.start))
-    .sort((a, b) => (a.end === 0 ? 0 : 1) - (b.end === 0 ? 0 : 1) || b.start - a.start)
-    .slice(0, 300)
 }
 
 export function syncPeers(
