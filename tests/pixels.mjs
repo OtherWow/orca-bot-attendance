@@ -192,9 +192,9 @@ try {
   assert.match(await key(), /\|2\|/)
   await page.mouse.click(...center(g[0]))
   const first = await key()
+  assert.equal(await page.locator('#tip .tip-part.current').count(), 2)
   await page.mouse.click(...center(g[0]))
-  const second = await key()
-  assert.notEqual(first, second)
+  assert.ok(await page.isHidden('#tip'))
   await page.mouse.click(...center(g[0]))
   assert.equal(await key(), first)
   await page.keyboard.press('Escape')
@@ -207,21 +207,17 @@ try {
   await page.keyboard.press('Escape')
   const xy = [g[4].x + 17, g[4].y + g[4].h / 2]
   await page.mouse.move(...xy)
-  assert.match(await page.locator('#tip').innerText(), /1 \/ 3/)
-  const keys = new Set()
-  for (let i = 0; i < 3; i++) {
-    await page.mouse.click(...xy)
-    keys.add(await key())
+  assert.match(await page.locator('#tip').innerText(), /并发 3 路/)
+  assert.equal(await page.locator('#tip .tip-part.current').count(), 3)
+  const anchor = await key()
+  for (const input of [() => page.mouse.click(...xy), () => page.touchscreen.tap(...xy)]) {
+    await input()
+    assert.ok(await page.isVisible('#tip.pinned'))
+    assert.equal(await key(), anchor)
+    assert.equal(await page.locator('#tip .tip-part.current').count(), 3)
+    await input()
+    assert.ok(await page.isHidden('#tip'))
   }
-  assert.equal(keys.size, 3)
-  await page.keyboard.press('Escape')
-  const taps = new Set()
-  for (let i = 0; i < 3; i++) {
-    await page.touchscreen.tap(...xy)
-    taps.add(await key())
-  }
-  assert.deepEqual(taps, keys)
-  await page.keyboard.press('Escape')
   await targets.nth(5).focus()
   for (let i = 5; i < 8; i++) {
     assert.equal(await key(), await targets.nth(i).getAttribute('data-key'))
@@ -262,7 +258,8 @@ try {
   assert.equal(firstBar.width, 9)
   const point = [firstBar.x + 2, firstBar.y + 8]
   await page.mouse.move(...point)
-  assert.match(await page.innerText('#tip'), /此处为间隔，未计时/)
+  assert.match(await page.innerText('#tip'), /空档未计时/)
+  assert.equal(await page.locator('#tip .tip-part.current').count(), 0)
   await page.touchscreen.tap(...point)
   await page.tap('#allParts')
   assert.equal(await page.locator('#detail .event').count(), 3)

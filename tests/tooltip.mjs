@@ -89,8 +89,30 @@ const tomorrow = Date.parse('2026-12-17T01:00:00+08:00')
 const cross = {
   ...book,
   at: tomorrow,
-  history: [span('night', '23:45:00', tomorrow - 40 * 60000)],
+  history: [
+    { ...span('night', '23:45:00', tomorrow - 40 * 60000, 'wide'), worker: true, end: 0, result: 'lost' }
+  ],
   pauses: []
+}
+const example = {
+  ...book,
+  bots: [{ ...book.bots[0], name: '协作助手', host: 'peer' }],
+  hostNames: { peer: 'Orchid' },
+  groups: [],
+  history: [
+    span('main', '09:00:00', '09:17:12', ''),
+    { ...span('lost', '09:04:45', '09:08:25', ''), end: 0, result: 'lost' },
+    { ...span('resumed', 0, '09:20:20', ''), resume: at('09:18:00') },
+    span('next', '09:21:00', '09:23:00', ''),
+    span('later', '09:24:00', '09:26:00', ''),
+    span('last', '09:27:00', '09:28:31', ''),
+    { ...span('solo', '12:00:00', '12:28:12', ''), waits: [[at('12:00:00'), at('12:00:06')]] }
+  ],
+  pauses: [
+    { ...span('wait1', '17:00:00', '17:17:00', ''), result: 'blocked' },
+    { ...span('wait2', '17:18:00', '17:40:00', ''), result: 'blocked' },
+    { ...span('waiting', '23:10:00', now, ''), end: 0, result: 'blocked' }
+  ]
 }
 const pack = (value) => deflateRawSync(JSON.stringify(value)).toString('base64')
 const browser = await chromium.launch({
@@ -129,6 +151,8 @@ try {
   const target = (sid) => page.locator('.target[data-key*="|' + sid + '|"]')
   const ranges = () => tip.locator('.tip-time').allTextContents()
   const lengths = () => tip.locator('.tip-len').allTextContents()
+  const highlighted = () => tip.locator('.tip-part.current .tip-time').allTextContents()
+  const effective = () => tip.locator('.tip-summary time').innerText()
   async function hover(sid, index = 0) {
     const box = await target(sid).nth(index).boundingBox()
     const point = [box.x + box.width / 2, box.y + box.height / 2]
@@ -145,7 +169,10 @@ try {
         })
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
       }
-      const contrast = Array.from(el.querySelectorAll('strong, time, small, span, p, .overlap'), (text) => {
+      const texts = el.querySelectorAll(
+        'strong, time, small, span, p, .tip-note, .tip-foot, #allParts:not([hidden])'
+      )
+      const contrast = Array.from(texts, (text) => {
         let bg = text
         while (getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)') bg = bg.parentElement
         const a = luminance(getComputedStyle(bg).backgroundColor)
@@ -155,14 +182,21 @@ try {
       const rect = el.getBoundingClientRect()
       return {
         inside: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
-        overflow: [document.documentElement, el, el.querySelector('#tipText')].some(
-          (n) => n.scrollWidth > n.clientWidth
-        ),
+        overflow: [
+          document.documentElement,
+          el,
+          ...el.querySelectorAll('#tipText, .tip-part, .tip-tags, .tip-summary')
+        ].some((n) => n.scrollWidth > n.clientWidth),
         singleLine: [...el.querySelectorAll('.tip-time')].every((t) => t.getBoundingClientRect().height < 24),
         aligned: [...el.querySelectorAll('.tip-part')].every((row) => {
           const time = row.querySelector('.tip-time').getBoundingClientRect()
           const len = row.querySelector('.tip-len').getBoundingClientRect()
-          return len.left > time.right && len.top < time.bottom
+          const tags = row.querySelector('.tip-tags')?.getBoundingClientRect()
+          return (
+            len.left > time.right &&
+            len.top < time.bottom &&
+            (!tags || tags.top >= time.bottom || (tags.left >= time.right && tags.right <= len.left))
+          )
         }),
         contrast: Math.min(...contrast)
       }
@@ -172,13 +206,30 @@ try {
       JSON.stringify(metrics)
     )
     assert.doesNotMatch(await tip.innerText(), /\d{4}-\d{2}-\d{2}/)
+    if (await tip.locator('.tip-head').count()) {
+      assert.doesNotMatch(
+        await tip.innerText(),
+        /单独会话|已结束|此处 \d+ \/|再点切换|仅合并显示|配对 · |记录不完整/
+      )
+      for (const time of await ranges()) {
+        assert.match(
+          time,
+          /^(?:\d\d\/\d\d )?\d\d:\d\d:\d\d – (?:(?:\d\d\/\d\d )?\d\d:\d\d:\d\d|进行中|受阻)$/
+        )
+      }
+    }
   }
-  async function openAll(point, expected) {
+  async function openAll(point, expected, work) {
     await page.mouse.click(...point)
     assert.equal(await page.innerText('#allParts'), '查看全部 ' + expected.length + ' 段 ›')
+    assert.equal(await tip.locator('.tip-foot').count(), 0)
     await checkTip()
     await page.tap('#allParts')
     await page.locator('dialog[open]').waitFor()
+    assert.equal(
+      await page.innerText('#detail .sub'),
+      `有效 ${work} · 共 ${expected.length} 段 · 间隔与并发均不重复计时`
+    )
     assert.deepEqual(await page.locator('#detail .event time').allTextContents(), expected)
     await page.click('#close')
   }
@@ -256,7 +307,11 @@ try {
     }
     await hover('edge')
     assert.equal(await card.count(), 0)
-    assert.equal((await ranges())[0], '23:25:00 → 23:45:00')
+    assert.equal((await ranges())[0], '23:25:00 – 23:45:00')
+    await hover('live')
+    assert.equal((await ranges()).at(-1), '23:54:55 – 进行中')
+    assert.equal(await tip.locator('.tip-badge.live').innerText(), '进行中')
+    await checkTip()
     await page.mouse.move(1, 1)
     await page.focus('#zoom')
     await page.keyboard.press('Tab')
@@ -296,74 +351,142 @@ try {
       await target('edge').waitFor()
       await checkMember(width)
       await hover('edge')
-      assert.deepEqual(await ranges(), ['23:25:00 → 23:55:00'])
+      assert.deepEqual(await ranges(), ['23:25:00 – 23:55:00'])
+      assert.equal(await tip.locator('.tip-head strong').innerText(), 'Test Bot')
+      assert.equal(await tip.locator('.tip-host').innerText(), '本机')
+      assert.equal(await tip.locator('.tip-summary, .tip-foot, .tip-note').count(), 0)
       await checkTip()
       await hover('middle')
-      assert.deepEqual(await ranges(), ['12:00:06 → 12:28:12'])
-      assert.match(await tip.innerText(), /时长 00:28:06/)
+      assert.deepEqual(await ranges(), ['12:00:06 – 12:28:12'])
+      assert.deepEqual(await lengths(), ['00:28:06'])
+      assert.equal(await tip.locator('.tip-tags .group').textContent(), book.groups[2].name)
       const box = await tip.boundingBox()
-      assert.ok(box.width <= Math.min(420, width - 18))
+      assert.ok(box.width <= Math.min(440, width - 18))
       if (width >= 673) assert.ok(box.width > 310)
       await checkTip()
 
-      const split = ['08:00:06 → 08:02:10', '08:05:13 → 08:08:12']
+      const split = ['08:00:06 – 08:02:10', '08:05:13 – 08:08:12']
       const point = await hover('split')
       assert.deepEqual(await ranges(), split)
       assert.deepEqual(await lengths(), ['00:02:04', '00:02:59'])
+      assert.equal(await effective(), '00:05:03')
       const text = await tip.innerText()
-      assert.match(text, /仅合并显示 · 间隔不计时（共 2 段）/)
-      assert.doesNotMatch(text, /08:00:06 → 08:08:12/)
-      for (const label of ['一组 · 已结束', '1 个缺口未计时', '模型重试 2 次'])
-        assert.equal(text.split(label).length, 2)
-      assert.match(text, /点击后可查看全部 2 段/)
+      assert.doesNotMatch(text, /08:00:06 .* 08:08:12/)
+      assert.equal(await tip.locator('.tip-summary .group').innerText(), '一组')
+      assert.equal(await tip.locator('.tip-tags').count(), 0)
+      assert.equal(await tip.locator('.tip-note').innerText(), '1 个缺口未计时 · 模型重试 2 次')
+      assert.equal(await tip.locator('.tip-foot').innerText(), '点击查看明细')
       await checkTip()
-      await openAll(point, split)
+      await openAll(point, split, '00:05:03')
 
-      const mixed = ['10:00:00 → 10:40:00', '10:02:00 → 10:35:00', '10:43:30 → 11:15:00']
+      const mixed = ['10:00:00 – 10:40:00', '10:02:00 – 10:35:00', '10:43:30 – 11:15:00']
       const inside = await hover('inside')
       assert.deepEqual(await ranges(), mixed)
       assert.deepEqual(await lengths(), ['00:40:00', '00:33:00', '00:31:30'])
-      assert.deepEqual(await tip.locator('.tip-meta').allTextContents(), [
-        '一组 · 已结束',
-        '二组 & <B> · 子会话 · 已结束',
-        '二组 & <B> · 已结束'
+      assert.equal(await effective(), '01:11:30')
+      assert.deepEqual(await tip.locator('.tip-tags .group').allTextContents(), [
+        '一组',
+        '二组 & <B>',
+        '二组 & <B>'
       ])
-      assert.match(await tip.innerText(), /此处 1 \/ 2 · 再点切换/)
-      assert.doesNotMatch(await tip.innerText(), /10:00:00 → 11:15:00/)
+      assert.equal(await tip.locator('.tip-tags .worker').innerText(), '子任务')
+      assert.equal(await tip.locator('.tip-summary .concurrent').innerText(), '并发 2 路')
+      assert.deepEqual(await highlighted(), mixed.slice(0, 2))
+      assert.doesNotMatch(await tip.innerText(), /10:00:00 .* 11:15:00/)
       await checkTip()
       await page.mouse.click(...inside)
+      assert.ok(await page.isVisible('#allParts'))
+      assert.deepEqual(await highlighted(), mixed.slice(0, 2))
       await page.mouse.click(...inside)
-      assert.match(await tip.innerText(), /此处 2 \/ 2 · 再点切换/)
-      await page.keyboard.press('Escape')
       assert.ok(await tip.isHidden())
       if (width === 1080) {
         const a = await target('first').boundingBox()
         const b = await target('last').boundingBox()
         await page.mouse.move((a.x + a.width + b.x) / 2, a.y + a.height / 2)
-        assert.match(await tip.innerText(), /此处为间隔，未计时/)
+        assert.equal(await tip.locator('.tip-summary .gap').innerText(), '空档未计时')
+        assert.equal(await tip.locator('.concurrent').count(), 0)
         assert.deepEqual(await ranges(), mixed)
-        assert.equal(await tip.locator('.current').count(), 0)
+        assert.deepEqual(await highlighted(), [])
+        await checkTip()
       }
       await hover('blocked')
-      assert.deepEqual(await lengths(), ['00:33:00', '受阻 · 不计时'])
+      assert.deepEqual(await lengths(), ['00:33:00', '不计时'])
+      assert.equal(await effective(), '00:33:00')
+      assert.equal(await tip.locator('.tip-tags .warn').innerText(), '受阻')
       await checkTip()
 
       const long = await hover('long0')
       const times = many.map(({ start, end }) =>
-        [start, end].map((n) => new Date(n + 8 * 3600000).toISOString().slice(11, 19)).join(' → ')
+        [start, end].map((n) => new Date(n + 8 * 3600000).toISOString().slice(11, 19)).join(' – ')
       )
       assert.deepEqual(await ranges(), times.slice(0, 6))
-      assert.match(await tip.innerText(), /其余 2 段 · 点击后可查看全部/)
+      assert.equal(await effective(), '01:20:00')
+      assert.equal(await tip.locator('.tip-foot').innerText(), '还有 2 段 · 点击查看全部')
       await checkTip()
-      await openAll(long, times)
+      await openAll(long, times, '01:20:00')
+      await target('long7').focus()
+      assert.deepEqual(await highlighted(), [times[7]])
+      await page.keyboard.press('Escape')
 
-      await hover('inner')
-      assert.deepEqual(await ranges(), ['19:10:00 → 19:50:00', '19:00:00 → 20:00:00'])
-      assert.match(await tip.innerText(), /此处 1 \/ 2 · 再点切换/)
-      assert.deepEqual(await lengths(), ['01:00:00'])
+      const inner = await hover('inner')
+      const overlap = ['19:00:00 – 20:00:00', '19:10:00 – 19:50:00']
+      assert.deepEqual(await ranges(), overlap)
+      assert.deepEqual(await highlighted(), overlap)
+      assert.equal(await effective(), '01:00:00')
+      assert.equal(await tip.locator('.tip-summary .concurrent').innerText(), '并发 2 路')
+      assert.deepEqual(await lengths(), ['01:00:00', '00:40:00'])
       await checkTip()
-      await page.click('#heading')
+      await page.mouse.click(...inner)
+      assert.ok(await page.isVisible('#tip.pinned'))
+      await page.mouse.click(...inner)
       assert.ok(await tip.isHidden())
+
+      await page.evaluate((value) => (window.snapshot = value), pack(example))
+      await page.click('#refresh')
+      await target('lost').waitFor()
+      await hover('lost')
+      assert.equal(await tip.locator('.tip-host').innerText(), 'Orchid')
+      assert.equal(await tip.locator('.tip-part').count(), 6)
+      assert.equal(await effective(), '00:25:03')
+      assert.match(await tip.locator('.tip-summary').innerText(), /共 6 段/)
+      assert.deepEqual(await tip.locator('.tip-tags .warn').allTextContents(), ['待核实', '待核实'])
+      assert.equal(await tip.locator('.tip-tags').count(), 2)
+      assert.equal(
+        await tip.locator('.tip-part').nth(1).locator('.tip-time').innerText(),
+        '09:04:45 – 09:08:25'
+      )
+      assert.equal(
+        await tip.locator('.tip-part').nth(2).locator('.tip-time').innerText(),
+        '09:18:00 – 09:20:20'
+      )
+      await checkTip()
+      if (width === 1080) {
+        assert.deepEqual(await highlighted(), ['09:00:00 – 09:17:12', '09:04:45 – 09:08:25'])
+        assert.equal(await tip.locator('.concurrent').innerText(), '并发 2 路')
+        await tip.screenshot({ path: '.dev/tooltip-redesign-' + (light ? 'light' : 'dark') + '.png' })
+      }
+      const solo = await hover('solo')
+      assert.deepEqual(await ranges(), ['12:00:06 – 12:28:12'])
+      assert.deepEqual(await lengths(), ['00:28:06'])
+      assert.equal(await tip.locator('.tip-tags, .tip-summary, .tip-foot').count(), 0)
+      assert.equal(await tip.locator('.tip-note').innerText(), '已扣除受阻时间')
+      await checkTip()
+      await page.mouse.click(...solo)
+      assert.ok(await page.isVisible('#tip.pinned'))
+      await page.mouse.click(...solo)
+      assert.ok(await tip.isHidden())
+      await hover('wait1')
+      assert.match(await tip.locator('.tip-summary').innerText(), /全部受阻 · 不计时/)
+      assert.deepEqual(await lengths(), ['不计时', '不计时'])
+      await checkTip()
+      await hover('waiting')
+      assert.deepEqual(await ranges(), ['23:10:00 – 受阻'])
+      assert.deepEqual(await lengths(), ['不计时'])
+      await checkTip()
+
+      await page.evaluate((value) => (window.snapshot = value), pack(book))
+      await page.click('#refresh')
+      await target('split').first().waitFor()
       await page.click('#filter')
       await page.click('#merge')
       await page.click('#filter')
@@ -372,13 +495,14 @@ try {
       assert.deepEqual(await ranges(), [split[1]])
       assert.match(
         await target('split').nth(1).getAttribute('aria-label'),
-        /08:05:13 → 08:08:12 · 本段时长 00:02:59/
+        /08:05:13 – 08:08:12 · 本段时长 00:02:59/
       )
-      assert.match(await tip.innerText(), /本段时长 00:02:59/)
+      assert.deepEqual(await lengths(), ['00:02:59'])
       assert.doesNotMatch(await tip.innerText(), /08:00:06/)
       await checkTip()
       await hover('blocked')
-      assert.match(await tip.innerText(), /暂停时长 00:30:00 · 不计时/)
+      assert.deepEqual(await lengths(), ['不计时'])
+      await checkTip()
 
       await page.clock.setFixedTime(new Date(tomorrow))
       await page.evaluate((value) => (window.snapshot = value), pack(cross))
@@ -386,7 +510,12 @@ try {
       await page.click('#refresh')
       await target('night').waitFor()
       await hover('night')
-      assert.deepEqual(await ranges(), ['12/16 23:45:00 → 00:20:00'])
+      assert.deepEqual(await ranges(), ['12/16 23:45:00 – 00:20:00'])
+      assert.deepEqual(await tip.locator('.tip-tags .tip-badge').allTextContents(), [
+        book.groups[2].name,
+        '子任务',
+        '待核实'
+      ])
       await checkTip()
       assert.deepEqual(errors, [])
       console.log('PASS', light ? 'light' : 'dark', width)

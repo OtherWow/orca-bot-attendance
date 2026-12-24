@@ -51,7 +51,7 @@ const book = {
   groups: [
     ...pending.groups,
     { id: 'team', name: '配对组', host: 'peer', members: peer.slice(0, 4).map((b) => b.id), complete: true },
-    { id: 'partial', name: '未同步组', host: 'peer', members: [], complete: false }
+    { id: 'partial', name: '这是一个非常非常长的多成员协作群组名称测试', host: 'peer', members: [], complete: false }
   ],
   sessions: [
     ...pending.sessions,
@@ -96,7 +96,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.5.4', version: '1.5.5', notes: '', ...next }
+          return { current: '1.5.5', version: '1.5.6', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -289,7 +289,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.5.4')
+  assert.equal(await page.innerText('footer #version'), 'v1.5.5')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -355,10 +355,10 @@ try {
   await check({ ...defaults, sort: 'name' })
   await page.click('#filter')
 
-  async function checkContrast(locator) {
-    for (const hover of [false, true]) {
+  async function checkContrast(locator, interactive = true) {
+    for (const hover of interactive ? [false, true] : [false]) {
       if (hover) await locator.hover()
-      else await page.mouse.move(0, 0)
+      else if (interactive) await page.mouse.move(0, 0)
       const ratio = await locator.evaluate((button) => {
         const luminance = (rgb) => {
           const [r, g, b] = rgb.match(/\d+/g).map((c) => {
@@ -369,7 +369,10 @@ try {
         }
         const icon = button.querySelector('svg')
         const fg = luminance(icon ? getComputedStyle(icon).stroke : getComputedStyle(button).color)
-        const bg = luminance(getComputedStyle(button).backgroundColor)
+        let surface = button
+        while (surface.parentElement && getComputedStyle(surface).backgroundColor === 'rgba(0, 0, 0, 0)')
+          surface = surface.parentElement
+        const bg = luminance(getComputedStyle(surface).backgroundColor)
         return (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05)
       })
       assert.ok(ratio >= 4.5, locator + ' contrast ' + ratio)
@@ -377,8 +380,60 @@ try {
   }
 
   async function checkUpdateDialog() {
+    const dialog = page.getByRole('dialog', { name: '工作面板更新' })
+    const bar = dialog.getByRole('progressbar', { name: '更新进度' })
+    const elapsed = () => page.textContent('#updateElapsed')
+    const shimmer = () =>
+      page.locator('#updateFill').evaluate((el) => getComputedStyle(el, '::after').animationName)
+    async function checkProgress(value, step, time, done = false) {
+      const selector = done ? '#updateProgress.done:not(.busy)' : '#updateProgress.busy:not(.done)'
+      assert.ok(await page.isVisible(selector))
+      assert.equal(await bar.getAttribute('aria-valuenow'), String(value))
+      assert.equal(await bar.getAttribute('aria-valuetext'), value + '% · ' + step)
+      assert.equal(await page.locator('#updateFill').evaluate((el) => el.style.width), value + '%')
+      assert.equal(await page.innerText('#updateStep'), step)
+      assert.equal(await elapsed(), time)
+      assert.equal(await shimmer(), done ? 'none' : 'updateShimmer')
+    }
+    async function checkHidden() {
+      assert.ok(await page.isHidden('#updateProgress'))
+      assert.equal(await page.locator('#updateProgress.busy, #updateProgress.done').count(), 0)
+      assert.equal(await elapsed(), '')
+    }
+    async function checkLayout(showProgress) {
+      for (const light of [false, true]) {
+        await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+        for (const width of widths) {
+          await page.setViewportSize({ width, height: 800 })
+          const overflow = await dialog.evaluate((el) => {
+            const nodes = el.querySelectorAll(
+              'section, #updateProgress, .update-progress-meta, #updateStep, #updateElapsed'
+            )
+            return [el, ...nodes]
+              .filter((node) => {
+                const r = node.getBoundingClientRect()
+                return r.left < 0 || r.right > innerWidth || node.scrollWidth > node.clientWidth
+              })
+              .map((node) => node.id || node.className || node.tagName)
+          })
+          assert.deepEqual(overflow, [], 'dialog overflow at ' + width)
+          if (showProgress) {
+            assert.ok(await page.isVisible('#updateProgress'))
+            await checkContrast(page.locator('#updateStep'), false)
+            await checkContrast(page.locator('#updateElapsed'), false)
+          }
+        }
+        if (showProgress) await checkContrast(page.locator('#getRelease'), false)
+        else await checkContrast(page.locator('#applyRelease'))
+      }
+    }
     const calls = () => page.evaluate(() => window.mock.releaseCalls)
     const queue = (...states) => page.evaluate((values) => window.mock.releases.push(...values), states)
+    const resumeRelease = () =>
+      page.evaluate(() => {
+        window.mock.resume()
+        delete window.mock.release
+      })
     const push = async (state) => {
       const message = await page.evaluate((value) => {
         window.mock.releaseChanged(window.mock.releaseState(value))
@@ -388,59 +443,84 @@ try {
     }
     assert.deepEqual(await calls(), [])
     await page.click('#filter')
+    await page.clock.setSystemTime(new Date(now))
+    await page.clock.pauseAt(new Date(now + 1000))
     await page.evaluate(() => window.mock.hold('release'))
     await queue(
       { stage: 'checking', message: '正在检查更新…' },
       { stage: 'installing', message: '正在通过 Orca 安装更新…' }
     )
     await page.click('#updates')
-    const dialog = page.getByRole('dialog', { name: '工作面板更新' })
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.4')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.5')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
+    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 0s')
     await push({ stage: 'checking', message: '正在检查更新…' })
-    await push({ stage: 'available', message: '发现新版本 v1.5.5', notes: '通过 Orca 更新' })
-    await page.evaluate(() => {
-      window.mock.resume()
-      delete window.mock.release
+    await page.clock.runFor(1000)
+    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 1s')
+    const gitStep = '网络接口受限，正在通过 Git 查询版本标签'
+    await push({
+      stage: 'checking',
+      message: '正在检查更新…',
+      phase: 'check-git',
+      progress: 68,
+      step: gitStep
     })
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.5', 'ignore a stale check reply')
+    await checkProgress(68, gitStep, '已用 1s')
+    await push({ stage: 'available', message: '发现新版本 v1.5.6', notes: '通过 Orca 更新' })
+    await checkHidden()
+    await resumeRelease()
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.6', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.5')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.6')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
-    for (const light of [false, true]) {
-      await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
-      for (const width of widths) {
-        await page.setViewportSize({ width, height: 800 })
-        assert.ok(
-          await dialog.evaluate((el) => {
-            const r = el.getBoundingClientRect()
-            return r.left >= 0 && r.right <= innerWidth && el.scrollWidth <= el.clientWidth
-          }),
-          'dialog overflow at ' + width
-        )
-      }
-      await checkContrast(page.locator('#applyRelease'))
-    }
+    await checkLayout(false)
     assert.deepEqual(await calls(), ['check'])
+    await page.evaluate(() => window.mock.hold('release'))
     await page.click('#applyRelease')
     assert.ok(await page.isHidden('#applyRelease'))
     assert.ok(await page.isDisabled('#getRelease'))
     assert.equal(await page.innerText('#updateMessage'), '正在通过 Orca 安装更新…')
-    await push({ stage: 'installing', message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…' })
+    await checkProgress(25, '正在等待 Orca 完成更新', '已用 0s')
+    await resumeRelease()
+    await checkProgress(25, '正在等待 Orca 完成更新', '已用 0s')
+    const startedAt = await page.evaluate(() => Date.now() - 59_000)
+    const install = '正在通过 Orca 安装更新…'
+    const refresh = '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…'
+    const retry = '目录已刷新，正在通过 Orca 安装更新…'
+    for (const [phase, progress, step, message, time] of [
+      ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', install, '已用 59s'],
+      ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', install, '已用 59s'],
+      ['refresh-catalog', 60, '阶段 2 · 正在刷新 Orca 社区目录（约 30–60 秒）', refresh, '已用 59s'],
+      ['retry-update', 80, '阶段 3 · 目录已刷新，正在重新安装更新', retry, '已用 1m 00s'],
+      ['install-verify', 92, '阶段 3 · 正在核验更新后的版本', retry, '已用 1m 00s']
+    ]) {
+      await push({ stage: 'installing', message, phase, progress, step, startedAt })
+      await checkProgress(progress, step, time)
+      if (phase === 'refresh-catalog') {
+        await page.clock.runFor(1000)
+        await checkProgress(progress, step, '已用 1m 00s')
+        await checkLayout(true)
+        await page.emulateMedia({ reducedMotion: 'reduce' })
+        assert.equal(await shimmer(), 'none')
+        await page.emulateMedia({ reducedMotion: 'no-preference' })
+      }
+    }
     assert.ok(await page.isDisabled('#getRelease'))
-    await push({ stage: 'installing', message: '目录已刷新，正在通过 Orca 安装更新…' })
-    await push({ stage: 'updated', current: '1.5.5', message: '已更新至 v1.5.5，等待面板重新加载' })
+    await page.clock.runFor(1000)
+    await push({ stage: 'updated', current: '1.5.6', message: '已更新至 v1.5.6，等待面板重新加载' })
+    await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1m 01s', true)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.5.5')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.5')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.5，等待面板重新加载')
-    await page.waitForTimeout(2150)
+    assert.equal(await page.innerText('#version'), 'v1.5.6')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.6')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.6，等待面板重新加载')
+    await page.clock.runFor(3000)
+    assert.equal(await elapsed(), '已用 1m 01s', 'completion freezes elapsed time')
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
     for (const [stage, message, notes] of [
@@ -448,19 +528,27 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.5.5' })
+      await queue({ stage, message, notes, current: '1.5.6' })
       await page.click('#getRelease')
+      await checkHidden()
       assert.equal(await page.innerText('#updateMessage'), message)
       assert.equal(await page.textContent('#releaseNotes'), notes)
       assert.ok(await page.isHidden('#applyRelease'))
       assert.ok(await page.isEnabled('#getRelease'))
     }
     assert.deepEqual((await calls()).slice(2), ['check', 'check', 'check'])
+    // An empty request queue simulates a disconnected worker.
+    await page.click('#getRelease')
+    assert.equal(await page.innerText('#updateMessage'), '未连接到工作面板，请稍后重试')
+    assert.ok(await page.isEnabled('#getRelease'))
+    assert.ok(await page.isHidden('#applyRelease'))
+    await checkHidden()
     await page.keyboard.press('Escape')
     await dialog.waitFor({ state: 'hidden' })
     assert.ok(await page.isVisible('#filters'))
     await queue({ stage: 'checking', message: '正在检查更新…' })
     await page.click('#updates')
+    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 0s')
     await page.mouse.click(2, 2)
     await dialog.waitFor({ state: 'hidden' })
     const before = await calls()
@@ -473,24 +561,29 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.5.4', 'ignore pushes while closed')
-    await page.waitForTimeout(2150)
+    assert.equal(await page.innerText('#version'), 'v1.5.5', 'ignore pushes while closed')
+    await page.clock.runFor(3000)
+    assert.equal(await elapsed(), '已用 0s', 'closed dialog must stop the elapsed timer')
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
     await queue(
       { stage: 'checking', message: '正在检查更新…' },
       { stage: 'latest', message: '当前已是最新版本' }
     )
     await page.click('#updates')
-    await page.waitForTimeout(1000)
+    await page.clock.runFor(1000)
     assert.deepEqual(await calls(), [...before, 'check'], 'no fast polling while waiting for a push')
+    await page.clock.runFor(1000)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), [...before, 'check', 'status'], 'missing events use the safety poll')
     assert.equal(await page.innerText('#updateMessage'), '当前已是最新版本')
+    await checkHidden()
     await page.click('#dismissUpgrade')
     await dialog.waitFor({ state: 'hidden' })
+    await page.clock.resume()
+    await page.clock.setFixedTime(new Date(now))
     await page.click('#filter')
     console.log(
-      'PASS on-demand checks, instant push, fallback polling, dialog close and contrast in both themes'
+      'PASS update stages, elapsed time, push and poll recovery, close, IPC failure and contrast in both themes'
     )
   }
 
@@ -504,7 +597,7 @@ try {
       await page.click('#filter')
       assert.equal(await page.isVisible('#filters'), open)
       if (open) await page.selectOption('#host', 'peer')
-      for (const width of widths) {
+      for (const width of [820, ...widths]) {
         await page.setViewportSize({ width, height: 800 })
         const overflow = await page.evaluate(() =>
           [
@@ -513,6 +606,7 @@ try {
             '.actions',
             '.filter-group',
             '#filters',
+            '#reset',
             'footer',
             '.footer-meta',
             '#updates',
@@ -523,6 +617,30 @@ try {
           })
         )
         assert.deepEqual(overflow, [], 'overflow at ' + width + 'px')
+        if (open) {
+          const { group, host, reset, filters } = await page.evaluate(() => {
+            const rect = (id) => document.getElementById(id).getBoundingClientRect().toJSON()
+            return { group: rect('group'), host: rect('host'), reset: rect('reset'), filters: rect('filters') }
+          })
+          if (width > 790) {
+            assert.ok(group.width <= 96, 'group expanded to ' + group.width + 'px at ' + width + 'px')
+            assert.ok(host.width <= 100, 'host expanded to ' + host.width + 'px at ' + width + 'px')
+          }
+          if (width === 820) {
+            const centers = await page.locator('#filters > label, #reset').evaluateAll((controls) =>
+              controls.map((control) => {
+                const { top, height } = control.getBoundingClientRect()
+                return top + height / 2
+              })
+            )
+            assert.equal(centers.length, 6)
+            assert.ok(Math.max(...centers) - Math.min(...centers) <= 2, 'filters wrapped at 820px')
+            await checkContrast(page.locator('#group'), false)
+            await checkContrast(page.locator('#reset'))
+          }
+          assert.ok(reset.width < filters.width / 2, 'reset stretched at ' + width + 'px')
+          assert.ok(Math.abs(reset.right - filters.right) <= 2, 'reset misaligned at ' + width + 'px')
+        }
         assert.ok((await page.isVisible('#version')) && (await page.isVisible('#updates')))
         assert.ok(await clear.locator('svg').isVisible())
       }

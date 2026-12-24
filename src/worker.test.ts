@@ -3171,7 +3171,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.4')
+  assert.equal(VERSION, '1.5.5')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3349,6 +3349,7 @@ function releaseFixture(
     smart?: (url: string) => Promise<Response>
     listing?: Promise<void>
     onChange?: (state: UpdateState) => void
+    git?: () => string | undefined
     gitOutput?: string
     after?: string | null
     retryAfter?: string
@@ -3364,13 +3365,15 @@ function releaseFixture(
   const changes: UpdateState[] = []
   let gitEnv: NodeJS.ProcessEnv = {}
   let updates = 0
+  let tick = t
   const engine = updater({
+    now: () => tick++,
     onChange(next) {
       changes.push(next)
       options.onChange?.(next)
     },
     cli: () => 'orca',
-    git: () => 'git',
+    git: options.git ?? (() => 'git'),
     async fetch(url, init) {
       requests.push({ url: String(url), headers: init?.headers, signal: init?.signal })
       if (String(url).includes('/info/refs?')) return options.smart?.(String(url)) ?? new Response('0000')
@@ -3410,6 +3413,9 @@ function releaseFixture(
     await delay(0)
     const result = engine.request('status')
     assert.ok(result.stage !== 'checking' && result.stage !== 'installing')
+    if (result.stage !== 'updated') {
+      for (const key of ['phase', 'progress', 'step', 'startedAt']) assert.equal(key in result, false)
+    }
     return result
   }
   return {
@@ -3430,6 +3436,10 @@ function releaseFixture(
       return settle()
     }
   }
+}
+
+function milestones(states: UpdateState[]) {
+  return states.map(({ phase, progress, step, startedAt }) => [phase, progress, step, startedAt])
 }
 
 test('on-demand checks overlap the plugin list, reuse the default lookup and skip a fresh catalog', async () => {
@@ -3469,7 +3479,15 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   assert.equal(updated.version, '1.6.0')
   assert.equal(updated.notes, '')
   assert.equal(f.engine.request('install'), updated)
-  assert.deepEqual(f.changes, [checking, available, installing, updated])
+  assert.deepEqual(
+    f.changes.map((s) => s.stage),
+    ['checking', 'available', 'installing', 'installing', 'updated']
+  )
+  assert.deepEqual(milestones(f.changes.slice(2)), [
+    ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', t + 1],
+    ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', t + 1],
+    ['done', 100, '更新已完成，等待 Orca 重载面板', t + 1]
+  ])
   assert.deepEqual(f.args(), [listArgs, installArgs, listArgs])
   assert.deepEqual(
     f.commands.map((c) => c.timeout),
@@ -3565,6 +3583,10 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
     assert.deepEqual(f.urls(), tagUrls(defaultRepo))
     assert.equal(state.stage, 'available')
     assert.equal(state.version, '1.6.1')
+    assert.deepEqual(milestones(f.changes.slice(0, -1)), [
+      ['check-source', 35, '正在读取本机插件信息并查询 GitHub 版本标签', t],
+      ['check-git', 68, '网络接口受限，正在通过 Git 查询版本标签', t]
+    ])
     assert.deepEqual(f.commands[1], {
       file: 'git',
       args: ['ls-remote', '--tags', '--refs', 'https://github.com/' + defaultRepo + '.git'],
@@ -3574,6 +3596,10 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
     assert.equal(f.gitEnv().GIT_TERMINAL_PROMPT, '0')
     assert.equal(f.gitEnv().GITHUB_TOKEN, undefined)
   }
+  const noGit = releaseFixture({ tags: [], git: () => undefined })
+  assert.equal((await noGit.check()).stage, 'failed')
+  assert.deepEqual(noGit.changes.map((s) => s.phase), ['check-source', undefined])
+  assert.deepEqual(noGit.args(), [listArgs])
   const f = releaseFixture({
     api: async () => {
       throw Error('offline')
@@ -3596,6 +3622,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
   assert.equal(result.stage, 'updated')
   assert.equal(result.current, '1.6.0')
   assert.equal(result.message, '已更新至 v1.6.0，等待面板重新加载')
+  assert.deepEqual(milestones(f.changes.slice(2)), [
+    ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', t + 1],
+    ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', t + 1],
+    ['refresh-catalog', 60, '阶段 2 · 正在刷新 Orca 社区目录（约 30–60 秒）', t + 1],
+    ['retry-update', 80, '阶段 3 · 目录已刷新，正在重新安装更新', t + 1],
+    ['install-verify', 92, '阶段 3 · 正在核验更新后的版本', t + 1],
+    ['done', 100, '更新已完成，等待 Orca 重载面板', t + 1]
+  ])
   assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs, installArgs, listArgs])
   assert.deepEqual(
     f.commands.map((c) => c.timeout),
@@ -3605,7 +3639,9 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
     f.changes.filter((s) => s.stage === 'installing').map((s) => s.message),
     [
       '正在通过 Orca 安装更新…',
+      '正在通过 Orca 安装更新…',
       '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…',
+      '目录已刷新，正在通过 Orca 安装更新…',
       '目录已刷新，正在通过 Orca 安装更新…'
     ]
   )
@@ -3613,14 +3649,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.5']) {
+    for (const after of [VERSION, '1.5.6']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.5')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.6')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3670,13 +3706,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.5' })
+  const partial = releaseFixture({ after: '1.5.6' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.5')
+  assert.equal(result.current, '1.5.6')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.5')
+  assert.equal(result.message, '已更新至 v1.5.6')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

@@ -61,11 +61,25 @@ try {
             if (name === 'attendance.jump') return { ok: true }
             if (name === 'attendance.release') {
               window.releaseCalls.push(opts.action)
+              if (opts.action === 'install') window.installStartedAt = Date.now() - 24_000
+              if (opts.action !== 'check') {
+                return {
+                  stage: 'installing',
+                  current: '1.5.5',
+                  version: '1.5.6',
+                  message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…',
+                  notes: '',
+                  phase: 'refresh-catalog',
+                  progress: 60,
+                  step: '阶段 2 · 正在刷新 Orca 社区目录（约 30–60 秒）',
+                  startedAt: window.installStartedAt
+                }
+              }
               return {
                 stage: 'available',
-                current: '1.5.4',
-                version: '1.5.5',
-                message: '发现新版本 v1.5.5',
+                current: '1.5.5',
+                version: '1.5.6',
+                message: '发现新版本 v1.5.6',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -82,13 +96,28 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.5.4')
+  assert.equal(await page.innerText('#version'), 'v1.5.5')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')
   await rows.first().waitFor()
   assert.equal(await rows.count(), book.bots.length)
   await shot('wide')
+  await page.setViewportSize({ width: 820, height: 870 })
+  await page.click('#filter')
+  // Keep 全部 selected while a long option contributes to the native select's intrinsic width.
+  const longGroup = await page.locator('#group').evaluateHandle((select) => {
+    const option = new Option('这是一个非常非常长的多成员协作群组名称测试')
+    select.add(option)
+    return option
+  })
+  const header = await page.locator('header').boundingBox()
+  await page.screenshot({
+    path: '.dev/filters-layout-dark.png',
+    clip: { x: 0, y: 0, width: 820, height: Math.ceil(header.y + header.height) }
+  })
+  await longGroup.evaluate((option) => option.remove())
+  await page.click('#filter')
   assert.equal(await page.locator('#save, button:has-text("Excel")').count(), 0)
   for (const width of [1440, 1080, 880, 791, 768, 700, 673, 651, 625, 499, 390, 320, 300, 280]) {
     await page.setViewportSize({ width, height: 870 })
@@ -205,6 +234,24 @@ try {
     await page.click('#dismissUpgrade')
   }
   assert.deepEqual(await page.evaluate(() => window.releaseCalls), Array(4).fill('check'))
+  await page.click('#updates')
+  await page.click('#applyRelease')
+  await page.locator('#updateProgress.busy #updateBar[aria-valuenow="60"]').waitFor()
+  await page.waitForFunction(() => {
+    const bar = document.getElementById('updateBar')
+    return Math.abs(document.getElementById('updateFill').offsetWidth - bar.clientWidth * 0.6) < 1
+  })
+  for (const theme of ['dark', 'light']) {
+    await page.evaluate(
+      (light) => document.documentElement.classList.toggle('light', light),
+      theme === 'light'
+    )
+    await page.locator('#upgrade').screenshot({
+      path: '.dev/upgrade-progress-' + theme + '.png',
+      style: 'main { visibility: hidden; }'
+    })
+  }
+  await page.click('#dismissUpgrade')
   assert.deepEqual(errors, [])
   console.log('Browser checks passed')
 } finally {

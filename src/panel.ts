@@ -951,22 +951,22 @@ tipResize.addEventListener('dblclick', (e) => {
   tip.style.top = Math.max(6, Math.min(innerHeight - tip.offsetHeight - 6, rect.top)) + 'px'
 })
 type PieceInfo = { part: RecordPart; start: number; end: number }
-type TargetInfo = PieceInfo & { name: string; host: string; cluster?: PieceInfo[] }
+type TargetInfo = { name: string; host: string; piece: PieceInfo; cluster?: PieceInfo[] }
 let byKey = new Map<string, TargetInfo>()
 let overGap = false
 const MAX_TIP_PARTS = 6
 function tipClock(ms: number) {
   return (dateBJ(ms) === dateBJ(now) ? '' : day(ms) + ' ') + clock(ms)
 }
-function tipPieceRange({ span, pause }: RecordPart, start: number, end: number) {
-  const from = !span.start && start === span.resume ? '恢复观测 ' : ''
-  const to =
-    span.end || end !== span.until
-      ? ''
-      : pause || span.result === 'working' || span.result === 'suspended'
-        ? '截至 '
-        : '最后确认 '
-  return from + tipClock(start) + ' → ' + to + tipClock(end)
+function ongoing({ span, pause }: RecordPart) {
+  return !span.end && (pause || span.result === 'working' || span.result === 'suspended')
+}
+function tipPieceRange(part: RecordPart, start: number, end: number) {
+  const { span, pause } = part
+  const from = tipClock(start) + ' – '
+  if (ongoing(part) && end === span.until)
+    return from + (pause || span.result === 'suspended' ? '受阻' : '进行中')
+  return from + (dateBJ(start) === dateBJ(end) ? clock(end) : tipClock(end))
 }
 function pieceLabel({ part }: PieceInfo, label = description(part).label) {
   return source(part.span.group) + (part.span.worker ? ' · 子会话' : '') + ' · ' + label
@@ -979,15 +979,24 @@ function pieceDuration({ part, start, end }: PieceInfo, elapsed: string) {
 function sortedPieces(cluster: PieceInfo[]) {
   return cluster.slice().sort((a, b) => a.start - b.start || b.end - a.end)
 }
+// These chronological pieces already exclude gaps and waits. Count overlapping work only once.
+function effectiveWorkMs(sorted: PieceInfo[]) {
+  let total = 0
+  let through = 0
+  for (const { part, start, end } of sorted) {
+    if (part.pause) continue
+    total += Math.max(0, end - Math.max(through, start))
+    through = Math.max(through, end)
+  }
+  return total
+}
 function showCluster({ name, cluster }: TargetInfo) {
   if (!cluster) return
   dismiss()
   reviewing = true
   const list = sortedPieces(cluster)
   $('detail').innerHTML =
-    '<p class="sub">' +
-    list.length +
-    ' 段仅合并显示 · 间隔不计时 · 并发不重复计时</p>' +
+    `<p class="sub">有效 ${duration(effectiveWorkMs(list))} · 共 ${list.length} 段 · 间隔与并发均不重复计时</p>` +
     list
       .map(({ part, start, end }) => {
         const d = description(part)
@@ -1144,43 +1153,65 @@ function showNeedSegmentTip(button: HTMLButtonElement, pin = false, fromTick = f
     <div class="pop-foot"><span>不计入 Bot 工作时长</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '查看详情 ›'}</button></div>`
   setInteractiveHtml(html, fromTick, button.getBoundingClientRect())
 }
-function tipRow({ part, start, end }: PieceInfo, label: string, current = false) {
-  const length = part.pause
-    ? '<span class="tip-len warn">受阻 · 不计时</span>'
-    : '<span class="tip-len mono">' + duration(end - start) + '</span>'
+function tipGroup(id: string) {
+  if (!id || id === '?') return ''
+  const name = book.groups.find((g) => g.id === id)?.name
+  return name ? `<span class="tip-badge group" title="${esc(name)}">${esc(name)}</span>` : ''
+}
+function tipRow({ part, start, end }: PieceInfo, sharedGroup: boolean, current: boolean) {
+  const { span, pause } = part
+  let tags = sharedGroup ? '' : tipGroup(span.group)
+  if (span.worker) tags += '<span class="tip-badge worker">子任务</span>'
+  if (pause || span.result === 'suspended') tags += '<span class="tip-badge warn">受阻</span>'
+  else if (span.result === 'working') tags += '<span class="tip-badge live">进行中</span>'
+  if (!span.start || (!span.end && !ongoing(part)) || part.kind === 'sample')
+    tags += '<span class="tip-badge warn">待核实</span>'
   return `<div class="tip-part${current ? ' current' : ''}">
-    <time class="tip-time">${tipPieceRange(part, start, end)}</time>${length}
-    ${label ? '<span class="tip-meta">' + esc(label) + '</span>' : ''}</div>`
-}
-function clusterTip(data: TargetInfo, list: PieceInfo[]) {
-  const notes = new Set<string>()
-  const pieceLabels = list.map((piece) => {
-    const d = description(piece.part)
-    if (d.note) notes.add(d.note)
-    return pieceLabel(piece, d.label)
-  })
-  const shared = pieceLabels.every((label) => label === pieceLabels[0])
-  const summary = overGap ? '此处为间隔，未计时 · 邻近时段' : '仅合并显示 · 间隔不计时'
-  const count = list.length
-  const rows = list.slice(0, MAX_TIP_PARTS).map((piece, i) => {
-    const current =
-      !overGap && piece.part === data.part && piece.start === data.start && piece.end === data.end
-    return tipRow(piece, shared ? '' : pieceLabels[i], current)
-  })
-  let html = shared ? '<div>' + esc(pieceLabels[0]) + '</div>' : ''
-  html += `<div class="overlap">${summary}（共 ${count} 段）</div><div class="tip-parts">${rows.join('')}</div>`
-  if (notes.size) html += '<small>' + esc([...notes].join(' · ')) + '</small>'
-  if (count > MAX_TIP_PARTS) html += `<small>其余 ${count - MAX_TIP_PARTS} 段 · 点击后可查看全部</small>`
-  else if (!pinned) html += `<small>点击后可查看全部 ${count} 段</small>`
-  return html
-}
-function singleTip(data: TargetInfo) {
-  const { part, start, end } = data
-  const d = description(part)
-  return `<div>${esc(pieceLabel(data, d.label))}</div>
     <time class="tip-time">${tipPieceRange(part, start, end)}</time>
-    <div>${pieceDuration(data, d.elapsed)}</div>
-    ${d.note ? '<small>' + esc(d.note) + '</small>' : ''}`
+    ${tags ? '<span class="tip-tags">' + tags + '</span>' : ''}
+    <span class="tip-len mono${pause ? ' warn' : ''}">${pause ? '不计时' : duration(end - start)}</span></div>`
+}
+function tipNotes(list: PieceInfo[]) {
+  const notes = new Set<string>()
+  for (const part of new Set(list.map((piece) => piece.part))) {
+    if (!part.span.start && !part.span.resume) notes.add('起点待核实 · 暂未计时')
+    const note = description(part).note.replace(/^记录不完整 · /, '')
+    for (const item of note.split(' · ')) if (item) notes.add(item)
+  }
+  return notes.size ? `<div class="tip-note">${esc([...notes].join(' · '))}</div>` : ''
+}
+function segmentTip(data: TargetInfo) {
+  const hits = choices.map((key) => byKey.get(key)?.piece).filter((piece) => piece !== undefined)
+  if (!hits.length) hits.push(data.piece)
+  const current = new Set(overGap ? [] : hits)
+  const list = sortedPieces(data.cluster ?? hits)
+  const count = list.length
+  const groupId = list[0].part.span.group
+  const sharedGroup = count > 1 && list.every(({ part }) => part.span.group === groupId)
+  const host = data.host.replace(/^配对 · /, '')
+  let html = `<div class="tip-head"><strong>${esc(data.name)}</strong><span class="tip-host">${esc(host)}</span></div>`
+  if (count > 1) {
+    const work = effectiveWorkMs(list)
+    const total = work ? `有效 <time class="mono">${duration(work)}</time>` : '全部受阻 · 不计时'
+    html += `<div class="tip-summary"><span class="tip-total">${total}</span>`
+    if (data.cluster) html += `<span>共 ${count} 段</span>`
+    if (overGap) html += '<span class="tip-badge gap">空档未计时</span>'
+    else if (current.size > 1) html += `<span class="tip-badge concurrent">并发 ${current.size} 路</span>`
+    if (sharedGroup) html += tipGroup(groupId)
+    html += '</div>'
+  }
+
+  // Reserve space for every hit, even when the cursor is near the end of a long cluster.
+  let remaining = MAX_TIP_PARTS - current.size
+  const visible = data.cluster ? list.filter((piece) => current.has(piece) || remaining-- > 0) : list
+  const rows = visible.map((piece) => tipRow(piece, sharedGroup, count > 1 && current.has(piece)))
+  html += `<div class="tip-parts">${rows.join('')}</div>` + tipNotes(list)
+  if (data.cluster && !pinned) {
+    const hidden = count - visible.length
+    const hint = hidden ? `还有 ${hidden} 段 · 点击查看全部` : '点击查看明细'
+    html += `<div class="tip-foot">${hint}</div>`
+  }
+  return html
 }
 function memberActivity(r: Row) {
   if (r.active.length) return '当前：' + [...new Set(r.active.map((s) => source(s.group)))].join(' / ')
@@ -1288,25 +1319,13 @@ function showTip(button: HTMLElement) {
   chart.querySelector('.picked')?.classList.remove('picked')
   button.classList.add('picked')
   hot = key
-  let html = `<strong>${esc(data.name)}</strong> · ${esc(data.host)}`
-  const cluster = data.cluster && data.cluster.length > 1 ? data.cluster : undefined
-  html += cluster ? clusterTip(data, sortedPieces(cluster)) : singleTip(data)
-  const selectedIndex = choices.indexOf(key)
-  if (choices.length > 1 && selectedIndex >= 0) {
-    html += `<div class="overlap">此处 ${selectedIndex + 1} / ${choices.length} · 再点切换（并发 ${choices.length} 路）</div>`
-    if (!cluster) {
-      for (const id of choices) {
-        const sibling = byKey.get(id)
-        if (sibling && id !== key) html += tipRow(sibling, pieceLabel(sibling))
-      }
-    }
-  }
+  const { cluster } = data
   allParts.hidden = !pinned || !cluster
   if (pinned && cluster) {
     allParts.textContent = '查看全部 ' + cluster.length + ' 段 ›'
     allParts.onclick = () => showCluster(data)
   }
-  $('tipText').innerHTML = html
+  $('tipText').innerHTML = segmentTip(data)
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
   tip.style.left = '0px'
@@ -1683,7 +1702,7 @@ function draw(rows: Row[]) {
           const cluster = shape.entries
           const piece = { part, start: target.start, end: target.end }
           cluster?.push(piece)
-          byKey.set(key, { name: r.bot.name, host, ...piece, cluster })
+          byKey.set(key, { name: r.bot.name, host, piece, cluster })
           const d = description(part)
           const desc = esc(
             [
@@ -1796,10 +1815,10 @@ function needSegment(e: Event) {
 function segment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.target')
 }
-// Resolve the nearest bar in the current row, without transparent hit boxes
-// covering adjacent marks. On repeated taps, cycle marks sharing a pixel.
-function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
+// Anchor at the nearest bar and show all records sharing the selected pixel.
+function hit(e: MouseEvent): HTMLButtonElement | null {
   overGap = false
+  choices = []
   const target = e.target as Element
   const direct = segment(e)
   const rail = target.closest<HTMLElement>('.track:not(.scale):not(.needs-you-track) .rail')
@@ -1819,7 +1838,6 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
     .filter((c) => c.button === direct || (c.dx <= radius && c.dy <= 3))
     .sort((a, b) => a.distance - b.distance)
   const pick = list.find((c) => c.button === direct) ?? list[0]
-  choices = []
   if (!pick) return null
   // Use actual screen-space coverage here only. A tiny turn inside a long
   // turn must be reachable from the same pixel, independent of DOM order.
@@ -1830,7 +1848,7 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
     .sort((a, b) => a.r.width - b.r.width)
     .filter(({ button }) => {
       const key = button.dataset.key!
-      const record = byKey.get(key)?.part.span
+      const record = byKey.get(key)?.piece.part.span
       if (!record || seen.has(record)) return false
       seen.add(record)
       choices.push(key)
@@ -1843,8 +1861,7 @@ function hit(e: MouseEvent, previous = ''): HTMLButtonElement | null {
         Math.round(r.left * devicePixelRatio) <= pixel && Math.round(r.right * devicePixelRatio) > pixel
     )
   }
-  const i = choices.indexOf(previous)
-  return matches.length ? matches[(i + 1) % matches.length].button : pick.button
+  return matches[0]?.button ?? pick.button
 }
 function hover(e: PointerEvent) {
   if (pinned || resizingPopover || e.pointerType !== 'mouse') return
@@ -2009,11 +2026,13 @@ function showMember(e: MouseEvent) {
     openNeedsDrawer()
     return
   }
-  const btn = hit(e, pressed) ?? (e.target as Element).closest('button')
+  // Pointer focus can change the highlighted target between pointerdown and click.
+  const previous = e.detail === 0 ? (pinned ? hot : '') : pressed
+  const btn = hit(e) ?? (e.target as Element).closest('button')
   pressed = ''
   if (!btn) return
   if (btn.dataset.key) {
-    if (pinned && hot === btn.dataset.key && choices.length < 2) dismiss()
+    if (previous === btn.dataset.key || choices.includes(previous)) dismiss()
     else {
       pinned = true
       showTip(btn)
@@ -2042,19 +2061,85 @@ drawer.onclick = (e) => {
 
 const checkRelease = $<HTMLButtonElement>('getRelease')
 const applyRelease = $<HTMLButtonElement>('applyRelease')
+const updateProgress = $('updateProgress')
+const updateBar = $('updateBar')
+const updateElapsed = $('updateElapsed')
+type ReleaseState = PluginPanelEvents['attendance.release.changed']
+const releaseDefaults = {
+  checking: { progress: 35, step: '正在查询 GitHub 版本标签' },
+  installing: { progress: 25, step: '正在等待 Orca 完成更新' },
+  updated: { progress: 100, step: '更新已完成，等待 Orca 重载面板' }
+}
 let releasePoll = 0
+let releaseTick = 0
+let releaseStartedAt = 0
 let releaseRevision = 0
-function renderRelease(result: PluginPanelEvents['attendance.release.changed']) {
+
+function formatElapsed(ms: number) {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  if (seconds < 60) return '已用 ' + seconds + 's'
+  return '已用 ' + Math.floor(seconds / 60) + 'm ' + String(seconds % 60).padStart(2, '0') + 's'
+}
+
+function stopReleaseTimers() {
   clearTimeout(releasePoll)
+  clearInterval(releaseTick)
+  releasePoll = releaseTick = 0
+}
+
+function renderElapsed() {
+  updateElapsed.textContent = releaseStartedAt > 0 ? formatElapsed(Date.now() - releaseStartedAt) : ''
+}
+
+function hideReleaseProgress() {
+  updateProgress.hidden = true
+  updateProgress.classList.remove('busy', 'done')
+  releaseStartedAt = 0
+  updateElapsed.textContent = ''
+}
+
+function showReleaseProgress(
+  stage: keyof typeof releaseDefaults,
+  { progress, step, startedAt }: Pick<ReleaseState, 'progress' | 'step' | 'startedAt'> = {}
+) {
+  const done = stage === 'updated'
+  const value =
+    typeof progress === 'number' && Number.isFinite(progress)
+      ? Math.max(0, Math.min(100, progress))
+      : releaseDefaults[stage].progress
+  const label = step ?? releaseDefaults[stage].step
+  updateProgress.hidden = false
+  updateProgress.classList.toggle('busy', !done)
+  updateProgress.classList.toggle('done', done)
+  $('updateStep').textContent = label
+  updateBar.setAttribute('aria-valuenow', String(value))
+  updateBar.setAttribute('aria-valuetext', value + '% · ' + label)
+  $('updateFill').style.width = value + '%'
+
+  if (typeof startedAt === 'number' && Number.isFinite(startedAt) && startedAt > 0)
+    releaseStartedAt = startedAt
+  else if (!done && !releaseStartedAt) releaseStartedAt = Date.now()
+  renderElapsed()
+  if (!done && !releaseTick) releaseTick = window.setInterval(renderElapsed, 1000)
+}
+
+function renderRelease(result: ReleaseState) {
+  const { stage } = result
   $('version').textContent = 'v' + result.current
   $('currentVersion').textContent = '当前版本 v' + result.current
   $('updateMessage').textContent = result.message
   $('releaseNotes').textContent = result.notes
-  applyRelease.hidden = result.stage !== 'available'
+  applyRelease.hidden = stage !== 'available'
   if (!applyRelease.hidden) applyRelease.textContent = '更新至 v' + result.version
-  const busy = result.stage === 'checking' || result.stage === 'installing'
+  const busy = stage === 'checking' || stage === 'installing'
+  const done = stage === 'updated'
   checkRelease.disabled = applyRelease.disabled = busy
-  if (busy) releasePoll = window.setTimeout(() => void releaseAction('status'), 2000)
+  if (busy) {
+    clearTimeout(releasePoll)
+    releasePoll = window.setTimeout(() => void releaseAction('status'), 2000)
+  } else stopReleaseTimers()
+  if (busy || done) showReleaseProgress(stage, result)
+  else hideReleaseProgress()
 }
 orca.plugin.on('attendance.release.changed', (next) => {
   if (!upgrade.open) return
@@ -2068,6 +2153,8 @@ async function releaseAction(action: 'check' | 'install' | 'status') {
   clearTimeout(releasePoll)
   checkRelease.disabled = applyRelease.disabled = true
   if (action !== 'status') {
+    releaseStartedAt = Date.now()
+    showReleaseProgress(action === 'check' ? 'checking' : 'installing')
     applyRelease.hidden = true
     $('updateMessage').textContent = action === 'check' ? '正在检查更新…' : '正在通过 Orca 安装更新…'
     $('releaseNotes').textContent = ''
@@ -2078,10 +2165,12 @@ async function releaseAction(action: 'check' | 'install' | 'status') {
     renderRelease(result)
   } catch {
     if (!upgrade.open || revision !== releaseRevision) return
+    stopReleaseTimers()
+    hideReleaseProgress()
     $('updateMessage').textContent = '未连接到工作面板，请稍后重试'
     $('releaseNotes').textContent = ''
     applyRelease.hidden = true
-    checkRelease.disabled = false
+    checkRelease.disabled = applyRelease.disabled = false
   }
 }
 $('updates').onclick = () => {
@@ -2102,7 +2191,7 @@ upgrade.onclick = (e) => {
 upgrade.addEventListener('close', () => {
   if (upgrade.open) return
   releaseRevision++
-  clearTimeout(releasePoll)
+  stopReleaseTimers()
 })
 
 $('detail').onclick = (e) => {

@@ -4,7 +4,7 @@ import { posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { childEnv, envGet, orcaPaths, pickPluginKey, pluginRoot, type InstalledPlugin } from './entry.ts'
 
-export const VERSION = '1.5.4'
+export const VERSION = '1.5.5'
 const repository = 'https://github.com/OtherWow/orca-bot-attendance'
 const tagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
@@ -152,12 +152,25 @@ function gitEnv() {
   return env
 }
 
+export type UpdatePhase =
+  | 'check-source'
+  | 'check-git'
+  | 'install-update'
+  | 'install-verify'
+  | 'refresh-catalog'
+  | 'retry-update'
+  | 'done'
+
 export type UpdateState = {
   stage: 'idle' | 'checking' | 'latest' | 'manual' | 'available' | 'installing' | 'updated' | 'failed'
   current: string
   version: string
   message: string
   notes: string
+  phase?: UpdatePhase
+  progress?: number
+  startedAt?: number
+  step?: string
 }
 
 type OrcaResponse = {
@@ -172,6 +185,7 @@ type Candidate = {
 }
 type Dependencies = {
   onChange?: (state: UpdateState) => void
+  now?: () => number
   cli?: () => string
   git?: () => string | undefined
   fetch?: typeof fetch
@@ -190,6 +204,7 @@ type Dependencies = {
 
 export function updater({
   onChange,
+  now = Date.now,
   cli = () => orcaPaths().cli,
   git = resolveGit,
   fetch: get = globalThis.fetch,
@@ -200,8 +215,18 @@ export function updater({
   let state: UpdateState = { stage: 'idle', current, version: '', message: '', notes: '' }
   let candidate: Candidate | undefined
 
-  function show(stage: UpdateState['stage'], message: string, notes = '', version = state.version) {
+  function show(
+    stage: UpdateState['stage'],
+    message: string,
+    notes = '',
+    version = state.version,
+    meta: Pick<UpdateState, 'phase' | 'progress' | 'step' | 'startedAt'> = {}
+  ) {
     state = { stage, current, version, message, notes }
+    if (meta.phase !== undefined) state.phase = meta.phase
+    if (meta.progress !== undefined) state.progress = meta.progress
+    if (meta.step !== undefined) state.step = meta.step
+    if (meta.startedAt !== undefined) state.startedAt = meta.startedAt
     try {
       onChange?.(state)
     } catch {
@@ -265,17 +290,29 @@ export function updater({
     return { result, cancel }
   }
 
-  async function gitVersion(repo: string) {
+  async function gitVersion(repo: string, startedAt: number) {
     const file = git()
     if (!file) return null
+    show('checking', '正在检查更新…', '', '', {
+      phase: 'check-git',
+      progress: 68,
+      step: '网络接口受限，正在通过 Git 查询版本标签',
+      startedAt
+    })
     const url = 'https://github.com/' + repo + '.git'
     const { stdout } = await run(file, ['ls-remote', '--tags', '--refs', url], 25_000, gitEnv())
     return latestSemverTag(parseGitTags(stdout))
   }
 
   async function check() {
+    const startedAt = now()
     candidate = undefined
-    show('checking', '正在检查更新…', '', '')
+    show('checking', '正在检查更新…', '', '', {
+      phase: 'check-source',
+      progress: 35,
+      step: '正在读取本机插件信息并查询 GitHub 版本标签',
+      startedAt
+    })
     const defaultRepo = parseGithubRepo(manifest.repository || repository)
     const prefetch = defaultRepo ? httpLookup(defaultRepo) : null
     const plugins = await installedPlugins().catch(() => [])
@@ -290,7 +327,7 @@ export function updater({
     if (!repo) return show('failed', '无法确认插件的 GitHub 仓库')
     // Defer the subprocess until we know which repository is actually installed.
     const lookup = sameRepo && prefetch ? prefetch : httpLookup(repo)
-    const latest = (await lookup.result) ?? (await gitVersion(repo))
+    const latest = (await lookup.result) ?? (await gitVersion(repo, startedAt))
     if (!latest) return show('failed', '无法获取 GitHub 版本标签，请稍后重试')
     const order = compareVersion(current, latest)
     if (order >= 0) {
@@ -314,7 +351,7 @@ export function updater({
     show('manual', message, '请在 Orca「设置 → 插件」中更新。', latest)
   }
 
-  async function updateOnce(pluginKey: string) {
+  async function updateOnce(pluginKey: string, pass: 1 | 2, startedAt: number) {
     const response = await orca(['update', pluginKey], 120_000)
     if (response.ok !== true) {
       const code = response.error?.code
@@ -330,6 +367,12 @@ export function updater({
     }
 
     // An accepted command may have installed an older catalog version or kept a pinned commit.
+    show('installing', state.message, '', state.version, {
+      phase: 'install-verify',
+      progress: pass === 1 ? 45 : 92,
+      step: pass === 1 ? '阶段 1 · 正在核验当前已安装版本' : '阶段 3 · 正在核验更新后的版本',
+      startedAt
+    })
     const plugins = await installedPlugins().catch(() => [])
     const after = plugins.find((p) => p.pluginKey === pluginKey)?.version
     if (!validVersion(after))
@@ -338,11 +381,17 @@ export function updater({
   }
 
   async function install({ pluginKey, kind, marketplace }: Candidate) {
+    const startedAt = now()
     candidate = undefined
     const initial = current
     const latest = state.version
-    show('installing', '正在通过 Orca 安装更新…')
-    let after = await updateOnce(pluginKey)
+    show('installing', '正在通过 Orca 安装更新…', '', latest, {
+      phase: 'install-update',
+      progress: 25,
+      step: '阶段 1 · 正在调用 Orca 拉取并安装更新',
+      startedAt
+    })
+    let after = await updateOnce(pluginKey, 1, startedAt)
     if (!after) return
 
     const url = marketplace?.reference
@@ -354,7 +403,12 @@ export function updater({
       (ref == null || isSafeGitRef(ref))
     ) {
       if (compareVersion(after, initial) > 0) current = after
-      show('installing', '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…')
+      show('installing', '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…', '', latest, {
+        phase: 'refresh-catalog',
+        progress: 60,
+        step: '阶段 2 · 正在刷新 Orca 社区目录（约 30–60 秒）',
+        startedAt
+      })
       const args = ['catalog', 'add', url, ...(ref ? ['--ref', ref] : [])]
       const refresh = await orca(args, 120_000).catch(() => null)
       if (refresh?.ok !== true) {
@@ -370,14 +424,24 @@ export function updater({
           '目录仓库较大，请检查网络或代理后重试，或在 Orca「插件」页点击刷新后再更新。'
         )
       }
-      show('installing', '目录已刷新，正在通过 Orca 安装更新…')
-      after = await updateOnce(pluginKey)
+      show('installing', '目录已刷新，正在通过 Orca 安装更新…', '', latest, {
+        phase: 'retry-update',
+        progress: 80,
+        step: '阶段 3 · 目录已刷新，正在重新安装更新',
+        startedAt
+      })
+      after = await updateOnce(pluginKey, 2, startedAt)
       if (!after) return
     }
 
     current = after
     if (compareVersion(after, latest) >= 0)
-      return show('updated', '已更新至 v' + after + '，等待面板重新加载', '', after)
+      return show('updated', '已更新至 v' + after + '，等待面板重新加载', '', after, {
+        phase: 'done',
+        progress: 100,
+        step: '更新已完成，等待 Orca 重载面板',
+        startedAt
+      })
     if (compareVersion(after, initial) > 0)
       return show(
         'manual',
