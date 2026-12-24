@@ -96,7 +96,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.5.5', version: '1.5.6', notes: '', ...next }
+          return { current: '1.5.6', version: '1.5.7', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -289,7 +289,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.5.5')
+  assert.equal(await page.innerText('footer #version'), 'v1.5.6')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -453,7 +453,7 @@ try {
     await page.click('#updates')
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.5')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.6')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
@@ -470,12 +470,12 @@ try {
       step: gitStep
     })
     await checkProgress(68, gitStep, '已用 1s')
-    await push({ stage: 'available', message: '发现新版本 v1.5.6', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.5.7', notes: '通过 Orca 更新' })
     await checkHidden()
     await resumeRelease()
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.6', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.7', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.6')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.7')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     await checkLayout(false)
@@ -512,13 +512,13 @@ try {
     }
     assert.ok(await page.isDisabled('#getRelease'))
     await page.clock.runFor(1000)
-    await push({ stage: 'updated', current: '1.5.6', message: '已更新至 v1.5.6，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.5.7', message: '已更新至 v1.5.7，等待面板重新加载' })
     await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1m 01s', true)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.5.6')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.6')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.6，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.5.7')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.7')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.7，等待面板重新加载')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 1m 01s', 'completion freezes elapsed time')
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
@@ -528,7 +528,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.5.6' })
+      await queue({ stage, message, notes, current: '1.5.7' })
       await page.click('#getRelease')
       await checkHidden()
       assert.equal(await page.innerText('#updateMessage'), message)
@@ -561,7 +561,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.5.5', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.5.6', 'ignore pushes while closed')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 0s', 'closed dialog must stop the elapsed timer')
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')

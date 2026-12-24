@@ -2819,6 +2819,268 @@ test('roster reads only local launch settings and normalizes pause flags in an i
   })
 })
 
+test('roster merges bots and botsNewerAgents, deduplicates with newer precedence, and ignores malformed or unreadable domains', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const ws1 = testId(1)
+    const ws2 = testId(2)
+    const ws3 = testId(3)
+    const s1 = testId(4)
+    const s2 = testId(5)
+    const s3 = testId(6)
+
+    // Case 1: Orca 1.4.319+ profile where `bots` is empty and all bots live in `botsNewerAgents`.
+    put.run('bots', JSON.stringify([]))
+    put.run(
+      'botsNewerAgents',
+      JSON.stringify([
+        {
+          id: 'new-1',
+          name: 'Gemini Bot',
+          folderWorkspaceId: ws1,
+          chatSessionId: s1,
+          hostId: 'local',
+          agent: 'gemini',
+          paused: false,
+          launch: { model: 'gemini-2.5-pro', options: { effort: 'high' } }
+        },
+        {
+          id: 'remote-new',
+          name: 'Remote Newer',
+          folderWorkspaceId: ws2,
+          chatSessionId: s2,
+          hostId: 'remote',
+          agent: 'gemini'
+        }
+      ])
+    )
+    put.run(
+      'botsUnreadable',
+      JSON.stringify([
+        {
+          id: 'unreadable-1',
+          name: 'Broken Bot',
+          folderWorkspaceId: ws3,
+          chatSessionId: s3,
+          hostId: 'local',
+          agent: 'gemini'
+        }
+      ])
+    )
+    const onlyNewer = await source.roster()
+    assert.deepEqual(onlyNewer, [
+      {
+        id: 'new-1',
+        name: 'Gemini Bot',
+        workspace: 'folder:' + ws1,
+        home: s1,
+        agent: 'gemini',
+        model: 'gemini-2.5-pro',
+        effort: 'high',
+        paused: false
+      }
+    ])
+    // Verify group membership completes cleanly when roster comes from botsNewerAgents.
+    const assembledOnlyNewer = assemble(
+      {
+        roster: onlyNewer,
+        members: [
+          {
+            gid: 'grp-1',
+            name: 'Newer Team',
+            workspace: 'folder:' + ws3,
+            bot: 'new-1',
+            sid: 'bot-group-member-' + s1,
+            foreignCount: 0,
+            former: 0
+          }
+        ],
+        turns: [],
+        page: { hosts: ['local'], omitted: [], partial: false, rows: [] }
+      },
+      t
+    )
+    assert.equal(assembledOnlyNewer.groups.length, 1)
+    assert.equal(assembledOnlyNewer.groups[0].complete, true)
+    assert.deepEqual(assembledOnlyNewer.groups[0].members, ['local/new-1'])
+
+    // Case 2: Mixed `bots` + `botsNewerAgents` with duplicate id (botsNewerAgents must win)
+    // plus non-object elements and missing-id entries safely ignored.
+    put.run(
+      'bots',
+      JSON.stringify([
+        null,
+        'not-an-object',
+        { hostId: 'local', name: 'Missing Id', folderWorkspaceId: ws1, agent: 'codex' },
+        {
+          id: 'legacy-1',
+          name: 'Codex Bot',
+          folderWorkspaceId: ws1,
+          chatSessionId: s1,
+          hostId: 'local',
+          agent: 'codex',
+          paused: false
+        },
+        {
+          id: 'shared-id',
+          name: 'Stale Name',
+          folderWorkspaceId: ws2,
+          chatSessionId: s2,
+          hostId: 'local',
+          agent: 'codex',
+          paused: true
+        }
+      ])
+    )
+    put.run(
+      'botsNewerAgents',
+      JSON.stringify([
+        {
+          id: 'shared-id',
+          name: 'Fresh Name',
+          folderWorkspaceId: ws2,
+          chatSessionId: s2,
+          hostId: 'local',
+          agent: 'cursor',
+          paused: false
+        },
+        {
+          id: 'new-2',
+          name: 'Kimi Bot',
+          folderWorkspaceId: ws3,
+          chatSessionId: s3,
+          hostId: 'local',
+          agent: 'kimi'
+        }
+      ])
+    )
+    const merged = await source.roster()
+    assert.deepEqual(
+      merged.map((b) => ({ id: b.id, name: b.name, agent: b.agent, paused: b.paused })),
+      [
+        { id: 'legacy-1', name: 'Codex Bot', agent: 'codex', paused: false },
+        { id: 'shared-id', name: 'Fresh Name', agent: 'cursor', paused: false },
+        { id: 'new-2', name: 'Kimi Bot', agent: 'kimi', paused: undefined }
+      ]
+    )
+    const assembledMixed = assemble(
+      {
+        roster: merged,
+        members: [
+          {
+            gid: 'grp-mix',
+            name: 'Mixed Team',
+            bot: 'legacy-1',
+            sid: 'bot-group-member-' + s1,
+            foreignCount: 0,
+            former: 0
+          },
+          {
+            gid: 'grp-mix',
+            name: 'Mixed Team',
+            bot: 'new-2',
+            sid: 'bot-group-member-' + s3,
+            foreignCount: 0,
+            former: 0
+          }
+        ],
+        turns: [],
+        page: { hosts: ['local'], omitted: [], partial: false, rows: [] }
+      },
+      t
+    )
+    assert.equal(assembledMixed.groups[0].complete, true)
+    assert.deepEqual(assembledMixed.groups[0].members, ['local/legacy-1', 'local/new-2'])
+
+    // Case 3: Malformed / non-array payload in one domain does not break reading the other domain.
+    put.run('bots', 'not-valid-json')
+    put.run(
+      'botsNewerAgents',
+      JSON.stringify([
+        {
+          id: 'resilient-1',
+          name: 'Resilient Bot',
+          folderWorkspaceId: ws1,
+          chatSessionId: s1,
+          hostId: 'local',
+          agent: 'gemini'
+        }
+      ])
+    )
+    const resilient = await source.roster()
+    assert.deepEqual(
+      resilient.map((b) => b.id),
+      ['resilient-1']
+    )
+
+    put.run('bots', JSON.stringify([{ id: 'only-legacy', name: 'Legacy', folderWorkspaceId: ws1, chatSessionId: s1, hostId: 'local', agent: 'claude' }]))
+    put.run('botsNewerAgents', 'null')
+    const fallbackLegacy = await source.roster()
+    assert.deepEqual(
+      fallbackLegacy.map((b) => b.id),
+      ['only-legacy']
+    )
+
+    // Case 4: Malformed JSON in botsNewerAgents does not break valid legacy `bots`.
+    put.run('botsNewerAgents', '{broken-json')
+    const fallbackBrokenNewer = await source.roster()
+    assert.deepEqual(
+      fallbackBrokenNewer.map((b) => b.id),
+      ['only-legacy']
+    )
+
+    // Case 5: Invalid/missing folderWorkspaceId or non-string id is dropped (cannot poison turns()
+    // or overwrite a valid legacy entry with the same id), and missing/non-string name/agent/home
+    // normalize cleanly to empty strings.
+    put.run(
+      'bots',
+      JSON.stringify([
+        {
+          id: 'keep-valid',
+          name: 'Valid Legacy',
+          folderWorkspaceId: ws1,
+          chatSessionId: s1,
+          hostId: 'local',
+          agent: 'codex'
+        }
+      ])
+    )
+    put.run(
+      'botsNewerAgents',
+      JSON.stringify([
+        { id: 'keep-valid', name: 'Broken Newer', folderWorkspaceId: 'not-a-uuid', hostId: 'local', agent: 'gemini' },
+        { id: 'missing-ws', name: 'No WS', hostId: 'local', agent: 'gemini' },
+        { id: {}, name: 'Obj Id', folderWorkspaceId: ws2, hostId: 'local', agent: 'gemini' },
+        { id: ['arr'], name: 'Arr Id', folderWorkspaceId: ws2, hostId: 'local', agent: 'gemini' },
+        { id: 'minimal-new', name: 42, folderWorkspaceId: ws3, chatSessionId: null, hostId: 'local', agent: null }
+      ])
+    )
+    const guarded = await source.roster()
+    assert.deepEqual(guarded, [
+      {
+        id: 'keep-valid',
+        name: 'Valid Legacy',
+        workspace: 'folder:' + ws1,
+        home: s1,
+        agent: 'codex',
+        model: undefined,
+        effort: undefined,
+        paused: undefined
+      },
+      {
+        id: 'minimal-new',
+        name: '',
+        workspace: 'folder:' + ws3,
+        home: '',
+        agent: '',
+        model: undefined,
+        effort: undefined,
+        paused: undefined
+      }
+    ])
+  })
+})
+
 const profiles = [
   { id: 'b', name: 'Renamed', server: '', agent: 'codex', specialty: 'Reviewer', paused: true },
   { id: 'other', name: 'B', server: '', agent: 'codex', specialty: 'Wrong name match', paused: true },
@@ -3171,7 +3433,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.5')
+  assert.equal(VERSION, '1.5.6')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3649,14 +3911,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.6']) {
+    for (const after of [VERSION, '1.5.7']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.6')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.7')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3706,13 +3968,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.6' })
+  const partial = releaseFixture({ after: '1.5.7' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.6')
+  assert.equal(result.current, '1.5.7')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.6')
+  assert.equal(result.message, '已更新至 v1.5.7')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

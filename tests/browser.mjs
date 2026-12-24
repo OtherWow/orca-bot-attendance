@@ -65,8 +65,8 @@ try {
               if (opts.action !== 'check') {
                 return {
                   stage: 'installing',
-                  current: '1.5.5',
-                  version: '1.5.6',
+                  current: '1.5.6',
+                  version: '1.5.7',
                   message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…',
                   notes: '',
                   phase: 'refresh-catalog',
@@ -77,9 +77,9 @@ try {
               }
               return {
                 stage: 'available',
-                current: '1.5.5',
-                version: '1.5.6',
-                message: '发现新版本 v1.5.6',
+                current: '1.5.6',
+                version: '1.5.7',
+                message: '发现新版本 v1.5.7',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -96,7 +96,7 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.5.5')
+  assert.equal(await page.innerText('#version'), 'v1.5.6')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')

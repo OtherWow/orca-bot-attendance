@@ -574,23 +574,55 @@ export async function readSidebarHost(baseRoot = root): Promise<string | null> {
   }
 }
 export async function roster(): Promise<Roster[]> {
-  const rows = await sql<Omit<Roster, 'paused'> & { paused: unknown }>(
+  // Orca 1.4.319+ splits bots across `bots` (legacy agent types) and
+  // `botsNewerAgents` (newer agent types). Merge both domains and let
+  // `botsNewerAgents` win if an id appears in both during a transition.
+  const rows = await sql<
+    {
+      id: string | null
+      name: string | null
+      workspace: string | null
+      agent: string | null
+      home: string | null
+      model: string | null
+      effort: string | null
+      paused: unknown
+    }
+  >(
     await profileStatePath(),
     `
-    SELECT b.value->>'id' id,b.value->>'name' name,'folder:'||(b.value->>'folderWorkspaceId') workspace,
-           b.value->>'agent' agent,b.value->>'chatSessionId' home,
+    SELECT CASE WHEN json_type(b.value,'$.id')='text' THEN b.value->>'$.id' END id,
+           CASE WHEN json_type(b.value,'$.name')='text' THEN b.value->>'$.name' END name,
+           CASE WHEN json_type(b.value,'$.folderWorkspaceId')='text' AND b.value->>'$.folderWorkspaceId' != ''
+                THEN 'folder:'||(b.value->>'$.folderWorkspaceId') END workspace,
+           CASE WHEN json_type(b.value,'$.agent')='text' THEN b.value->>'$.agent' END agent,
+           CASE WHEN json_type(b.value,'$.chatSessionId')='text' THEN b.value->>'$.chatSessionId' END home,
            CASE WHEN json_type(b.value,'$.launch.model')='text' THEN b.value->>'$.launch.model' END model,
            CASE WHEN json_type(b.value,'$.launch.options.effort')='text' THEN b.value->>'$.launch.options.effort' END effort,
            b.value->>'$.paused' paused
-    FROM profile_state_documents d,json_each(d.payload) b
-    WHERE d.domain='bots' AND b.value->>'hostId'='local'`
+    FROM profile_state_documents d,
+         json_each(CASE WHEN json_valid(d.payload) THEN CASE WHEN json_type(d.payload)='array' THEN d.payload ELSE '[]' END ELSE '[]' END) b
+    WHERE d.domain IN ('bots', 'botsNewerAgents')
+      AND b.type='object'
+      AND CASE WHEN b.type='object' THEN CASE WHEN json_type(b.value,'$.hostId')='text' THEN b.value->>'$.hostId' END END='local'
+    ORDER BY CASE d.domain WHEN 'bots' THEN 0 ELSE 1 END, CAST(b.key AS INTEGER)`
   )
-  return rows.map(({ model, effort, paused, ...row }) => ({
-    ...row,
-    model: cleanText(model).slice(0, 80) || undefined,
-    effort: cleanText(effort).slice(0, 32) || undefined,
-    paused: pausedFlag(paused)
-  }))
+  const byId = new Map<string, Roster>()
+  for (const { id, name, workspace, agent, home, model, effort, paused } of rows) {
+    if (typeof id !== 'string' || !id) continue
+    if (typeof workspace !== 'string' || !/^folder:[a-f0-9-]{36}$/i.test(workspace)) continue
+    byId.set(id, {
+      id,
+      name: typeof name === 'string' ? name : '',
+      workspace,
+      agent: typeof agent === 'string' ? agent : '',
+      home: typeof home === 'string' ? home : '',
+      model: cleanText(model).slice(0, 80) || undefined,
+      effort: cleanText(effort).slice(0, 32) || undefined,
+      paused: pausedFlag(paused)
+    })
+  }
+  return [...byId.values()]
 }
 function groups() {
   return sql<Member>(
