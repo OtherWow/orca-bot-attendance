@@ -964,7 +964,22 @@ try {
   await page.locator('#tip.interactive').waitFor()
   await page.locator('#tip [data-jump-kind]').first().click()
   await page.locator('#toast').waitFor({ state: 'visible' })
-  assert.equal(await page.innerText('#toast'), '该会话标签页已关闭且无法重开，已打开 Bot 主页')
+  assert.equal(await page.innerText('#toast'), '未能定位到该会话，已打开 Bot 主页')
+  // Superseded jump stays silent (no error toast)
+  await page.evaluate(() => {
+    const el = document.getElementById('toast')
+    if (el) {
+      el.hidden = true
+      el.textContent = ''
+    }
+    window.mock.jumpResult = { ok: false, reason: 'superseded' }
+  })
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive').waitFor()
+  await page.locator('#tip [data-jump-kind]').first().click()
+  await page.waitForTimeout(40)
+  assert.ok(await page.isHidden('#toast'))
+  await page.keyboard.press('Escape')
   await page.evaluate(() => {
     window.mock.jumpResult = { ok: true }
   })

@@ -847,10 +847,13 @@ async function jumpTo(req: {
     const res = await orca.plugin.request('attendance.jump', payload)
     if (res?.ok) {
       dismiss()
-      if (res.fallback === 'workspace') toast('该会话标签页已关闭且无法重开，已打开 Bot 主页')
+      if (res.fallback === 'workspace') toast('未能定位到该会话，已打开 Bot 主页')
       return
     }
+    if (res?.reason === 'superseded') return
     if (res?.reason === 'permission') toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
+    else if (res?.reason === 'cancelled') toast('已取消窗口跳转')
+    else if (res?.reason === 'rate_limited') toast('跳转请求过于频繁，请稍后重试')
     else if (res?.reason === 'remote') toast('暂仅支持跳转本机窗口')
     else if (res?.reason === 'failed') toast('窗口跳转失败，请稍后重试')
     else toast('未找到可打开的对应窗口')
@@ -858,6 +861,8 @@ async function jumpTo(req: {
     const code = (err as { code?: string })?.code
     if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted')
       toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
+    else if (code === 'cancelled') toast('已取消窗口跳转')
+    else if (code === 'rate_limited') toast('跳转请求过于频繁，请稍后重试')
     else toast('窗口跳转失败，请稍后重试')
   }
 }
