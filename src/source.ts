@@ -1328,6 +1328,26 @@ export function assemble(input: Inputs, now: number): Sample {
   const hostPartial = (host: string) => !!page?.partial || !!page?.partialHosts?.includes(host)
   const covered = (host: string) => hosts.has(host) && !page?.omitted?.includes(host) && !hostPartial(host)
   const local = (id: string) => key('local', id)
+  const liveHosts: NonNullable<Sample['liveHosts']> = []
+  // A successful local roster is authoritative even when other panel sources fail.
+  if (Array.isArray(roster))
+    liveHosts.push({ host: 'local', bots: [...new Set(roster.map((r) => local(r.id)))] })
+  // A peer inventory is authoritative only when its host page was fully covered
+  // (not partial, not in partialHosts, not omitted) and is still in the paired inventory.
+  if (page && !page.partial) {
+    const known = Array.isArray(page.knownPeers) ? new Set(page.knownPeers) : null
+    const peerBots = new Map<string, Set<string>>()
+    for (const host of page.hosts) {
+      if (host === 'local' || !covered(host)) continue
+      if (known && !known.has(host)) continue
+      peerBots.set(host, new Set())
+    }
+    for (const r of rows) {
+      if (r.host === 'local' || !r.home || !r.bot) continue
+      peerBots.get(r.host)?.add(key(r.host, r.id))
+    }
+    for (const [host, ids] of peerBots) liveHosts.push({ host, bots: [...ids] })
+  }
   for (const r of roster ?? []) {
     bots.push({
       id: local(r.id),
@@ -1482,6 +1502,7 @@ export function assemble(input: Inputs, now: number): Sample {
     liveOnly,
     turns: history,
     warnings: [...new Set(warnings)],
+    liveHosts,
     complete:
       !!roster &&
       !!members &&

@@ -4842,3 +4842,215 @@ test('pollPeers queues rerun during in-flight remote reads and handles remote gr
     await worker.deactivate()
   }
 })
+
+function seededStaleBook(now: number): Book {
+  const live = 'local/b'
+  const dead = 'local/c'
+  const b = empty()
+  b.native = true
+  b.localAt = t
+  b.at = t
+  b.bots = [
+    { id: live, host: 'local', name: 'A', workspace: 'folder:b', agent: 'codex', ok: true },
+    { id: dead, host: 'local', name: 'B', workspace: 'folder:c', agent: 'codex', ok: false }
+  ]
+  b.groups = [{ id: 'local/g', host: 'local', name: '开发', members: [live, dead], complete: true }]
+  b.sessions = [
+    {
+      bot: dead,
+      sid: other,
+      group: 'local/g',
+      state: 'working',
+      at: t,
+      outcome: '',
+      seen: now,
+      lost: false,
+      since: t
+    }
+  ]
+  b.history = [
+    { ...span(t - 2000, t - 500), bot: live, group: 'local/g' },
+    { ...span(t - 1000, t - 100), bot: dead, group: 'local/g' }
+  ]
+  b.pauses = [
+    { ...span(t - 900, t - 800), bot: live, group: 'local/g', result: 'waiting' },
+    { ...span(t - 700, t - 600), bot: dead, group: 'local/g', result: 'waiting' }
+  ]
+  b.liveOnly = [
+    { bot: live, sid: solo, group: '', seen: now },
+    { bot: dead, sid: other, group: 'local/g', seen: now }
+  ]
+  b.needsYou = [
+    { uid: 'live-need', number: 1, bot: live, group: 'local/g', chatId: solo, start: t, end: 0 },
+    { uid: 'dead-need', number: 2, bot: dead, group: 'local/g', chatId: other, start: t, end: 0 }
+  ]
+  b.unreadReplies = [
+    { key: live + '|' + solo, bot: live, group: 'local/g', sid: solo, end: t + 1, ackAt: 0 },
+    { key: dead + '|' + other, bot: dead, group: 'local/g', sid: other, end: t + 1, ackAt: 0 }
+  ]
+  return b
+}
+
+test('deleted local Bot is pruned from every view on refresh and restore', async () => {
+  const live = 'local/b'
+  const dead = 'local/c'
+  const now = t + 5000
+  const data = { ...input(), roster: [input().roster![0]], members: null, turns: [], page: null }
+  const b = seededStaleBook(now)
+  assert.equal(statusBarSummary(b, now).total, 2)
+  assert.equal(statusBarSummary(b, now).active, 2)
+  syncLocal(b, data, now)
+  assert.deepEqual(b.bots.map((x) => x.id), [live])
+  assert.deepEqual(b.groups.find((g) => g.id === 'local/g')?.members, [live])
+  assert.deepEqual(b.sessions, [])
+  assert.deepEqual(b.history.map((h) => h.bot), [live])
+  assert.deepEqual(b.pauses?.map((p) => p.bot), [live])
+  assert.deepEqual(b.liveOnly?.map((l) => l.bot), [live])
+  assert.deepEqual(b.needsYou?.map((n) => n.uid), ['live-need'])
+  assert.deepEqual(b.unreadReplies?.map((r) => r.bot), [live])
+  const after = statusBarSummary(b, now)
+  assert.equal(after.total, 1)
+  assert.equal(after.active, 1)
+
+  const { deflateRawSync } = await import('node:zlib')
+  const stale = seededStaleBook(now)
+  const encoded = deflateRawSync(JSON.stringify(stale)).toString('base64')
+  const host = mockHost({ storage: { 'attendance.v1': encoded } })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => data,
+          () => now,
+          0
+        )
+      },
+      deactivate() {
+        return stop()
+      }
+    },
+    { host }
+  )
+  try {
+    const restoredBook = (await worker.request('attendance.read')) as Book
+    const check = (book: Book) => {
+      assert.deepEqual(book.bots.map((x) => x.id), [live])
+      assert.deepEqual(book.groups.find((g) => g.id === 'local/g')?.members, [live])
+      assert.ok(book.sessions.every((s) => s.bot !== dead))
+      assert.ok(book.history.every((h) => h.bot !== dead) && book.history.some((h) => h.bot === live))
+      assert.ok(book.pauses?.every((p) => p.bot !== dead) && book.pauses?.some((p) => p.bot === live))
+      assert.ok((book.liveOnly ?? []).every((s) => s.bot !== dead))
+      assert.ok(book.needsYou?.every((n) => n.bot !== dead) && book.needsYou?.some((n) => n.bot === live))
+      assert.ok(
+        book.unreadReplies?.every((r) => r.bot !== dead) && book.unreadReplies?.some((r) => r.bot === live)
+      )
+      assert.equal(statusBarSummary(book, now).total, 1)
+    }
+    check(restoredBook)
+    check(restore(host.data().storage['attendance.v1']))
+  } finally {
+    await worker.deactivate()
+  }
+})
+
+test('unavailable or failed live Bot inventory never prunes existing host records', () => {
+  const b = empty()
+  local(b, [], t)
+  b.history = [{ ...span(t - 200, t - 100), bot: 'local/b' }]
+  b.pauses = [{ ...span(t - 90, t - 80), bot: 'local/b', result: 'waiting' }]
+  b.liveOnly = [{ bot: 'local/c', sid: solo, group: '', seen: t }]
+  b.needsYou = [{ uid: 'existing-need', number: 1, bot: 'local/c', group: '', chatId: solo, start: t, end: 0 }]
+  b.unreadReplies = [{ key: 'local/b|' + solo, bot: 'local/b', group: '', sid: solo, end: t + 1, ackAt: 0 }]
+  const before = structuredClone({
+    bots: b.bots,
+    groups: b.groups,
+    sessions: b.sessions,
+    history: b.history,
+    pauses: b.pauses,
+    liveOnly: b.liveOnly,
+    needsYou: b.needsYou,
+    unreadReplies: b.unreadReplies
+  })
+  syncLocal(b, { ...input(), roster: null, members: null, turns: null, page: null }, t + 1000)
+  assert.deepEqual(
+    {
+      bots: b.bots,
+      groups: b.groups,
+      sessions: b.sessions,
+      history: b.history,
+      pauses: b.pauses,
+      liveOnly: b.liveOnly,
+      needsYou: b.needsYou,
+      unreadReplies: b.unreadReplies
+    },
+    before
+  )
+
+  const c = empty()
+  apply(c, assemble(input(), t), t)
+  c.history.push({ ...span(t - 200, t - 100), bot: 'local/b' })
+  const prior = structuredClone({
+    bots: c.bots.map((x) => x.id),
+    groups: c.groups.map((x) => x.id),
+    sessions: c.sessions.map((x) => [x.bot, x.sid]),
+    history: c.history
+  })
+  apply(c, assemble({ ...input(), roster: null, members: null, turns: null, page: null }, t + 2000), t + 2000)
+  assert.deepEqual(c.bots.map((x) => x.id), prior.bots)
+  assert.deepEqual(c.groups.map((x) => x.id), prior.groups)
+  assert.deepEqual(c.sessions.map((x) => [x.bot, x.sid]), prior.sessions)
+  assert.deepEqual(c.history, prior.history)
+})
+
+test('local pruning never removes offline paired host bots or their records', () => {
+  const remoteBot = remoteHost + '/folder:peer'
+  const remoteGroup = remoteHost + '/g'
+  const b = empty()
+  local(b, [], t)
+  b.bots.push({ id: remoteBot, host: remoteHost, name: 'Peer', workspace: 'folder:peer', agent: 'codex', ok: true })
+  b.groups.push({ id: remoteGroup, host: remoteHost, name: '远端组', members: [remoteBot], complete: true })
+  const remoteSession = {
+    bot: remoteBot,
+    sid: solo,
+    group: remoteGroup,
+    state: 'working' as const,
+    at: t,
+    outcome: '',
+    seen: t,
+    lost: false,
+    since: t
+  }
+  b.sessions.push(remoteSession)
+  const remoteSpan = { ...span(t - 500, t - 200), bot: remoteBot, group: remoteGroup }
+  b.history.push(remoteSpan, { ...span(t - 300, t - 100), bot: 'local/c' })
+  const remotePause = { ...span(t - 400, t - 300), bot: remoteBot, group: remoteGroup, result: 'blocked' }
+  b.pauses = [remotePause, { ...span(t - 250, t - 150), bot: 'local/c', result: 'waiting' }]
+  const remoteLive = { bot: remoteBot, sid: solo, group: '', seen: t }
+  b.liveOnly = [remoteLive, { bot: 'local/c', sid: other, group: '', seen: t }]
+  const remoteNeed = { uid: 'remote-need', number: 1, bot: remoteBot, group: remoteGroup, chatId: solo, start: t, end: 0 }
+  b.needsYou = [remoteNeed, { uid: 'dead-need', number: 2, bot: 'local/c', group: '', chatId: other, start: t, end: 0 }]
+  const remoteUnread = { key: remoteBot + '|' + solo, bot: remoteBot, group: remoteGroup, sid: solo, end: t + 1, ackAt: 0 }
+  b.unreadReplies = [remoteUnread, { key: 'local/c|' + other, bot: 'local/c', group: '', sid: other, end: t + 1, ackAt: 0 }]
+
+  syncLocal(b, { ...input(), roster: [input().roster![0]], members: null, turns: [], page: null }, t + 1000)
+  assert.ok(!b.bots.some((x) => x.id === 'local/c'))
+  assert.deepEqual(b.bots.map((x) => x.id), ['local/b', remoteBot])
+  assert.deepEqual(b.groups.find((g) => g.id === 'local/g')?.members, ['local/b'])
+  assert.deepEqual(b.groups.find((g) => g.id === remoteGroup)?.members, [remoteBot])
+  assert.ok(b.sessions.some((s) => s.bot === remoteBot && s.sid === solo))
+  assert.ok(b.history.some((h) => h.bot === remoteBot && h.start === remoteSpan.start))
+  assert.ok(!b.history.some((h) => h.bot === 'local/c'))
+  assert.ok(b.pauses?.some((p) => p.bot === remoteBot))
+  assert.ok(b.liveOnly?.some((s) => s.bot === remoteBot))
+  assert.ok(b.needsYou?.some((n) => n.uid === 'remote-need'))
+  assert.ok(b.unreadReplies?.some((r) => r.key === remoteUnread.key))
+
+  // A failed/offline peer poll must also leave the remote host's ledger intact.
+  syncPeers(b, null, t + 2000)
+  assert.ok(b.bots.some((x) => x.id === remoteBot && x.host === remoteHost))
+  assert.ok(b.sessions.some((s) => s.bot === remoteBot && s.sid === solo))
+  assert.ok(b.history.some((h) => h.bot === remoteBot && h.start === remoteSpan.start))
+  assert.ok(b.groups.some((g) => g.id === remoteGroup && g.members.includes(remoteBot)))
+})
