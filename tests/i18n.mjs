@@ -877,7 +877,6 @@ async function checkDrawers(page, change) {
     }
   }
   // A Space press must not acknowledge a reply that arrived while held.
-  await page.setViewportSize({ width: 440, height: 760 })
   const batch = '#tip [data-dismiss-all-replies]'
   const read = () =>
     page.evaluate(async () => ({
@@ -886,7 +885,9 @@ async function checkDrawers(page, change) {
     }))
   for (const locale of Object.keys(dictionaries)) {
     await change(locale)
-    for (const scenario of ['added', 'updated', 'replaced', 'tick']) {
+    for (const scenario of ['added', 'updated', 'replaced', 'tick', 'shortSpace', 'shortEnter']) {
+      const short = scenario.startsWith('short')
+      await page.setViewportSize({ width: 440, height: short ? 230 : 760 })
       await page.clock.setFixedTime(new Date(now))
       const [a, b, c] = [1, 2, 3].map((i) => {
         const sid = locale + '-' + scenario + '-' + i
@@ -908,6 +909,7 @@ async function checkDrawers(page, change) {
         await tick('#tip .pop-meta', 60)
       } else {
         if (scenario === 'added') replies = [a, b, c]
+        if (short) replies = [{ ...c, title: 'Example' }, a, b]
         if (scenario === 'updated') replies = [{ ...a, end: a.end + 1000 }, b]
         if (scenario === 'replaced') replies = [a, c]
         await publish({ ...snapshot, unreadReplies: replies })
@@ -922,8 +924,21 @@ async function checkDrawers(page, change) {
       if (scenario !== 'tick') {
         assert.deepEqual(await read(), before, locale + ' ' + scenario + ' must cancel the held Space')
         await focused(batch)
+        if (short) {
+          await reachable(batch)
+          assert.ok(
+            await page.locator(batch).evaluate((el) => {
+              const r = el.getBoundingClientRect()
+              const box = document.getElementById('tipText').getBoundingClientRect()
+              // The scroll limit is integral even for fractional line heights.
+              return (
+                Math.round(r.top) >= Math.round(box.top) && Math.round(r.bottom) <= Math.round(box.bottom)
+              )
+            })
+          )
+        }
         if (scenario === 'replaced') await clickCenter(batch)
-        else await key('Space')
+        else await key(scenario === 'shortEnter' ? 'Enter' : 'Space')
       }
       const values = { ...before.values, ...Object.fromEntries(replies.map((r) => [r.key, r.end])) }
       assert.deepEqual(await read(), { values, writes: before.writes + 1 }, locale + ' ' + scenario)

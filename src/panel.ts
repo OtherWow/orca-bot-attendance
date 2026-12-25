@@ -146,6 +146,7 @@ function updateActions(box: HTMLElement, html: string) {
   const next = document.createElement('template')
   next.innerHTML = html
   const active = box.querySelector<HTMLElement>('button:focus, [data-record]:focus')
+  const visibleBatch = active?.dataset.dismissAllReplies && centerHit(active)
   syncChildren(box, next.content)
   if (active && !active.isConnected) {
     const attrs = active.cloneNode(false)
@@ -156,8 +157,10 @@ function updateActions(box: HTMLElement, html: string) {
       : Array.from(box.querySelectorAll<HTMLElement>('button, [data-record]')).find((el) =>
           el.cloneNode(false).isEqualNode(attrs)
         )
-    if (replacement) replacement.focus({ preventScroll: true })
-    else if (active.dataset.record) drawer.focus({ preventScroll: true })
+    if (replacement) {
+      replacement.focus({ preventScroll: true })
+      if (visibleBatch) replacement.scrollIntoView({ block: 'nearest' })
+    } else if (active.dataset.record) drawer.focus({ preventScroll: true })
   }
 }
 function review() {
