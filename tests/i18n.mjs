@@ -1,0 +1,332 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { stripTypeScriptTypes } from 'node:module'
+import { deflateRawSync } from 'node:zlib'
+import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
+import { findChrome } from './chrome.mjs'
+import { empty } from '../src/model.ts'
+import { dictionaries } from '../src/i18n.ts'
+
+const now = Date.parse('2026-12-16T14:00:00+08:00')
+const name = 'Example <Bot> & {count} ' + 'LongName'.repeat(10)
+const title = '工作面板 {time} <b> & $& ' + 'Example'.repeat(15)
+const group = 'Example group ' + 'Long'.repeat(30)
+const bot = 'local/a'
+const start = now - 3600000
+const data = {
+  ...empty(),
+  at: now,
+  native: true,
+  localAt: now,
+  remoteAt: now,
+  bots: [
+    { id: bot, host: 'local', name, workspace: 'demo', agent: 'codex', ok: true, specialty: title },
+    { id: 'peer/b', host: 'peer', name: 'Example B', workspace: 'demo', agent: 'claude', ok: true }
+  ],
+  hostNames: { peer: 'Studio' },
+  groups: [{ id: 'g', name: group, host: 'local', complete: true, members: [bot] }],
+  sessions: ['a', 'b'].map((sid) => ({
+    bot,
+    sid,
+    state: 'working',
+    since: start,
+    at: start,
+    seen: now,
+    group: 'g',
+    lost: false,
+    outcome: ''
+  })),
+  history: [
+    {
+      bot,
+      sid: 'x',
+      group: 'g',
+      start: start - 8000000,
+      end: start - 4000000,
+      until: start - 4000000,
+      result: 'success',
+      retries: 2,
+      gaps: [[start - 6000000, start - 5000000]]
+    },
+    { bot, sid: 'y', group: 'g', start: 0, end: start - 1000000, until: start - 1000000, result: 'lost' }
+  ],
+  warnings: ['本机群成员名册未同步', '1 台主机未覆盖'],
+  needsYou: [{ bot, uid: 'n', number: 1, start, end: 0, title, group: 'g', chatId: 'chat' }],
+  unreadReplies: [{ bot, sid: 'chat', key: 'u', end: now - 60000, ackAt: 0, group: 'g', title }]
+}
+const payload = deflateRawSync(JSON.stringify(data)).toString('base64')
+const browser = await chromium.launch({
+  executablePath: findChrome(),
+  args: ['--disable-background-networking']
+})
+const errors = [],
+  overflow = new Set()
+const url = 'https://attendance.invalid/panel.html'
+const pathFor = (locale, theme, width, view) =>
+  '.dev/layout-' + [locale, theme, width, view].join('-') + '.png'
+try {
+  // Use a different browser language and time zone from every requested UI.
+  const page = await browser.newPage({ locale: 'fr-FR', timezoneId: 'America/Los_Angeles' })
+  page.setDefaultTimeout(4000)
+  page.on('pageerror', (e) => errors.push(e.message))
+  await page.clock.setFixedTime(new Date(now))
+  await page.route('**/*', async (route) => {
+    const f = new URL(route.request().url()).pathname.slice(1)
+    if (
+      !['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'locales.ts', 'i18n.ts'].includes(f)
+    )
+      return route.abort()
+    const raw = await readFile('src/' + f, 'utf8')
+    return route.fulfill({
+      contentType: f.endsWith('.ts') ? 'text/javascript' : f.endsWith('css') ? 'text/css' : 'text/html',
+      body: f.endsWith('.ts') ? stripTypeScriptTypes(raw) : raw
+    })
+  })
+  await page.addInitScript((payload) => {
+    const prefs = new Map(),
+      state = (window.mock = { locale: sessionStorage.locale, writes: [], reports: [] })
+    window.orca = {
+      document: sessionStorage.editor
+        ? {
+            onDidChange(listener) {
+              state.editorAttached = true
+              listener({ version: 1, readOnly: true, content: { kind: 'text', text: '' } })
+            }
+          }
+        : undefined,
+      get locale() {
+        return state.locale
+      },
+      on(name, cb) {
+        if (name === 'theme') state.theme = cb
+      },
+      storage: {
+        get: async (k) => prefs.get(k),
+        set: async (k, v) => {
+          prefs.set(k, v)
+          state.writes.push(k)
+        }
+      },
+      plugin: {
+        on(name, cb) {
+          if (name === 'attendance.release.changed') state.release = cb
+        },
+        async request(name, opts) {
+          if (name === 'attendance.snapshot') {
+            state.reports.push(opts.locale)
+            return payload
+          }
+          if (name === 'attendance.jump') return { ok: false, reason: 'permission' }
+          if (name === 'attendance.release')
+            return {
+              stage: 'installing',
+              current: '1.6.0',
+              version: '2.0.0',
+              message: { key: 'stale' },
+              notes: '',
+              progress: 60,
+              step: { key: 'catalog' },
+              startedAt: Date.now() - 61000
+            }
+          throw Error(name)
+        }
+      }
+    }
+  }, payload)
+  const change = async (locale, theme = 'dark') => {
+    await page.evaluate(
+      ({ locale, theme }) => {
+        document.documentElement.classList.toggle('light', theme === 'light')
+        window.mock.locale = locale
+        window.mock.theme({ colorScheme: theme })
+      },
+      { locale, theme }
+    )
+    await page.evaluate(
+      () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
+    )
+  }
+  const check = async (label, selectors) => {
+    const bad = await page.evaluate(
+      (selectors) =>
+        selectors.flatMap((s) =>
+          [...document.querySelectorAll(s)].flatMap((el) => {
+            const b = el.getBoundingClientRect()
+            if (!b.width) return []
+            return el.scrollWidth > el.clientWidth + 1 || b.left < -1 || b.right > innerWidth + 1
+              ? [s + ' ' + el.scrollWidth + '/' + el.clientWidth]
+              : []
+          })
+        ),
+      selectors
+    )
+    for (const item of bad) overflow.add(label + ' ' + item)
+  }
+  const text = (s) => page.textContent(s)
+  await page.goto(url)
+  await page.locator('button.member').first().waitFor()
+  assert.equal(await page.title(), 'Bot dashboard')
+  assert.equal(await text('#updated'), '14:00:00')
+  assert.match(await text('#notice'), /Local group members not synced · 1 host not covered/)
+  assert.equal(await text('#active'), '1 active · 2 parallel')
+  await page.click('#filter')
+  for (const [locale, dict] of Object.entries(dictionaries)) {
+    for (const theme of ['dark', 'light']) {
+      await change(locale, theme)
+      assert.equal(await page.title(), dict.title)
+      assert.equal(await page.getAttribute('html', 'lang'), locale)
+      assert.equal(await page.getAttribute('#search', 'placeholder'), dict.search)
+      assert.equal(await page.getAttribute('#chart', 'aria-label'), dict.chart)
+      assert.equal(await text('.scale .member strong'), dict.member)
+      assert.ok((await text('#notice')).includes(dict.warnMembers))
+      assert.equal(await page.locator('button.member').first().locator('span').textContent(), name)
+      assert.equal(await page.evaluate(() => window.mock.reports.at(-1)), locale)
+      const missing = await page.evaluate(() =>
+        [...document.querySelectorAll('[data-t]')].filter((el) => !el.textContent).map((el) => el.dataset.t)
+      )
+      assert.deepEqual(missing, [])
+      for (const width of [280, 320, 360, 390, 521, 650, 791, 940, 1440]) {
+        await page.setViewportSize({ width, height: 820 })
+        await page.waitForFunction(() => {
+          const view = document.getElementById('viewport')
+          return (
+            view.clientWidth - document.getElementById('chart').offsetWidth ===
+            (view.clientWidth < 510 ? 9 : 16)
+          )
+        })
+        const id = locale + ' ' + theme + ' ' + width
+        await check(id, [
+          'html',
+          'header',
+          '.signal',
+          '#filters',
+          '.switches',
+          '#tools',
+          '.range',
+          '.toggle',
+          '.toggle button',
+          '.legend',
+          'footer',
+          '#viewport'
+        ])
+        if ([280, 390, 1440].includes(width)) {
+          await page.screenshot({ path: pathFor(locale, theme, width, 'board') })
+          await page.click('#needsPill')
+          assert.equal(await text('.pop-item-title'), title)
+          assert.equal(await text('.pop-btn.ignore'), dict.ignore)
+          await check(id, ['#tip', '.pop-row', '.pop-foot'])
+          await page.screenshot({ path: pathFor(locale, theme, width, 'card') })
+          await page.keyboard.press('Escape')
+          await page.click('#filter')
+          await page.click('#updates')
+          assert.equal(await text('#updateStep'), dict.catalog)
+          await check(id, ['#upgrade', '.update-progress-meta', '.update-actions'])
+          await page.screenshot({ path: pathFor(locale, theme, width, 'update') })
+          await page.click('#dismissUpgrade')
+        }
+      }
+    }
+  }
+  await page.fill('#search', 'Example <Bot>')
+  await page.selectOption('#group', 'g')
+  await page.click('[data-range="3"]')
+  await page.click('#zoom')
+  const snapshot = () =>
+    page.evaluate(() => ({
+      writes: window.mock.writes,
+      filter: document.querySelector('#filter').getAttribute('aria-expanded'),
+      search: document.querySelector('#search').value,
+      group: document.querySelector('#group').value,
+      zoom: document.querySelector('#zoom').textContent,
+      range: document.querySelector('[aria-pressed=true][data-range]').dataset.range
+    }))
+  const before = await snapshot()
+  await page.click('#needsPill')
+  await change('en-US')
+  assert.equal(await text('.pop-btn.ignore'), 'Ignore')
+  assert.equal(await text('.pop-item-title'), title)
+  assert.deepEqual(await snapshot(), before)
+  await page.click('[data-open-needs-drawer]')
+  await change('ZH_hant_cn')
+  assert.equal(await text('#drawer-title'), '等我確認')
+  assert.equal(await text('.drawer-list .pop-item-title'), title)
+  await page.click('#close')
+  await page.click('#unreadPill')
+  await change('en')
+  assert.equal(await text('.pop-btn.ignore'), 'Mark read')
+  await page.click('.pop-btn.jump')
+  await change('zh-Hant')
+  assert.equal(await text('#toast'), dictionaries['zh-Hant'].permission)
+  await page.click('button.member')
+  await change('en')
+  assert.equal(await text('#drawer-title'), 'Bot details')
+  assert.equal(await text('#detail .name'), name)
+  assert.match(await text('#detail'), /2 model retries/)
+  await page.setViewportSize({ width: 280, height: 820 })
+  await check('detail', ['dialog[open]', '.summary', '.stats', '.event-top'])
+  await page.click('#close')
+  await page.click('#updates')
+  await change('zh_tw')
+  assert.equal(await text('#updateStep'), dictionaries['zh-Hant'].catalog)
+  assert.equal(await text('#updateElapsed'), '已用 1 分 01 秒')
+  await page.evaluate(() =>
+    window.mock.release({
+      stage: 'available',
+      current: '1.6.0',
+      version: '2.0.0',
+      message: { key: 'available', values: { version: '2.0.0' } },
+      notes: { key: 'autoUpdate' }
+    })
+  )
+  await change('de-DE')
+  assert.equal(await text('#updateMessage'), 'Version v2.0.0 is available')
+  assert.equal(await text('#applyRelease'), 'Update to v2.0.0')
+  await page.click('#dismissUpgrade')
+  await page.fill('#search', 'zzz')
+  await page.evaluate(() => {
+    window.mock.locale = 'zh_CN'
+  })
+  await page.waitForFunction(() => document.documentElement.lang === 'zh-Hans')
+  assert.equal(await text('#empty'), '没有符合筛选条件的 Bot')
+  await page.evaluate(() => {
+    sessionStorage.locale = 'zh-HK'
+    sessionStorage.editor = 'true'
+  })
+  await page.reload()
+  await page.locator('button.member').first().waitFor()
+  assert.equal(await text('#refresh'), '重新整理')
+  assert.ok(await page.evaluate(() => window.mock.editorAttached))
+  await page.setViewportSize({ width: 1440, height: 820 })
+  for (const [locale, dict] of Object.entries(dictionaries)) {
+    await change(locale)
+    await check('editor ' + locale, ['html', 'header', '#tools', '#viewport', 'footer'])
+    assert.equal(await text('#refresh'), dict.refresh)
+    assert.equal(await page.getAttribute('#incomplete', 'title'), dict.incompleteHint)
+    assert.match(await page.getAttribute('.ny-target', 'aria-label'), /13:00:00 → 14:00:00/)
+  }
+  await page.click('#incomplete')
+  await change('en')
+  assert.equal(await text('#drawer-title'), 'Incomplete records')
+  assert.ok((await text('#detail')).includes('2 model retries'))
+  await page.click('#close')
+  await page.locator('button.member').first().hover()
+  await change('zh-TW')
+  assert.equal(await text('.profile-hint'), dictionaries['zh-Hant'].historyPrompt)
+  assert.equal(await text('.profile-role'), title)
+  await page.locator('.ny-target').first().click()
+  await change('en')
+  assert.match(await text('#tipText'), /Needs you · Wait time/)
+  assert.equal(await text('.pop-item-title'), title)
+  await page.keyboard.press('Escape')
+  await page.locator('.target[data-key*="|x|"]').first().focus()
+  await page.locator('.tip-note').waitFor()
+  await change('zh-Hans')
+  assert.match(await text('.tip-note'), /模型重试 2 次/)
+  assert.deepEqual(errors, [])
+  assert.deepEqual([...overflow], [])
+  console.log(
+    'PASS three locales, two themes, nine widths, state, data, warnings, updates, late locale and reopen'
+  )
+} finally {
+  await browser.close()
+}

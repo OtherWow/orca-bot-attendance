@@ -2434,3 +2434,45 @@ button.member.working:hover {
     margin-left: auto;
   }
 }
+
+/* Allow word lengths to determine the range button widths in narrow sidebars. */
+:lang(en) .scale .member {
+  gap: 3px;
+}
+@media (max-width: 790px) {
+  :lang(en) .range .toggle button {
+    flex: 1 1 auto;
+  }
+}
+@media (max-width: 400px) {
+  :lang(en) .ny-row-btn {
+    font-size: 10.5px;
+    gap: 3px;
+    padding-inline: 6px 3px;
+  }
+  :lang(en) .ny-badge {
+    display: none;
+  }
+  :lang(en) .pop-row {
+    flex-wrap: wrap;
+  }
+  :lang(en) .pop-info {
+    flex-basis: 160px;
+  }
+  :lang(en) .pop-actions {
+    margin-left: auto;
+  }
+}
+@media (max-width: 335px) {
+  :lang(en) .range .toggle button {
+    padding-inline: 2px;
+  }
+  :lang(en) .ny-dot {
+    display: none;
+  }
+  :lang(en) #filters label {
+    font-size: 11px;
+    padding-inline: 5px;
+    gap: 4px;
+  }
+}

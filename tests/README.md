@@ -11,12 +11,14 @@ cp tests/dev-package.json .dev/package.json
 cp tests/dev-package-lock.json .dev/package-lock.json
 npm ci --prefix .dev --ignore-scripts --no-audit --no-fund
 .dev/node_modules/.bin/tsc -p .
-orca plugin test . --json
 orca plugin validate . --json
+orca plugin test . --json
 orca plugin check . --json
 node --no-warnings tests/pixels.mjs
 node --no-warnings tests/filters.mjs
 node --no-warnings tests/tooltip.mjs
+node --no-warnings tests/i18n.mjs
+node tests/readme.mjs
 ```
 
 ## Windows (PowerShell)
@@ -26,17 +28,19 @@ orca plugin types . --json
 New-Item -ItemType Directory -Path .dev -Force | Out-Null
 Copy-Item tests/dev-package.json .dev/package.json -Force
 Copy-Item tests/dev-package-lock.json .dev/package-lock.json -Force
-npm ci --prefix .dev --ignore-scripts --no-audit --no-fund
-.dev\node_modules\.bin\tsc -p .
-orca plugin test . --json
+npm.cmd ci --prefix .dev --ignore-scripts --no-audit --no-fund
+.dev\node_modules\.bin\tsc.cmd -p .
 orca plugin validate . --json
+orca plugin test . --json
 orca plugin check . --json
 node --no-warnings tests/pixels.mjs
 node --no-warnings tests/filters.mjs
 node --no-warnings tests/tooltip.mjs
+node --no-warnings tests/i18n.mjs
+node tests/readme.mjs
 ```
 
-`worker.test.ts` 使用内存样例、临时文件夹与合成数据库模拟双平台宿主。三个浏览器脚本使用隔离样例，分别验证像素与交互、跨面板筛选和多段提示框。生成的类型文件在 `.orca/`，开发工具和截图在 `.dev/`。
+`worker.test.ts` 使用内存样例、临时文件夹与合成数据库模拟双平台宿主。`i18n.test.ts` 检查语言匹配、缺失译文、词典键与占位符、数字和北京时间。四个浏览器脚本用隔离样例检查像素与交互、跨面板筛选、多段提示框和国际化。`i18n.mjs` 在浏览器中模拟宿主延迟提供或切换语言及重新打开，检查 280–1440 像素的浅深色布局。`readme.mjs` 在本机检查三份文档的互链、锚点、图片地址、版本与命令。它不联网获取图片。生成的类型文件在 `.orca/`，开发工具和截图在 `.dev/`。
 
 提交代码后，可执行 `orca plugin release-entry . --json` 查看当前提交对应的目录条目。
 

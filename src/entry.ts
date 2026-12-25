@@ -1,3 +1,4 @@
+import { english } from './i18n.ts'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { execFile, spawnSync } from 'node:child_process'
@@ -617,17 +618,17 @@ export async function openInOrca(target: string, sidebar = false) {
   }
 }
 
-export function openCommand(getFile = () => boardFile(boardParentDir()), open = openInOrca) {
+export function openCommand(getFile = () => boardFile(boardParentDir()), open = openInOrca, ui = () => english) {
   let opening: Promise<string> | undefined
   async function launch() {
     try {
-      if (await open(await getFile())) return '已打开 Bot 工作面板'
+      if (await open(await getFile())) return ui().t('opened')
     } catch {
       /* Never overwrite a conflicting local directory. */
     }
     if (await open('', true).catch(() => false))
-      return '已请求侧栏。若群聊隐藏侧栏，请切回普通工作区后从右侧栏打开「Bot 工作面板」'
-    return '未能打开独立工作区，请在右侧栏打开「Bot 工作面板」'
+      return ui().t('sidebarRequested')
+    return ui().t('openFailed')
   }
   return () => {
     opening ??= launch().finally(() => {

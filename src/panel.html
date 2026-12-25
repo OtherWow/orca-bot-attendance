@@ -1,57 +1,57 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Bot 工作面板</title><link rel="stylesheet" href="./panel.css">
+<title data-t="title"></title><link rel="stylesheet" href="./panel.css">
 </head>
 <body>
 <main>
  <header>
-  <div class="overview"><h1 id="heading">全部 Bot · 今日工作时段</h1><span class="date">北京时间 <time id="day"></time></span></div>
-  <div class="signal"><span class="pill live" id="active"></span><button class="pill pill-btn needs" id="needsPill" type="button" hidden></button><button class="pill pill-btn unread" id="unreadPill" type="button" hidden></button><span class="fresh"><span id="localSync">本机 <time id="updated"></time></span><span id="peerSync" hidden>配对 <time id="peerTime"></time></span></span></div>
+  <div class="overview"><h1 id="heading"></h1><span class="date"><span data-t="beijing"></span> <time id="day"></time></span></div>
+  <div class="signal"><span class="pill live" id="active"></span><button class="pill pill-btn needs" id="needsPill" type="button" hidden></button><button class="pill pill-btn unread" id="unreadPill" type="button" hidden></button><span class="fresh"><span id="localSync"><span data-t="local"></span> <time id="updated"></time></span><span id="peerSync" hidden><span data-t="paired"></span> <time id="peerTime"></time></span></span></div>
   <div class="actions">
-   <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false">自定义 <i data-i="down"></i></button><button id="clearFilters" hidden aria-label="清除筛选条件" title="清除筛选条件"><i data-i="close"></i></button></div>
-   <button id="refresh">刷新</button>
+   <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false"><span data-t="customize"></span> <i data-i="down"></i></button><button id="clearFilters" hidden data-aria-label="clear" data-title="clear"><i data-i="close"></i></button></div>
+   <button id="refresh"></button>
   </div>
   <div id="filters" hidden>
-   <label class="search"><i data-i="search"></i><input id="search" type="search" placeholder="搜索 Bot、群组或主机" aria-label="搜索 Bot、群组或主机"></label>
-   <label>群组<select id="group"><option value="">全部</option></select></label>
-   <label>主机<select id="host"><option value="">全部</option></select></label>
-   <label>状态<select id="state"><option value="all">全部</option><option value="working">进行中</option><option value="idle">空闲</option><option value="unknown">待核实</option></select></label>
-   <label>排序<select id="sort"><option value="state">工作状态</option><option value="today">今日时长</option><option value="start">最近开始</option><option value="name">Bot 名称</option></select></label>
-   <button id="reset">重置筛选</button>
-   <div class="switches"><span class="switch-label">显示</span><button id="toggleNeeds" role="switch" aria-checked="true" hidden title="在时间轴顶部显示「等我确认」独立行"><i aria-hidden="true"></i>等我确认</button><button id="toggleDepth" role="switch" aria-checked="true" title="按 1 / 2 / 3+ 并发路数加深时间条颜色，关闭后恢复单色"><i aria-hidden="true"></i>并发深浅</button><button id="merge" role="switch" aria-checked="true" title="将间距不超过 3 像素的相邻时段连起来显示，间隔不计时"><i aria-hidden="true"></i>合并相邻</button></div>
+   <label class="search"><i data-i="search"></i><input id="search" type="search" data-placeholder="search" data-aria-label="search"></label>
+   <label><span data-t="group"></span><select id="group"><option value="" data-t="all"></option></select></label>
+   <label><span data-t="host"></span><select id="host"><option value="" data-t="all"></option></select></label>
+   <label><span data-t="state"></span><select id="state"><option value="all" data-t="all"></option><option value="working" data-t="working"></option><option value="idle" data-t="idle"></option><option value="unknown" data-t="unknown"></option></select></label>
+   <label><span data-t="sort"></span><select id="sort"><option value="state" data-t="sortState"></option><option value="today" data-t="todayTime"></option><option value="start" data-t="latestStart"></option><option value="name" data-t="botName"></option></select></label>
+   <button id="reset" data-t="reset"></button>
+   <div class="switches"><span class="switch-label" data-t="display"></span><button id="toggleNeeds" role="switch" aria-checked="true" hidden data-title="showNeeds"><i aria-hidden="true"></i><span data-t="needs"></span></button><button id="toggleDepth" role="switch" aria-checked="true" data-title="depthHint"><i aria-hidden="true"></i><span data-t="depth"></span></button><button id="merge" role="switch" aria-checked="true" data-title="mergeHint"><i aria-hidden="true"></i><span data-t="merge"></span></button></div>
   </div>
  </header>
  <div id="notice" role="status"></div>
  <section id="board">
   <div id="tools">
-   <div class="legend"><span title="已确认的历史时段，含结束待核实的记录"><b></b>已记录</span><span><b class="working"></b>进行中</span><span><b class="current"></b>当前</span><button id="incomplete" aria-haspopup="dialog" title="查看当前时间范围内不完整的原始记录"></button></div>
-   <div class="range"><time id="range"></time><div class="toggle"><button data-range="day">全天 24h</button><button data-range="work" title="08:00 – 20:00">工作时段</button><button data-range="3">近 3h</button><button data-range="6">近 6h</button></div><button id="zoom" aria-label="放大时间轴" title="点击切换 1/2/4×；支持 Ctrl+滚轮或悬停刻度尺直接缩放（1×–8×）">1×</button></div>
+   <div class="legend"><span data-title="recordedHint"><b></b><span data-t="recorded"></span></span><span><b class="working"></b><span data-t="working"></span></span><span><b class="current"></b><span data-t="now"></span></span><button id="incomplete" aria-haspopup="dialog" data-title="incompleteHint"></button></div>
+   <div class="range"><time id="range"></time><div class="toggle"><button data-range="day" data-t="dayRange"></button><button data-range="work" title="08:00 – 20:00" data-t="workRange"></button><button data-range="3" data-t="last3"></button><button data-range="6" data-t="last6"></button></div><button id="zoom" data-aria-label="zoom" data-title="zoomHint">1×</button></div>
   </div>
-  <div class="viewport" id="viewport"><div id="chart" aria-label="北京时间工作时间轴"></div></div>
+  <div class="viewport" id="viewport"><div id="chart" role="region" data-aria-label="chart"></div></div>
   <div id="empty" hidden></div>
   <footer>
-   <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段</span>
-   <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.5.8</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>
+   <span id="count"></span><span class="history-hint" data-t="historyHint"></span><span class="explain" data-t="confirmedOnly"></span>
+   <span class="footer-meta"><span id="version" class="mono" data-title="version">v1.6.0</span><button id="updates" aria-haspopup="dialog" data-title="updatesHint" data-t="check"></button></span>
   </footer>
  </section>
 </main>
 <div id="probe" aria-hidden="true" hidden><time></time></div>
-<div id="tip" hidden><div id="tipText" role="tooltip"></div><button id="allParts" hidden></button><div id="tipResize" aria-hidden="true" title="左右拖动调整卡片宽度，双击恢复默认"></div></div>
+<div id="tip" hidden><div id="tipText" role="tooltip"></div><button id="allParts" hidden></button><div id="tipResize" aria-hidden="true" data-title="resize"></div></div>
 <div id="toast" role="status" hidden></div>
-<dialog aria-label="Bot 详情"><div class="line detail-head"><strong id="drawer-title">Bot 详情</strong><button id="close" aria-label="关闭详情"><i data-i="close"></i></button></div><div id="detail"></div></dialog>
+<dialog aria-labelledby="drawer-title"><div class="line detail-head"><strong id="drawer-title"></strong><button id="close" data-aria-label="closeDetails"><i data-i="close"></i></button></div><div id="detail"></div></dialog>
 <dialog id="upgrade" aria-labelledby="upgradeTitle">
- <div class="line detail-head"><strong id="upgradeTitle">工作面板更新</strong><button id="dismissUpgrade" aria-label="关闭更新"><i data-i="close"></i></button></div>
+ <div class="line detail-head"><strong id="upgradeTitle" data-t="updateTitle"></strong><button id="dismissUpgrade" data-aria-label="closeUpdate"><i data-i="close"></i></button></div>
  <section>
-  <div id="currentVersion">当前版本 v1.5.8</div>
+  <div id="currentVersion"></div>
   <p id="updateMessage" role="status"></p>
   <div id="updateProgress" class="update-progress" hidden>
    <div class="update-progress-meta"><span id="updateStep"></span><time id="updateElapsed" class="mono"></time></div>
-   <div id="updateBar" class="update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="更新进度"><span id="updateFill" class="update-fill"></span></div>
+   <div id="updateBar" class="update-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" data-aria-label="progress"><span id="updateFill" class="update-fill"></span></div>
   </div>
   <p id="releaseNotes"></p>
-  <div class="update-actions"><button id="getRelease">重新检查</button><button id="applyRelease" hidden></button></div>
+  <div class="update-actions"><button id="getRelease" data-t="recheck"></button><button id="applyRelease" hidden></button></div>
  </section>
 </dialog>
 <script type="module" src="./panel.ts"></script>

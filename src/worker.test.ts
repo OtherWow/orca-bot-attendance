@@ -1,3 +1,4 @@
+import { createI18n } from './i18n.ts'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
   activeNeeds,
@@ -470,9 +471,9 @@ test('openCommand shares a pending board request and opens again after it settle
   )
   const first = open()
   assert.equal(open(), first)
-  assert.equal(await first, '已打开 Bot 工作面板')
+  assert.equal(await first, 'Opened the bot dashboard')
   assert.deepEqual(calls, [['/fixed', false]])
-  assert.equal(await open(), '已打开 Bot 工作面板')
+  assert.equal(await open(), 'Opened the bot dashboard')
   assert.deepEqual(calls, [
     ['/fixed', false],
     ['/fixed', false]
@@ -488,7 +489,7 @@ test('openCommand tries the sidebar only after the standalone board fails', asyn
       return sidebar
     }
   )
-  const requested = '已请求侧栏。若群聊隐藏侧栏，请切回普通工作区后从右侧栏打开「Bot 工作面板」'
+  const requested = 'Requested the sidebar. If group chat hides it, switch to a regular workspace and open the bot dashboard in the right sidebar.'
   assert.equal(await fallback(), requested)
   assert.deepEqual(calls, [
     ['/fixed', false],
@@ -516,7 +517,7 @@ test('openCommand tries the sidebar only after the standalone board fails', asyn
       throw Error('open failed')
     }
   )
-  assert.equal(await failed(), '未能打开独立工作区，请在右侧栏打开「Bot 工作面板」')
+  assert.equal(await failed(), 'Could not open the standalone view. Open the bot dashboard in the right sidebar.')
   assert.deepEqual(calls, [
     ['/fixed', false],
     ['', true]
@@ -554,7 +555,7 @@ test('worker openBoard opens only the editor without workspace queries or built-
     { host }
   )
   try {
-    assert.equal(await worker.command('openBoard'), '已打开 Bot 工作面板')
+    assert.equal(await worker.command('openBoard'), 'Opened the bot dashboard')
     assert.deepEqual(calls, [[boardTarget, false]])
     for (const method of ['commands.run', 'workspace.list', 'workspace.readContext'])
       assert.deepEqual(host.callsOf(method), [], method)
@@ -887,17 +888,17 @@ test('6h reserves the future half without changing the six real hours, even acro
   assert.equal(items[0].a, period.from)
   assert.equal(items[1].b, now)
   assert.equal(total(r.spans, period.from, period.to), 2)
-  assert.equal(probeTime(timeAt(display, 0), now), '昨日 19:15:15')
+  assert.equal(probeTime(timeAt(display, 0), now), 'Yesterday 19:15:15')
   assert.equal(probeTime(timeAt(display, 0.5), now), '01:15:15')
-  assert.equal(probeTime(timeAt(display, 1), now), '未来 07:15:15')
+  assert.equal(probeTime(timeAt(display, 1), now), 'Future 07:15:15')
   const late = Date.parse('2026-12-16T22:05:31+08:00')
-  assert.equal(probeTime(timeAt(timeScale('6', late, 625).display, 1), late), '明日 未来 04:05:31')
+  assert.equal(probeTime(timeAt(timeScale('6', late, 625).display, 1), late), 'Tomorrow Future 04:05:31')
 })
 test('readout uses the continuous Beijing scale, independently of drawn widths', () => {
   const now = Date.parse('2026-12-16T17:16:05+08:00')
   const { display } = timeScale('work', now, 625)
   assert.equal(probeTime(timeAt(display, (453.5 - 141) / 625), now), '14:00:00')
-  assert.equal(probeTime(timeAt(display, (624 - 141) / 625), now), '未来 17:16:24')
+  assert.equal(probeTime(timeAt(display, (624 - 141) / 625), now), 'Future 17:16:24')
   assert.equal(timeAt(display, -1), display.from)
   assert.equal(timeAt(display, 2), display.to)
   assert.equal(probeTime(now + 23, now), '17:16:05')
@@ -1082,7 +1083,7 @@ test('re-pairing the same workspace keeps the old session separate from the new 
   assert.ok(!b.bots.some((bot) => bot.host === remoteHost))
   const old = b.sessions.find((s) => s.bot.startsWith(remoteHost + '/'))
   assert.ok(old?.lost && old.absent && old.seen === t)
-  assert.equal(statusBarSummary(b, t + 10).short, '1 进行中')
+  assert.equal(statusBarSummary(b, t + 10).short, '1 active')
   // Host inventory and worktree scope can change between the two commands.
   syncPeers(b, { ...current, knownPeers: [] }, t + 20)
   assert.equal(b.sessions.find((s) => s.bot.startsWith(replacement + '/'))?.seen, t + 20)
@@ -1090,11 +1091,11 @@ test('re-pairing the same workspace keeps the old session separate from the new 
   assert.equal(b.bots.find((bot) => bot.host === replacement)?.ok, false)
 })
 test('paired host labels trim, truncate and fall back to the short id', () => {
-  assert.equal(hostName('local', { local: 'Another' }), '本机')
-  assert.equal(hostName(remoteHost, { [remoteHost]: ' Office ' }), '配对 · Office')
-  assert.equal(hostName(remoteHost, { [remoteHost]: '字'.repeat(40) }), '配对 · ' + '字'.repeat(32))
-  assert.equal(hostName(remoteHost, { [remoteHost]: ' ' }), '配对 · ' + solo.slice(0, 8))
-  assert.equal(hostName(remoteHost), '配对 · ' + solo.slice(0, 8))
+  assert.equal(hostName('local', { local: 'Another' }), 'Local')
+  assert.equal(hostName(remoteHost, { [remoteHost]: ' Office ' }), 'Paired · Office')
+  assert.equal(hostName(remoteHost, { [remoteHost]: '字'.repeat(40) }), 'Paired · ' + '字'.repeat(32))
+  assert.equal(hostName(remoteHost, { [remoteHost]: ' ' }), 'Paired · ' + solo.slice(0, 8))
+  assert.equal(hostName(remoteHost), 'Paired · ' + solo.slice(0, 8))
 })
 const summaryOf = (b: Book, n: number) =>
   activity(
@@ -1116,14 +1117,14 @@ test('local status bar ignores paired warnings and pending reads but keeps local
   const now = t + 100
   const b = disconnected(now)
   const localBar = () => statusBarSummary(b, now, { host: 'local', pending: true })
-  assert.equal(statusBarSummary(b, now).short, '待核实')
-  assert.equal(localBar().short, '0 进行中')
+  assert.equal(statusBarSummary(b, now).short, 'Unverified')
+  assert.equal(localBar().short, '0 active')
   assert.equal(localBar().warning, false)
   local(b, [native()], now)
-  assert.equal(localBar().short, '1 进行中')
+  assert.equal(localBar().short, '1 active')
   assert.equal(statusBarSummary(b, now, { host: 'local', failed: true }).warning, true)
   b.dispatchIssue = true
-  assert.equal(localBar().short, '≥1 进行中')
+  assert.equal(localBar().short, '≥1 active')
   b.dispatchIssue = false
   b.localWarnings = ['本机群成员名册未同步']
   assert.equal(localBar().warning, true)
@@ -1132,13 +1133,13 @@ test('explicit paired status bar keeps an offline host, excludes local issues an
   const b = disconnected()
   const bar = () => statusBarSummary(b, afterTimeout, { host: remoteHost })
   local(b, [native(afterTimeout)], afterTimeout)
-  assert.equal(bar().short, '待核实')
+  assert.equal(bar().short, 'Unverified')
   assert.equal(bar().offlineCount, 0)
   assert.equal(bar().total, 1)
   b.dispatchIssue = true
   b.localWarnings = ['本机轮次同步中断，等待重试']
   syncPeers(b, peerPage('waiting', afterTimeout), afterTimeout)
-  assert.equal(bar().short, '0 进行中')
+  assert.equal(bar().short, '0 active')
   assert.equal(bar().waiting, 1)
   assert.equal(bar().warning, false)
   b.groups.push({ id: 'other/g', host: 'other', name: '另一组', complete: false, members: [] })
@@ -1155,20 +1156,20 @@ test('global status bar excludes a peer only after ten minutes, including during
     const bar = statusBarSummary(b, afterTimeout, { host, pending: true })
     assert.equal(bar.offlineCount, 1)
     assert.equal(bar.total, 2)
-    assert.equal(bar.short, '0 进行中')
+    assert.equal(bar.short, '0 active')
     assert.equal(bar.warning, false)
   }
   assert.equal(JSON.stringify(b), before)
-  assert.equal(summaryOf(b, afterTimeout).short, '待核实')
+  assert.equal(summaryOf(b, afterTimeout).short, 'Unverified')
   local(b, [native(afterTimeout)], afterTimeout)
-  assert.equal(statusBarSummary(b, afterTimeout).short, '1 进行中')
+  assert.equal(statusBarSummary(b, afterTimeout).short, '1 active')
   b.dispatchIssue = true
   assert.equal(statusBarSummary(b, afterTimeout).warning, true)
   b.dispatchIssue = false
   syncPeers(b, peerPage('working', afterTimeout), afterTimeout)
   assert.equal(b.peerSeenAt?.[remoteHost], afterTimeout)
   assert.equal(statusBarSummary(b, afterTimeout).offlineCount, 0)
-  assert.equal(statusBarSummary(b, afterTimeout).short, '2 进行中')
+  assert.equal(statusBarSummary(b, afterTimeout).short, '2 active')
 })
 test('status bar handles old ledgers, missing or future verification times and remote-only rosters', () => {
   const b = disconnected()
@@ -1188,7 +1189,7 @@ test('status bar handles old ledgers, missing or future verification times and r
   b.native = true
   b.bots = b.bots.filter((bot) => bot.host !== 'local')
   assert.equal(count(), 0)
-  assert.equal(statusBarSummary(b, afterTimeout).short, '待核实')
+  assert.equal(statusBarSummary(b, afterTimeout).short, 'Unverified')
 })
 test('status bar retains verified peers and recent session or live-only evidence through their TTLs', () => {
   const b = disconnected()
@@ -1224,20 +1225,20 @@ test('multi-peer status bar uses the oldest included verification and preserves 
   assert.deepEqual(b.remoteWarnings, ['配对主机未覆盖'])
   const bar = () => statusBarSummary(b, afterTimeout)
   assert.equal(bar().offlineCount, 1)
-  assert.equal(bar().short, '1 进行中')
+  assert.equal(bar().short, '1 active')
   assert.equal(bar().warning, false)
   assert.equal(statusBarSummary(b, afterTimeout, { host: 'online' }).warning, false)
   for (const warning of ['工作区列表已截断', '配对端状态不可用']) {
     b.remoteWarnings = ['配对主机未覆盖', warning]
-    assert.equal(bar().short, '≥1 进行中')
+    assert.equal(bar().short, '≥1 active')
     assert.equal(bar().warning, true)
   }
   b.remoteWarnings = ['配对主机未覆盖']
   b.bots.push({ ...b.bots[0], id: 'second/b', host: 'second', ok: true })
   b.peerSeenAt!.second = afterTimeout - 30_001
-  assert.equal(bar().short, '≥1 进行中')
+  assert.equal(bar().short, '≥1 active')
   b.peerSeenAt!.second++
-  assert.equal(bar().short, '1 进行中')
+  assert.equal(bar().short, '1 active')
 })
 test('per-host peer verification skips partial and omitted pages and prunes vanished hosts', () => {
   const b = empty()
@@ -1310,6 +1311,28 @@ async function sidebarWorker(sidebar: () => Promise<string | null>, host = mockH
       host.callsOf('storage.set').filter((p) => (p as { key: string }).key === key).length
   }
 }
+test('frame snapshots switch worker language without ledger or filter writes', async () => {
+  const s = await sidebarWorker(async () => 'local')
+  try {
+    const before = s.host.data().storage
+    const saves = s.host.callsOf('storage.set').length
+    const setLanguage = (locale: string) => s.worker.request('attendance.snapshot', { refresh: false, locale })
+    assert.match(s.bar(), /Local · 2 bots/)
+    await setLanguage('ZH_Hant_cn')
+    assert.match(s.bar(), /開啟 Bot 工作面板獨立工作區 · 本機 · 2 個 Bot/)
+    await setLanguage('zh')
+    assert.match(s.bar(), /本机 · 2 个 Bot/)
+    await setLanguage('fr')
+    assert.match(s.bar(), /Local · 2 bots/)
+    await Promise.all([setLanguage('zh-TW'), setLanguage('en')])
+    assert.match(s.bar(), /Local · 2 bots/)
+    assert.deepEqual(s.host.data().storage, before)
+    assert.equal(s.host.callsOf('storage.set').length, saves)
+  } finally {
+    await s.worker.deactivate()
+  }
+})
+
 test('first sidebar observation preserves existing panel filters and records the independent baseline', async () => {
   const saved = { ...defaults, host: remoteHost }
   const s = await sidebarWorker(async () => 'local', mockHost({ storage: { 'panel.filters': saved } }))
@@ -1317,7 +1340,7 @@ test('first sidebar observation preserves existing panel filters and records the
     assert.equal(s.baseline(), 'local')
     assert.deepEqual(s.filters(), saved)
     assert.equal(s.writes('panel.filters'), 0)
-    assert.match(s.bar(), /配对 · 00000000 · 1 个 Bot/)
+    assert.match(s.bar(), /Paired · 00000000 · 1 bot/)
   } finally {
     await s.worker.deactivate()
   }
@@ -1330,8 +1353,8 @@ test('first startup seeds a missing panel preference only for a specific sidebar
       assert.equal(s.writes('panel.filters'), host ? 1 : 0)
       if (host) {
         assert.deepEqual(s.filters(), { ...defaults, host })
-        assert.equal(s.bar().includes('受阻'), false)
-        assert.match(s.bar(), /本机 · 2 个 Bot · 0 个待核实/)
+        assert.equal(s.bar().includes('Blocked'), false)
+        assert.match(s.bar(), /Local · 2 bots · 0 unverified/)
       }
     } finally {
       await s.worker.deactivate()
@@ -1347,16 +1370,16 @@ test('only a sidebar change updates filters, preserves compatible groups and sco
     left = 'local'
     await s.open()
     assert.deepEqual(s.filters(), { ...scoped, host: left })
-    assert.equal(s.bar().includes('受阻'), false)
-    assert.match(s.bar(), /本机 · 2 个 Bot · 0 个待核实/)
+    assert.equal(s.bar().includes('Blocked'), false)
+    assert.match(s.bar(), /Local · 2 bots · 0 unverified/)
     left = remoteHost
     await s.open()
     assert.deepEqual(s.filters(), { ...scoped, host: left, group: '' })
-    assert.match(s.bar(), /配对 · 00000000 · 1 个 Bot/)
+    assert.match(s.bar(), /Paired · 00000000 · 1 bot/)
     left = ''
     await s.open()
     assert.deepEqual(s.filters(), { ...scoped, group: '' })
-    assert.match(s.bar(), /工作区 · 3 个 Bot/)
+    assert.match(s.bar(), /dashboard · 3 bots/)
     assert.equal(s.baseline(), '')
     assert.equal(s.writes('panel.filters'), 3)
     assert.equal(s.writes('panel.sidebarHost'), 4)
@@ -1395,7 +1418,7 @@ test('panel edits and reset survive repeated opens until the sidebar changes aga
     left = remoteHost
     await s.open()
     assert.deepEqual(s.filters(), { ...defaults, host: remoteHost })
-    assert.match(s.bar(), /配对 · 00000000/)
+    assert.match(s.bar(), /Paired · 00000000/)
   } finally {
     await s.worker.deactivate()
   }
@@ -1441,7 +1464,7 @@ test('restart honors panel overrides unless the sidebar changed while the worker
   try {
     assert.equal(changed.baseline(), remoteHost)
     assert.deepEqual(changed.filters(), { ...scoped, host: remoteHost, group: '' })
-    assert.match(changed.bar(), /配对 · 00000000/)
+    assert.match(changed.bar(), /Paired · 00000000/)
   } finally {
     await changed.worker.deactivate()
   }
@@ -1497,7 +1520,7 @@ import { pathToFileURL } from 'node:url'
 // source.ts captures the data directory at import time. Load fresh modules for
 // each temporary profile and restore env before starting any worker.
 async function loadProfileModules(home: string, dataDir: string) {
-  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts'])
+  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts'])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
   const prevData = process.env.ORCA_USER_DATA_PATH
@@ -1631,8 +1654,8 @@ test('worker follows the stored host on startup and changes only the status bar 
     host.callsOf('storage.set').filter((p) => (p as { key: string }).key === 'attendance.v1')
   try {
     await worker.request('attendance.refresh')
-    assert.equal(bars()[0].text, '工作面板 · 1 进行中')
-    assert.match(last().tooltip, /本机 · 2 个 Bot/)
+    assert.equal(bars()[0].text, 'Dashboard · 1 active')
+    assert.match(last().tooltip, /Local · 2 bots/)
     assert.equal(last().tone, 'success')
     const saved = writes().length
     const posts = worker.posts.length
@@ -1640,15 +1663,15 @@ test('worker follows the stored host on startup and changes only the status bar 
     assert.equal(restore(host.data().storage['attendance.v1']).peerSeenAt?.[remoteHost], t + 100)
     await save({ host: remoteHost, search: 'irrelevant' })
     await worker.request('attendance.read')
-    assert.match(last().tooltip, /配对 · 00000000 · 1 个 Bot/)
-    assert.equal(last().text, '工作面板 · 1 进行中')
+    assert.match(last().tooltip, /Paired · 00000000 · 1 bot/)
+    assert.equal(last().text, 'Dashboard · 1 active')
     const count = bars().length
     await save({ host: remoteHost, search: 'changed' })
     await worker.request('attendance.read')
     assert.equal(bars().length, count)
     await save(null)
     await worker.request('attendance.read')
-    assert.equal(last().text, '工作面板 · 2 进行中')
+    assert.equal(last().text, 'Dashboard · 2 active')
     assert.equal(writes().length, saved)
     assert.equal(worker.posts.length, posts)
 
@@ -1657,7 +1680,7 @@ test('worker follows the stored host on startup and changes only the status bar 
     assert.equal(restore(host.data().storage['attendance.v1']).hostNames?.[remoteHost], 'Office')
     await save({ host: remoteHost })
     await worker.request('attendance.read')
-    assert.match(last().tooltip, /配对 · Office · 1 个 Bot/)
+    assert.match(last().tooltip, /Paired · Office · 1 bot/)
     await save(null)
 
     now += PEER_OFFLINE_TTL + 1
@@ -1665,21 +1688,21 @@ test('worker follows the stored host on startup and changes only the status bar 
     const ledger = await worker.request('attendance.refresh')
     assert.equal(ledger.bots.length, 3)
     assert.deepEqual(ledger.remoteWarnings, ['配对主机未覆盖'])
-    assert.equal(last().text, '工作面板 · 1 进行中')
+    assert.equal(last().text, 'Dashboard · 1 active')
     assert.equal(last().tone, 'success')
-    assert.match(last().tooltip, /已忽略 1 台离线配对主机$/)
+    assert.match(last().tooltip, /Skipped 1 offline paired host$/)
     await save({ host: remoteHost })
     await worker.request('attendance.read')
-    assert.equal(last().text, '工作面板 · 待核实')
+    assert.equal(last().text, 'Dashboard · Unverified')
     assert.equal(last().tone, 'warning')
-    assert.equal(last().tooltip.includes('已忽略'), false)
+    assert.equal(last().tooltip.includes('Skipped'), false)
     await save({ host: 'removed' })
     await worker.request('attendance.read')
-    assert.match(last().tooltip, /已忽略 1 台离线配对主机$/)
+    assert.match(last().tooltip, /Skipped 1 offline paired host$/)
     page = peerPage('working', now)
     await worker.request('attendance.refresh')
-    assert.equal(last().text, '工作面板 · 2 进行中')
-    assert.equal(last().tooltip.includes('已忽略'), false)
+    assert.equal(last().text, 'Dashboard · 2 active')
+    assert.equal(last().tooltip.includes('Skipped'), false)
     assert.deepEqual(worker.refusals, [])
   } finally {
     await worker.deactivate()
@@ -1689,11 +1712,11 @@ test('verified zero differs from loading, offline, partial, stale, and omitted h
   const b = empty()
   local(b, [], t)
   syncPeers(b, peerPage(), t)
-  assert.equal(summaryOf(b, t).short, '0 进行中')
-  assert.equal(activity(b, [], t, { pending: true }).label, '同步中')
+  assert.equal(summaryOf(b, t).short, '0 active')
+  assert.equal(activity(b, [], t, { pending: true }).label, 'Syncing')
   local(b, [], t + 31000)
-  assert.equal(summaryOf(b, t + 31000).label, '待核实')
-  assert.equal(activity(b, [], t + 31000, { host: 'local' }).label, '进行中 0')
+  assert.equal(summaryOf(b, t + 31000).label, 'Unverified')
+  assert.equal(activity(b, [], t + 31000, { host: 'local' }).label, '0 active')
   for (const partial of [
     null,
     { ...peerPage(), partial: true },
@@ -1702,10 +1725,10 @@ test('verified zero differs from loading, offline, partial, stale, and omitted h
   ]) {
     syncPeers(b, partial, t + 32000)
     assert.equal(b.remoteAt, t)
-    assert.equal(summaryOf(b, t + 32000).short, '待核实')
+    assert.equal(summaryOf(b, t + 32000).short, 'Unverified')
   }
   syncPeers(b, peerPage(), t + 33000)
-  assert.equal(summaryOf(b, t + 33000).label, '进行中 0')
+  assert.equal(summaryOf(b, t + 33000).label, '0 active')
 })
 test('confirmed working without a valid start remains green without creating hours', () => {
   for (const at of [0, t + 9999]) {
@@ -1717,8 +1740,8 @@ test('confirmed working without a valid start remains green without creating hou
     assert.equal(r.today, 0)
     assert.equal(r.timed.length, 0)
     assert.equal(layout(r, windowFor('day', t), 625).items.length, 0)
-    assert.equal(summaryOf(b, t).label, '进行中 ≥1')
-    assert.equal(summaryOf(b, t + 31000).short, '待核实')
+    assert.equal(summaryOf(b, t).label, '≥1 active')
+    assert.equal(summaryOf(b, t + 31000).short, 'Unverified')
     syncPeers(b, peerPage('done', t + 50), t + 100)
     assert.equal(summaryOf(b, t + 100).active, 0)
     assert.equal(b.history.length, 0)
@@ -1765,9 +1788,9 @@ test('a fresh disappearance is uncertain until reconfirmed; the old gap then aff
   const page = peerPage()
   page.rows[0].agents = []
   syncPeers(b, page, t + 200)
-  assert.equal(summaryOf(b, t + 200).label, '待核实')
+  assert.equal(summaryOf(b, t + 200).label, 'Unverified')
   syncPeers(b, page, t + 500)
-  assert.equal(summaryOf(b, t + 500).label, '进行中 0')
+  assert.equal(summaryOf(b, t + 500).label, '0 active')
   const r = describe(b, b.bots.at(-1)!, '', t + 500)
   assert.equal(incomplete(r, windowFor('day', t)).length, 1)
   assert.equal(r.today, 10)
@@ -3456,9 +3479,9 @@ test('the release manifest matches Marketplace searches by name with or without 
 
 test('the fallback version, footer and update dialog agree before the worker responds', () => {
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.8')
+  assert.equal(VERSION, '1.6.0')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
-  assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
+  assert.ok(html.includes('id="currentVersion"'))
   assert.equal(updater().request('status').current, VERSION)
   assert.equal(html.includes('data-view="list"'), false)
   assert.equal(html.includes('id="list"'), false)
@@ -3510,7 +3533,7 @@ test('Smart HTTP parses byte-counted packets, flushes and capabilities, ignoring
     '0000',
     packet(oid + ' refs/tags/v1.5.1\0object-format=sha1 agent=git/2.40.0\n'),
     tagPacket('v1.5.1^{}'),
-    tagPacket('v1.6.0-rc.1'),
+    tagPacket('v1.7.0-rc.1'),
     tagPacket('v02.0.0'),
     tagPacket('stable'),
     packet('not-a-hash refs/tags/v6.0.0\n'),
@@ -3662,7 +3685,7 @@ function releaseFixture(
       requests.push({ url: String(url), headers: init?.headers, signal: init?.signal })
       if (String(url).includes('/info/refs?')) return options.smart?.(String(url)) ?? new Response('0000')
       if (options.api) return options.api(String(url))
-      return Response.json((options.tags ?? ['v1.6.0']).map((name) => ({ name })))
+      return Response.json((options.tags ?? ['v1.7.0']).map((name) => ({ name })))
     },
     async exec(file, args, opts) {
       commands.push({ file, args, timeout: opts.timeout, hidden: opts.windowsHide })
@@ -3675,7 +3698,7 @@ function releaseFixture(
         if (options.listing) await options.listing
         if (updates && options.after === null) throw Error('worker reloading')
         const after = updates > 1 ? (options.retryAfter ?? options.after) : options.after
-        const version = updates ? (after ?? '1.6.0') : plugin.version
+        const version = updates ? (after ?? '1.7.0') : plugin.version
         const plugins = [{ pluginKey: 'other.plugin' }, { ...plugin, version }]
         return { stdout: JSON.stringify({ ok: true, result: { plugins } }) }
       }
@@ -3722,8 +3745,9 @@ function releaseFixture(
   }
 }
 
+const zh = createI18n('zh-Hans')
 function milestones(states: UpdateState[]) {
-  return states.map(({ phase, progress, step, startedAt }) => [phase, progress, step, startedAt])
+  return states.map(({ phase, progress, step, startedAt }) => [phase, progress, step && zh.format(step), startedAt])
 }
 
 test('on-demand checks overlap the plugin list, reuse the default lookup and skip a fresh catalog', async () => {
@@ -3743,8 +3767,8 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   finish()
   const available = await f.settle()
   assert.equal(available.stage, 'available')
-  assert.equal(available.version, '1.6.0')
-  assert.equal(available.message, '发现新版本 v1.6.0')
+  assert.equal(available.version, '1.7.0')
+  assert.equal(zh.format(available.message), '发现新版本 v1.7.0')
   assert.deepEqual(f.args(), [listArgs])
   assert.deepEqual(f.urls(), tagUrls(defaultRepo))
   assert.deepEqual(f.requests[1].headers, { 'User-Agent': 'git/2.40.0' })
@@ -3754,14 +3778,14 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   })
   assert.ok(f.requests[0].signal instanceof AbortSignal)
   const installing = f.engine.request('install')
-  assert.equal(installing.message, '正在通过 Orca 安装更新…')
+  assert.equal(zh.format(installing.message), '正在通过 Orca 安装更新…')
   assert.equal(f.engine.request('check'), installing)
   assert.equal(f.engine.request('install'), installing)
   const updated = await f.settle()
   assert.equal(updated.stage, 'updated')
-  assert.equal(updated.current, '1.6.0')
-  assert.equal(updated.version, '1.6.0')
-  assert.equal(updated.notes, '')
+  assert.equal(updated.current, '1.7.0')
+  assert.equal(updated.version, '1.7.0')
+  assert.equal(zh.format(updated.notes), '')
   assert.equal(f.engine.request('install'), updated)
   assert.deepEqual(
     f.changes.map((s) => s.stage),
@@ -3784,7 +3808,7 @@ const pendingFetch = () => new Promise<Response>(() => {})
 
 test('the first stable HTTP result wins and cancels an outstanding request without starting Git', async () => {
   const apiWins = releaseFixture({ smart: pendingFetch })
-  assert.equal((await apiWins.check()).version, '1.6.0')
+  assert.equal((await apiWins.check()).version, '1.7.0')
   assert.equal(apiWins.requests[1].signal?.aborted, true)
   assert.deepEqual(apiWins.args(), [listArgs])
   for (const api of [
@@ -3794,9 +3818,9 @@ test('the first stable HTTP result wins and cancels an outstanding request witho
   ]) {
     const f = releaseFixture({
       api,
-      smart: async () => new Response('0000' + tagPacket('v1.6.2') + tagPacket('v1.5.1') + '0000')
+      smart: async () => new Response('0000' + tagPacket('v1.7.2') + tagPacket('v1.5.1') + '0000')
     })
-    assert.equal((await f.check()).version, '1.6.2')
+    assert.equal((await f.check()).version, '1.7.2')
     assert.equal(f.requests[0].signal?.aborted, true)
     assert.deepEqual(f.args(), [listArgs])
   }
@@ -3818,18 +3842,18 @@ test('a fork cancels the default lookup and uses only the author repository for 
 })
 
 test('equal and older tags never offer installation, even after a previously available release', async () => {
-  const tags = ['v1.6.0']
+  const tags = ['v1.7.0']
   const f = releaseFixture({ tags })
   assert.equal((await f.check()).stage, 'available')
   tags[0] = 'v' + VERSION
   const equal = await f.check()
   assert.equal(equal.stage, 'latest')
-  assert.equal(equal.message, '当前已是最新版本')
-  assert.equal(equal.notes, '')
+  assert.equal(zh.format(equal.message), '当前已是最新版本')
+  assert.equal(zh.format(equal.notes), '')
   tags[0] = 'v1.3.9'
   const older = await f.check()
   assert.equal(older.stage, 'latest')
-  assert.equal(older.notes, '当前本地版本高于远端标签 v1.3.9')
+  assert.equal(zh.format(older.notes), '当前本地版本高于远端标签 v1.3.9')
   assert.equal(f.engine.request('install'), older)
   assert.deepEqual(f.args(), [listArgs, listArgs, listArgs])
 })
@@ -3844,7 +3868,7 @@ test('development, local directories and unknown sources only provide manual ins
     const state = await f.check()
     assert.equal(state.stage, 'manual')
     assert.equal(
-      state.notes,
+      zh.format(state.notes),
       plugin.source
         ? '当前为本地目录安装，请拉取最新代码后在 Orca 重载或执行 orca plugin update ' + releaseKey
         : '请在 Orca「设置 → 插件」中更新。'
@@ -3862,11 +3886,11 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
     async () => new Response('', { status: 403 }),
     async () => Response.json([{ name: 'v9.0.0-beta' }])
   ]) {
-    const f = releaseFixture({ api, gitOutput: 'a1b2\trefs/tags/v1.6.1\n' })
+    const f = releaseFixture({ api, gitOutput: 'a1b2\trefs/tags/v1.7.1\n' })
     const state = await f.check()
     assert.deepEqual(f.urls(), tagUrls(defaultRepo))
     assert.equal(state.stage, 'available')
-    assert.equal(state.version, '1.6.1')
+    assert.equal(state.version, '1.7.1')
     assert.deepEqual(milestones(f.changes.slice(0, -1)), [
       ['check-source', 35, '正在读取本机插件信息并查询 GitHub 版本标签', t],
       ['check-git', 68, '网络接口受限，正在通过 Git 查询版本标签', t]
@@ -3900,12 +3924,12 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
 })
 
 test('an outdated marketplace install refreshes once, retries and verifies the new version', async () => {
-  const f = releaseFixture({ after: VERSION, retryAfter: '1.6.0' })
+  const f = releaseFixture({ after: VERSION, retryAfter: '1.7.0' })
   await f.check()
   const result = await f.install()
   assert.equal(result.stage, 'updated')
-  assert.equal(result.current, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.6.0，等待面板重新加载')
+  assert.equal(result.current, '1.7.0')
+  assert.equal(zh.format(result.message), '已更新至 v1.7.0，等待面板重新加载')
   assert.deepEqual(milestones(f.changes.slice(2)), [
     ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', t + 1],
     ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', t + 1],
@@ -3920,7 +3944,7 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
     [6500, 120_000, 6500, 120_000, 120_000, 6500]
   )
   assert.deepEqual(
-    f.changes.filter((s) => s.stage === 'installing').map((s) => s.message),
+    f.changes.filter((s) => s.stage === 'installing').map((s) => zh.format(s.message)),
     [
       '正在通过 Orca 安装更新…',
       '正在通过 Orca 安装更新…',
@@ -3933,15 +3957,15 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.9']) {
+    for (const after of [VERSION, '1.6.1']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.9')
-      assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
+      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.6.1')
+      assert.match(zh.format(result.notes), after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
   }
@@ -3956,7 +3980,7 @@ test('missing or unsafe catalog arguments skip refresh, and a safe reference can
     await f.check()
     const result = await f.install()
     assert.equal(result.stage, 'manual')
-    assert.equal(result.message, '社区市场暂未同步至 v1.6.0')
+    assert.equal(zh.format(result.message), '社区市场暂未同步至 v1.7.0')
     assert.deepEqual(f.args(), [listArgs, installArgs, listArgs])
   }
   const f = releaseFixture({
@@ -3965,7 +3989,7 @@ test('missing or unsafe catalog arguments skip refresh, and a safe reference can
       source: { kind: 'marketplace', marketplace: { reference: catalog.reference } }
     },
     after: VERSION,
-    retryAfter: '1.6.1'
+    retryAfter: '1.7.1'
   })
   await f.check()
   assert.equal((await f.install()).stage, 'updated')
@@ -3985,32 +4009,32 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
   const result = await f.install()
   assert.equal(result.stage, 'manual')
   assert.equal(result.current, VERSION)
-  assert.equal(result.message, '无法确认更新后的版本')
+  assert.equal(zh.format(result.message), '无法确认更新后的版本')
   assert.deepEqual(f.args(), [listArgs, installArgs, listArgs])
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.9' })
+  const partial = releaseFixture({ after: '1.6.1' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.9')
-  assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.9')
-  assert.match(result.notes, /30 分钟/)
+  assert.equal(result.current, '1.6.1')
+  assert.equal(result.version, '1.7.0')
+  assert.equal(zh.format(result.message), '已更新至 v1.6.1')
+  assert.match(zh.format(result.notes), /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
   const unchanged = await lag.install()
   assert.equal(unchanged.stage, 'manual')
-  assert.equal(unchanged.message, '社区市场暂未同步至 v1.6.0')
-  assert.equal(unchanged.version, '1.6.0')
-  assert.match(unchanged.notes, /从 Git URL 添加/)
+  assert.equal(zh.format(unchanged.message), '社区市场暂未同步至 v1.7.0')
+  assert.equal(unchanged.version, '1.7.0')
+  assert.match(zh.format(unchanged.notes), /从 Git URL 添加/)
   assert.deepEqual(lag.args(), [listArgs, installArgs, listArgs, catalogArgs, installArgs, listArgs])
 })
 
 test('Git updates bypass the catalog and verify the installed version even for a pinned branch', async () => {
   const plugin = { pluginKey: releaseKey, source: { kind: 'git', url: 'https://github.com/Fork/direct.git' } }
-  for (const after of [VERSION, '1.6.1']) {
+  for (const after of [VERSION, '1.7.1']) {
     const f = releaseFixture({ plugin, after })
     assert.equal((await f.check()).stage, 'available')
     assert.deepEqual(f.urls(), [...tagUrls(defaultRepo), ...tagUrls('Fork/direct')])
@@ -4019,7 +4043,7 @@ test('Git updates bypass the catalog and verify the installed version even for a
     assert.equal(result.current, after)
     if (after === VERSION) {
       assert.equal(result.stage, 'manual')
-      assert.match(result.notes, /固定在特定提交或分支/)
+      assert.match(zh.format(result.notes), /固定在特定提交或分支/)
     } else {
       assert.equal(result.stage, 'updated')
       assert.equal(result.version, after)
@@ -4039,8 +4063,8 @@ test('Orca errors on nonzero exits and JSON failures never trigger an automatic 
       await f.check()
       const result = await f.install()
       assert.equal(result.stage, stage)
-      assert.equal(result.message, message)
-      if (stage === 'manual') assert.ok(result.notes.endsWith('orca plugin update ' + releaseKey))
+      assert.equal(zh.format(result.message), message)
+      if (stage === 'manual') assert.ok(zh.format(result.notes).endsWith('orca plugin update ' + releaseKey))
       assert.equal(f.engine.request('install'), result)
       assert.deepEqual(
         f.args(),
@@ -4058,7 +4082,7 @@ test('status can recover an update even if the panel event cannot be delivered',
   })
   assert.equal((await f.check()).stage, 'available')
   assert.equal((await f.install()).stage, 'updated')
-  assert.equal(f.engine.request('status').current, '1.6.0')
+  assert.equal(f.engine.request('status').current, '1.7.0')
 })
 
 test('worker broadcasts release transitions immediately and stops delivering events after shutdown', async () => {
@@ -4321,7 +4345,7 @@ test('computeUnreadReplies keeps only human-triggered unread replies and merges 
     first.map((r) => [r.sid, r.group, r.end, r.title]),
     [
       [sid, 'local/g', t + 180_000, undefined],
-      [solo, '', t + 60_000, '主聊天']
+      [solo, '', t + 60_000, 'Home']
     ]
   )
   // Incremental refresh clears acked chat and running chat while preserving still-unread chat.
@@ -4599,8 +4623,8 @@ test('activity reports total concurrent tasks and layout emits 2/3+ depth bands 
   const summary = activity(b, [r], now)
   assert.equal(summary.active, 1)
   assert.equal(summary.tasks, 3)
-  assert.equal(summary.label, '进行中 1 · 3 并发')
-  assert.equal(summary.short, '1 进行中 · 3 并发')
+  assert.equal(summary.label, '1 active · 3 parallel')
+  assert.equal(summary.short, '1 active · 3 parallel')
   const { items, depths } = layout(r, { from: t, to: now }, 360)
   assert.equal(items.length, 1)
   assert.deepEqual(
