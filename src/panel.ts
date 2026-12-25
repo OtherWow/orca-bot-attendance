@@ -123,6 +123,8 @@ let currentScopedNeeds: NeedRecord[] = []
 let currentActiveNeeds: NeedRecord[] = []
 let currentIgnoredActiveNeeds: NeedRecord[] = []
 let currentUnreadReplies: UnreadReply[] = []
+let unreadTargets = new Map<string, number>()
+let unreadVersion = 0
 let byNeedKey = new Map<string, NeedSegment>()
 // Keep controls and scroll containers mounted when a clock or translation changes.
 // A changed action (including its data attributes) must never inherit a keypress.
@@ -143,14 +145,19 @@ function updateActions(box: HTMLElement, html: string) {
   if (box.innerHTML === html) return
   const next = document.createElement('template')
   next.innerHTML = html
-  const active = box.querySelector<HTMLButtonElement>('button:focus')
+  const active = box.querySelector<HTMLElement>('button:focus, [data-record]:focus')
   syncChildren(box, next.content)
   if (active && !active.isConnected) {
     const attrs = active.cloneNode(false)
-    const button = Array.from(box.querySelectorAll('button')).find((b) =>
-      b.cloneNode(false).isEqualNode(attrs)
-    )
-    button?.focus({ preventScroll: true })
+    // A changed batch gets a new button, so a held Space cannot activate it.
+    // Keep keyboard focus there for the next explicit press.
+    const replacement = active.dataset.dismissAllReplies
+      ? box.querySelector<HTMLElement>('[data-dismiss-all-replies]')
+      : Array.from(box.querySelectorAll<HTMLElement>('button, [data-record]')).find((el) =>
+          el.cloneNode(false).isEqualNode(attrs)
+        )
+    if (replacement) replacement.focus({ preventScroll: true })
+    else if (active.dataset.record) drawer.focus({ preventScroll: true })
   }
 }
 function review() {
@@ -316,7 +323,16 @@ function event(s: Span) {
   const partial = !s.start || (!s.end && s.result !== 'working' && s.result !== 'suspended')
   const start = s.start || s.resume || 0
   const len = start ? (partial ? '≥ ' : '') + duration(total([s], 0, s.until)) : '—'
-  return `<div class="event" tabindex="-1"><div class="event-top">${tag(s.group)}${s.worker ? `<small>${t('subchat')}</small>` : ''}
+  // A session can have multiple turns. Exclude the live clock (until).
+  const record = JSON.stringify([
+    s.bot,
+    s.sid,
+    s.uid,
+    start,
+    s.end,
+    s.result === 'paused' || s.result === 'awaiting'
+  ])
+  return `<div class="event" tabindex="-1" data-record="${esc(record)}"><div class="event-top">${tag(s.group)}${s.worker ? `<small>${t('subchat')}</small>` : ''}
     <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${resultText(s.result, t('done'))}</span><span class="mono">${len}</span></div>
     <time>${when(s.start)} → ${end}</time>${s.resume && !s.start ? '<small>' + t('resumedAt', { time: when(s.resume) }) + '</small>' : ''}
     ${!start && s.end ? `<small>${t('endUntimed')}</small>` : ''}
@@ -523,6 +539,15 @@ function renderPanel() {
   currentActiveNeeds = activeNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentIgnoredActiveNeeds = ignoredActiveNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentUnreadReplies = scopedUnreadReplies(book, dismissedReplies, currentScopeFilter)
+  // Read all includes replies beyond the preview. Order and age text do not
+  // change its targets, but a newer reply in the same conversation does.
+  if (
+    currentUnreadReplies.length !== unreadTargets.size ||
+    currentUnreadReplies.some((r) => unreadTargets.get(r.key) !== r.end)
+  ) {
+    unreadTargets = new Map(currentUnreadReplies.map((r) => [r.key, r.end]))
+    unreadVersion++
+  }
   const localScope = !origin || origin === 'local'
   const needsPill = $<HTMLButtonElement>('needsPill')
   const showNeedsPill = localScope && (currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
@@ -870,11 +895,10 @@ function dismissReply(key: string, end: number) {
   saveDismissedReplies()
   render()
 }
-function dismissAllReplies() {
-  if (!currentUnreadReplies.length) return
+function dismissAllReplies(version: string) {
+  if (!unreadTargets.size || version !== String(unreadVersion)) return
   dismissedRevision++
-  for (const r of currentUnreadReplies)
-    dismissedReplies[r.key] = Math.max(dismissedReplies[r.key] ?? 0, r.end)
+  for (const [key, end] of unreadTargets) dismissedReplies[key] = Math.max(dismissedReplies[key] ?? 0, end)
   saveDismissedReplies()
   dismiss()
   render()
@@ -1175,7 +1199,7 @@ function showUnreadPillTip(pin = false, fromTick = false) {
     <div class="pop-list">${rows}</div>
     ${
       currentUnreadReplies.length > 1
-        ? `<div class="pop-foot"><span>${t('clearOnOpen')}</span><button type="button" class="pop-link" data-dismiss-all-replies="1">${t('readAll')}</button></div>`
+        ? `<div class="pop-foot"><span>${t('clearOnOpen')}</span><button type="button" class="pop-link" data-dismiss-all-replies="${unreadVersion}">${t('readAll')}</button></div>`
         : `<div class="pop-foot"><span>${t('jumpRead')}</span></div>`
     }`
   setInteractiveHtml(html, fromTick, $('unreadPill').getBoundingClientRect())
@@ -2066,7 +2090,7 @@ function handleInteractiveAction(e: MouseEvent) {
     return true
   }
   if (el.dataset.dismissAllReplies) {
-    dismissAllReplies()
+    dismissAllReplies(el.dataset.dismissAllReplies)
     return true
   }
   if (el.dataset.jumpKind) {

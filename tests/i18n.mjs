@@ -876,6 +876,86 @@ async function checkDrawers(page, change) {
       }
     }
   }
+  // A Space press must not acknowledge a reply that arrived while held.
+  await page.setViewportSize({ width: 440, height: 760 })
+  const batch = '#tip [data-dismiss-all-replies]'
+  const read = () =>
+    page.evaluate(async () => ({
+      values: (await window.orca.storage.get('panel.dismissedReplies')) ?? {},
+      writes: window.mock.writes.filter((k) => k === 'panel.dismissedReplies').length
+    }))
+  for (const locale of Object.keys(dictionaries)) {
+    await change(locale)
+    for (const scenario of ['added', 'updated', 'replaced', 'tick']) {
+      await page.clock.setFixedTime(new Date(now))
+      const [a, b, c] = [1, 2, 3].map((i) => {
+        const sid = locale + '-' + scenario + '-' + i
+        return { ...data.unreadReplies[0], sid, key: bot + '|' + sid, title: '', end: now - i * 60000 }
+      })
+      const snapshot = await load([], 0, 0, { unreadReplies: [a, b] })
+      const before = await read()
+      await page.focus('#unreadPill')
+      await key('Enter')
+      for (let i = 0; i < 5; i++) await key('Tab')
+      await focused(batch)
+      await reachable(batch)
+      await page.keyboard.down('Space')
+      let replies = [a, b]
+      if (scenario === 'tick') {
+        // A reordered snapshot and a changing age label keep the same batch.
+        await publish({ ...snapshot, unreadReplies: [b, a] })
+        await page.locator('#tip .pop-row:first-child .ignore[data-dismiss-reply="' + b.key + '"]').waitFor()
+        await tick('#tip .pop-meta', 60)
+      } else {
+        if (scenario === 'added') replies = [a, b, c]
+        if (scenario === 'updated') replies = [{ ...a, end: a.end + 1000 }, b]
+        if (scenario === 'replaced') replies = [a, c]
+        await publish({ ...snapshot, unreadReplies: replies })
+        const changed = scenario === 'updated' ? replies[0] : c
+        await page
+          .locator(
+            '#tip .ignore[data-dismiss-reply="' + changed.key + '"][data-dismiss-end="' + changed.end + '"]'
+          )
+          .waitFor()
+      }
+      await page.keyboard.up('Space')
+      if (scenario !== 'tick') {
+        assert.deepEqual(await read(), before, locale + ' ' + scenario + ' must cancel the held Space')
+        await focused(batch)
+        if (scenario === 'replaced') await clickCenter(batch)
+        else await key('Space')
+      }
+      const values = { ...before.values, ...Object.fromEntries(replies.map((r) => [r.key, r.end])) }
+      assert.deepEqual(await read(), { values, writes: before.writes + 1 }, locale + ' ' + scenario)
+      assert.ok(await page.isHidden('#unreadPill'))
+    }
+  }
+
+  // Multiple turns can share a session. Inserting a newer turn must move
+  // focus with the first record from the second page.
+  await page.setViewportSize({ width: 320, height: 700 })
+  const turns = history.slice(0, 94).map((s) => ({ ...s, sid: 'shared' }))
+  const snapshot = await load([], 0, 94, { history: turns })
+  await member.focus()
+  for (const k of ['Enter', 'Tab', 'Tab', 'Enter']) await key(k)
+  const events = dialog.locator('.event')
+  assert.equal(await events.count(), 60)
+  await visibleFocus('#detail .event')
+  assert.ok(await events.nth(30).evaluate((el) => el === document.activeElement))
+  const first = await events.nth(30).locator('time').textContent()
+  const added = { ...turns[0], start: start - 55000, end: start, until: start }
+  const more = await page.textContent('#more')
+  await publish({ ...snapshot, history: [added, ...turns] })
+  await page.waitForFunction((old) => document.querySelector('#more').textContent !== old, more)
+  await visibleFocus('#detail .event')
+  assert.equal(await page.textContent('#detail .event:focus time'), first)
+  assert.ok(await events.nth(31).evaluate((el) => el === document.activeElement))
+  await publish({ ...snapshot, history: [added, ...turns.filter((s) => s !== turns[30])] })
+  await page.waitForFunction((old) => document.querySelector('#more').textContent === old, more)
+  assert.ok(await dialog.evaluate((el) => el === document.activeElement))
+  await key('Enter')
+  assert.equal(await events.count(), 60)
+  await key('Escape')
   await checkProfiles(page, change, load, member)
 }
 
