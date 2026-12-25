@@ -8,7 +8,7 @@
 <main>
  <header>
   <div class="overview"><h1 id="heading">全部 Bot · 今日工作时段</h1><span class="date">北京时间 <time id="day"></time></span></div>
-  <div class="signal"><span class="pill live" id="active"></span><button class="pill pill-btn needs" id="needsPill" type="button" hidden></button><button class="pill pill-btn unread" id="unreadPill" type="button" hidden></button><span class="fresh"><span id="localSync">本机 <time id="updated"></time></span><span id="peerSync" hidden>配对 <time id="peerTime"></time></span></span></div>
+  <span class="fresh"><span id="localSync">本机 <time id="updated"></time></span><span id="peerSync" hidden>配对 <time id="peerTime"></time></span></span>
   <div class="actions">
    <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false">自定义 <i data-i="down"></i></button><button id="clearFilters" hidden aria-label="清除筛选条件" title="清除筛选条件"><i data-i="close"></i></button></div>
    <button id="refresh">刷新</button>
@@ -24,10 +24,19 @@
   </div>
  </header>
  <div id="notice" role="status"></div>
- <section id="overviewBoard" aria-label="状态三栏总览" hidden>
-  <section class="ov-col" data-col="working" aria-label="进行中"></section>
-  <section class="ov-col" data-col="needs" aria-label="等我确认"></section>
-  <section class="ov-col" data-col="unread" aria-label="已答复待看"></section>
+ <section id="overviewBoard" class="is-collapsed" aria-label="状态三栏总览">
+  <section class="ov-col" data-col="working" aria-label="进行中">
+   <div class="ov-head"><span class="pill live ov-pill" id="active"></span></div>
+   <div class="ov-list" id="ovWorkingList"></div>
+  </section>
+  <section class="ov-col" data-col="needs" aria-label="等我确认">
+   <div class="ov-head"><button class="pill pill-btn needs ov-pill" id="needsPill" type="button"></button><span class="ov-head-action" id="ovNeedsAction"></span></div>
+   <div class="ov-list" id="ovNeedsList"></div>
+  </section>
+  <section class="ov-col" data-col="unread" aria-label="已答复待看">
+   <div class="ov-head"><button class="pill pill-btn unread ov-pill" id="unreadPill" type="button"></button><span class="ov-head-action" id="ovUnreadAction"></span><button id="toggleOverviewBar" type="button" class="ov-toggle-btn" aria-expanded="false" aria-controls="overviewBoard"><span class="ov-toggle-label">展开</span><i data-i="down"></i></button></div>
+   <div class="ov-list" id="ovUnreadList"></div>
+  </section>
  </section>
  <section id="board">
   <div id="tools">
@@ -37,11 +46,8 @@
   <div class="viewport" id="viewport"><div id="chart" aria-label="北京时间工作时间轴"></div></div>
   <div id="empty" hidden></div>
   <div id="collapsedHint" hidden>
-   <span>三栏总览与时间轴均已隐藏</span>
-   <div class="collapsed-actions">
-    <button type="button" id="restoreOverview">开启三栏总览</button>
-    <button type="button" id="restoreTimeline">显示时间轴</button>
-   </div>
+   <span>时间轴已隐藏</span>
+   <button type="button" id="restoreTimeline">显示时间轴</button>
   </div>
   <footer>
    <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段</span>

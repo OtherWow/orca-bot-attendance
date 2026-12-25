@@ -1053,19 +1053,19 @@ try {
   assert.equal((await page.evaluate(() => window.mock.jumpCalls.at(-1).kind)), 'group')
   await page.click('#unreadPill')
   await page.locator('#tip [data-dismiss-reply]').last().click()
-  assert.ok(await page.isHidden('#unreadPill'))
-  // Responsive check with pills + pinned track visible across widths in dark & light themes
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  // Responsive check with anchored pill strip + pinned track visible across widths in dark & light themes
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
     window.mock.notify({ key: 'panel.dismissedReplies' })
   })
-  await page.locator('#unreadPill').waitFor()
+  await page.waitForFunction(() => document.getElementById('unreadPill')?.textContent === '已答复待看 2')
   for (const light of [false, true]) {
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
     for (const width of [280, 320, 390, 673, 1080, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '.signal', '#tools', 'footer'].filter((s) => {
+        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
           const el = document.querySelector(s)
           return el.scrollWidth > el.clientWidth + 1
         })
@@ -1077,42 +1077,61 @@ try {
   }
   console.log('PASS needs-you track, hover-bridge popover, ignore/restore, unread replies, jump and responsive contrast')
 
-  // Verify opt-in 3-column overview board & collapsible timeline toggle.
+  // Verify anchored 3-column overview board (zero vertical jump, exact native pill text) & collapsible timeline toggle.
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
-  // Default state: overview board OFF, timeline ON, header signal pill row visible
-  assert.ok(await page.isHidden('#overviewBoard'))
+  // Header never contains a duplicate .signal pill row; anchored #overviewBoard starts collapsed as slim pill strip
+  assert.equal(await page.locator('header .signal').count(), 0)
+  assert.equal(await page.locator('header #active, header #needsPill, header #unreadPill').count(), 0)
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  assert.ok(await page.isHidden('#ovWorkingList'))
+  assert.ok(await page.isHidden('#ovNeedsList'))
+  assert.ok(await page.isHidden('#ovUnreadList'))
   assert.ok(await page.isHidden('#collapsedHint'))
-  assert.ok(await page.isVisible('header .signal'))
-  assert.ok(await page.isVisible('#active'))
-  assert.ok(await page.isVisible('#needsPill'))
-  assert.ok(await page.isVisible('#unreadPill'))
   assert.ok(await page.isVisible('#tools'))
   assert.ok(await page.isVisible('#viewport'))
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'false')
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'false')
+  assert.equal(await page.innerText('#toggleOverviewBar'), '展开')
+  const collapsedActiveText = await page.innerText('#active')
+  assert.match(collapsedActiveText, /进行中 ≥?5 · 6 并发/)
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
 
-  // Enable 3-column overview board via 「自定义」 switch: hides redundant header pill row & persists
-  await page.click('#filter')
-  await page.click('#toggleOverview')
+  // Measure vertical position of the 3 pills before expanding to verify zero jump!
+  const pillTopsBefore = await page.evaluate(() =>
+    ['active', 'needsPill', 'unreadPill'].map((id) => document.getElementById(id).getBoundingClientRect().top)
+  )
+
+  // Expand via inline 「展开」 button: same 3 pills stay anchored in place with exact same text, lists expand straight downward
+  await page.click('#toggleOverviewBar')
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'true')
+  assert.equal(await page.innerText('#toggleOverviewBar'), '收起')
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
-  assert.ok(await page.isVisible('#overviewBoard'))
-  assert.ok(await page.isHidden('header .signal'), 'header pill row must hide when overview board is ON')
-  assert.ok(await page.isHidden('#active'))
-  assert.ok(await page.isHidden('#needsPill'))
-  assert.ok(await page.isHidden('#unreadPill'))
-  await page.click('#filter')
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#ovWorkingList'))
+  assert.ok(await page.isVisible('#ovNeedsList'))
+  assert.ok(await page.isVisible('#ovUnreadList'))
+  const pillTopsAfter = await page.evaluate(() =>
+    ['active', 'needsPill', 'unreadPill'].map((id) => document.getElementById(id).getBoundingClientRect().top)
+  )
+  for (let i = 0; i < 3; i++) {
+    assert.ok(
+      Math.abs(pillTopsAfter[i] - pillTopsBefore[i]) <= 1,
+      'pill ' + i + ' jumped vertically: ' + pillTopsBefore[i] + ' -> ' + pillTopsAfter[i]
+    )
+  }
+  // Exact native pill wording & styling preserved unchanged when expanded (including · 6 并发)
+  assert.equal(await page.innerText('#active'), collapsedActiveText)
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+  assert.equal(await page.locator('#overviewBoard .ov-count').count(), 0)
 
   const colWorking = page.locator('#overviewBoard .ov-col[data-col="working"]')
   const colNeeds = page.locator('#overviewBoard .ov-col[data-col="needs"]')
   const colUnread = page.locator('#overviewBoard .ov-col[data-col="unread"]')
-  // Each column header renders dot + label + count inside one native .pill chip (no separate .ov-count badge)
-  assert.equal(await page.locator('#overviewBoard .ov-count').count(), 0)
-  assert.equal(await colWorking.locator('.ov-head .pill.live.ov-pill').innerText(), '进行中 5')
-  assert.equal(await colWorking.locator('.ov-head .ov-head-extra').innerText(), '6 并发')
-  assert.equal(await colNeeds.locator('.ov-head .pill.needs.ov-pill').innerText(), '等我确认 2')
-  assert.equal(await colUnread.locator('.ov-head .pill.unread.ov-pill').innerText(), '已答复待看 2')
   for (const col of [colWorking, colNeeds, colUnread]) {
     const hasDot = await col.locator('.ov-head .ov-pill').evaluate((el) => {
       const before = getComputedStyle(el, '::before')
@@ -1138,24 +1157,33 @@ try {
   await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
   await page.click('#close')
 
+  // Expanded pills do not open redundant popovers on hover/click
+  const needsPillBox = await page.locator('#needsPill').boundingBox()
+  await page.mouse.move(needsPillBox.x + needsPillBox.width / 2, needsPillBox.y + needsPillBox.height / 2)
+  assert.ok(await page.isHidden('#tip'))
+  await page.click('#needsPill')
+  assert.ok(await page.isHidden('#tip'))
+  await page.click('#unreadPill')
+  assert.ok(await page.isHidden('#tip'))
+
   // Needs column inline actions: jump, ignore, and drawer restore
   await colNeeds.locator('[data-jump-kind]').first().click()
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 2)
   await colNeeds.locator('[data-ignore-need="ny-1"]').click()
-  assert.equal(await colNeeds.locator('.ov-head .ov-pill').innerText(), '等我确认 1')
+  assert.equal(await page.innerText('#needsPill'), '等我确认 1')
   assert.match(await colNeeds.locator('[data-open-needs-drawer]').innerText(), /管理已忽略 \(1\)/)
   await colNeeds.locator('[data-open-needs-drawer]').click()
   await page.getByRole('dialog', { name: '等我确认' }).waitFor()
   await page.locator('#detail [data-restore-need="ny-1"]').click()
   await page.click('#close')
-  assert.equal(await colNeeds.locator('.ov-head .ov-pill').innerText(), '等我确认 2')
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
 
   // Unread column inline actions: jump (marks read + jumps), single dismiss, and mark all read
   await colUnread.locator('[data-jump-kind="group"]').click()
-  assert.equal(await colUnread.locator('.ov-head .ov-pill').innerText(), '已答复待看 1')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.at(-1).kind), 'group')
   await colUnread.locator('[data-dismiss-reply]').first().click()
-  assert.equal(await colUnread.locator('.ov-head .ov-pill').innerText(), '已答复待看 0')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
   assert.match(await colUnread.locator('.ov-empty').innerText(), /暂无已答复待看会话/)
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
@@ -1163,7 +1191,7 @@ try {
   })
   await colUnread.locator('[data-dismiss-all-replies="1"]').waitFor()
   await colUnread.locator('[data-dismiss-all-replies="1"]').click()
-  assert.equal(await colUnread.locator('.ov-head .ov-pill').innerText(), '已答复待看 0')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
     window.mock.notify({ key: 'panel.dismissedReplies' })
@@ -1247,6 +1275,7 @@ try {
     await checkContrast(colWorking.locator('.ov-pill'), false)
     await checkContrast(colNeeds.locator('.ov-pill'), false)
     await checkContrast(colUnread.locator('.ov-pill'), false)
+    await checkContrast(page.locator('#toggleOverviewBar'))
   }
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
@@ -1259,7 +1288,7 @@ try {
   assert.ok(await page.isHidden('#tools'))
   assert.ok(await page.isHidden('#viewport'))
   assert.ok(await page.isHidden('#collapsedHint'))
-  assert.ok(await page.isVisible('#overviewBoard'))
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
   assert.ok(await page.isVisible('#version'))
   assert.ok(await page.isVisible('#updates'))
 
@@ -1268,45 +1297,37 @@ try {
   await refreshSnapshot(pack(withSignals))
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
-  assert.ok(await page.isVisible('#overviewBoard'))
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
   assert.ok(await page.isHidden('#viewport'))
 
-  // Cross-panel storage sync turns overview OFF while timeline is OFF -> shows compact collapsed hint
+  // Cross-panel storage sync collapses overview while timeline is OFF -> slim pill strip stays visible + subtle timeline restore hint
   await page.evaluate(() => {
     localStorage.setItem('panel.showOverviewBoard', 'false')
     window.mock.notify({ key: 'panel.showOverviewBoard' })
   })
   await page.locator('#collapsedHint').waitFor()
-  assert.ok(await page.isHidden('#overviewBoard'))
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
   assert.ok(await page.isHidden('#viewport'))
-  // Quick restore buttons recover timeline and overview cleanly and persist to storage
+  assert.equal(await page.innerText('#toggleOverviewBar'), '展开')
+  // Quick restore button recovers timeline cleanly and persists to storage
   await page.click('#restoreTimeline')
   assert.ok(await page.isHidden('#collapsedHint'))
   assert.ok(await page.isVisible('#viewport'))
   assert.ok(await page.isVisible('#tools'))
   assert.equal(await page.locator('button.member').count(), withSignals.bots.length)
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), true)
-  // Turn timeline back off -> collapsed hint returns -> restoreOverview turns overview back on
-  await page.click('#filter')
-  await page.click('#toggleTimeline')
-  await page.click('#filter')
-  await page.locator('#collapsedHint').waitFor()
-  await page.click('#restoreOverview')
-  assert.ok(await page.isHidden('#collapsedHint'))
-  assert.ok(await page.isVisible('#overviewBoard'))
-  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
-  // Restore defaults cleanly: header signal pill row becomes visible again
-  await page.click('#filter')
-  await page.click('#toggleTimeline')
-  await page.click('#toggleOverview')
-  await page.click('#filter')
-  assert.ok(await page.isHidden('#overviewBoard'))
-  assert.ok(await page.isVisible('header .signal'), 'header pill row must reappear when overview board is OFF')
-  assert.ok(await page.isVisible('#active'))
-  assert.ok(await page.isVisible('#needsPill'))
-  assert.ok(await page.isVisible('#unreadPill'))
-  assert.ok(await page.isVisible('#viewport'))
-  console.log('PASS 3-column overview board, collapsible timeline, escaping, delegation, persistence and responsive layout')
+  // Verify collapsing back preserves exact vertical position and restores pill click popovers
+  const pillTopsCollapsedAgain = await page.evaluate(() =>
+    ['active', 'needsPill', 'unreadPill'].map((id) => document.getElementById(id).getBoundingClientRect().top)
+  )
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(pillTopsCollapsedAgain[i] - pillTopsBefore[i]) <= 1)
+  }
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive').waitFor()
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tip'))
+  console.log('PASS anchored 3-column overview board, zero jump, native pills, collapsible timeline, escaping, delegation, persistence and responsive layout')
   assert.deepEqual(errors, [])
   console.log(
     'PASS filter persistence, startup races, synchronization, host/group, reset, IME and storage errors'

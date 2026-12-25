@@ -532,11 +532,13 @@ h1 {
   border-color: color-mix(in srgb, var(--mint) 20%, transparent);
 }
 .fresh {
+  order: 2;
   gap: 6px;
   color: var(--soft);
   white-space: nowrap;
   font-size: 11px;
   margin-left: auto;
+  flex: none;
 }
 .fresh time {
   font-size: 11px;
@@ -550,34 +552,30 @@ h1 {
 .fresh > span {
   white-space: nowrap;
 }
-.signal {
-  order: 3;
-  flex: 1 0 100%;
-  flex-wrap: wrap;
-  gap: 6px 7px;
-  min-width: 0;
+@media (max-width: 640px) {
+  header .fresh {
+    order: 3;
+    flex: 1 0 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
 }
 @media (max-width: 520px) {
   .date {
     display: none;
   }
 }
-@media (max-width: 450px) {
-  .signal .fresh {
-    margin-left: 0;
-  }
-}
-@media (max-width: 380px) {
-  .signal .fresh {
-    flex-basis: 100%;
-    justify-content: space-between;
-  }
-}
 .actions {
-  order: 2;
-  margin-left: auto;
+  order: 3;
+  margin-left: 0;
   flex: none;
   gap: 6px;
+}
+@media (max-width: 640px) {
+  .actions {
+    order: 2;
+    margin-left: auto;
+  }
 }
 .filter-group {
   display: inline-flex;
@@ -2453,7 +2451,7 @@ button.member.working:hover {
   }
 }
 
-/* Optional inline 3-column overview board & collapsible timeline */
+/* Anchored 3-column overview board (collapsed slim pill strip <-> expanded 3-column grid) & collapsible timeline */
 #overviewBoard {
   flex: none;
   display: grid;
@@ -2461,7 +2459,25 @@ button.member.working:hover {
   gap: 8px;
   min-width: 0;
 }
-main.timeline-hidden #overviewBoard {
+#overviewBoard.is-collapsed {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  border-radius: 10px;
+}
+#overviewBoard.is-collapsed .ov-col,
+#overviewBoard.is-collapsed .ov-head {
+  display: contents;
+}
+#overviewBoard.is-collapsed .ov-list,
+#overviewBoard.is-collapsed .ov-head-action {
+  display: none;
+}
+main.timeline-hidden #overviewBoard:not(.is-collapsed) {
   flex: 1 1 auto;
   min-height: 0;
   align-items: stretch;
@@ -2480,7 +2496,8 @@ main.timeline-hidden #overviewBoard {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px 6px;
   padding: 6px 9px;
   background: var(--toolbar);
   border-bottom: 1px solid var(--rule);
@@ -2489,19 +2506,58 @@ main.timeline-hidden #overviewBoard {
 .ov-pill {
   flex: none;
 }
-.ov-head-extra {
-  margin-left: auto;
+#overviewBoard:not(.is-collapsed) .ov-pill {
+  cursor: default;
+}
+#overviewBoard:not(.is-collapsed) .pill-btn.needs:hover {
+  background: color-mix(in srgb, var(--ny-2) 13%, var(--surface));
+}
+#overviewBoard:not(.is-collapsed) .pill-btn.unread:hover {
+  background: color-mix(in srgb, var(--unread) 12%, var(--surface));
+}
+.ov-head-action {
+  display: inline-flex;
+  align-items: center;
   flex: none;
-  font-size: 11px;
-  color: var(--soft);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+.ov-head-action:not(:empty) {
+  margin-left: auto;
+}
+.ov-head-action:empty {
+  display: none;
 }
 .ov-head .pop-link {
-  margin-left: auto;
   flex: none;
   white-space: nowrap;
+}
+.ov-toggle-btn {
+  margin-left: auto;
+  flex: none;
+  height: 22px;
+  padding: 0 7px;
+  gap: 3px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  white-space: nowrap;
+}
+.ov-head-action:not(:empty) + .ov-toggle-btn {
+  margin-left: 2px;
+}
+.ov-toggle-btn:hover {
+  color: var(--text);
+  background: var(--selected);
+}
+.ov-toggle-btn i svg {
+  width: 11px;
+  height: 11px;
+  transition: transform 0.14s ease;
+}
+.ov-toggle-btn[aria-expanded='true'] i svg {
+  transform: rotate(180deg);
 }
 .ov-list {
   display: flex;
@@ -2590,25 +2646,18 @@ main.timeline-hidden .ov-list {
   flex-shrink: 1;
 }
 #collapsedHint {
-  padding: 28px 16px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  text-align: center;
-  color: var(--dim);
-}
-.collapsed-actions {
+  padding: 14px 16px;
   display: flex;
   align-items: center;
   justify-content: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px;
+  text-align: center;
+  color: var(--dim);
 }
 #collapsedHint button {
-  height: 28px;
-  padding: 0 11px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 550;
@@ -2631,7 +2680,7 @@ main.timeline-hidden .explain {
   display: none;
 }
 @media (max-width: 719px) {
-  #overviewBoard {
+  #overviewBoard:not(.is-collapsed) {
     grid-template-columns: minmax(0, 1fr);
     gap: 6px;
     max-height: 46dvh;
@@ -2640,7 +2689,7 @@ main.timeline-hidden .explain {
     scrollbar-width: thin;
     scrollbar-color: var(--edge) transparent;
   }
-  main.timeline-hidden #overviewBoard {
+  main.timeline-hidden #overviewBoard:not(.is-collapsed) {
     max-height: none;
     align-content: start;
   }
@@ -2658,5 +2707,19 @@ main.timeline-hidden .explain {
   }
   .ov-empty {
     padding: 10px 6px;
+  }
+}
+@media (max-width: 340px) {
+  #overviewBoard.is-collapsed {
+    padding: 5px 6px;
+    gap: 4px;
+  }
+  #overviewBoard .ov-pill {
+    padding-inline: 5px;
+    font-size: 10.5px;
+  }
+  .ov-toggle-btn {
+    padding: 0 5px;
+    font-size: 10.5px;
   }
 }

@@ -202,13 +202,12 @@ function unreadRowHtml(r: UnreadReply) {
   const meta = '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
   return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
 }
-function patchOverviewCol(colName: 'working' | 'needs' | 'unread', html: string) {
-  const col = $('overviewBoard').querySelector<HTMLElement>(`.ov-col[data-col="${colName}"]`)
-  if (!col || col.innerHTML === html) return
-  const prevScroll = col.querySelector('.ov-list')?.scrollTop ?? 0
-  col.innerHTML = html
-  const nextList = col.querySelector('.ov-list')
-  if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll
+function patchOverviewList(id: 'ovWorkingList' | 'ovNeedsList' | 'ovUnreadList', html: string) {
+  const list = $(id)
+  if (list.innerHTML === html) return
+  const prevScroll = list.scrollTop
+  list.innerHTML = html
+  if (prevScroll > 0) list.scrollTop = prevScroll
 }
 function renderOverviewBoard(
   items: Row[],
@@ -216,7 +215,12 @@ function renderOverviewBoard(
   summary: ReturnType<typeof activity>
 ) {
   const boardEl = $('overviewBoard')
-  boardEl.hidden = !showOverviewBoard
+  boardEl.classList.toggle('is-collapsed', !showOverviewBoard)
+  const barBtn = $<HTMLButtonElement>('toggleOverviewBar')
+  barBtn.setAttribute('aria-expanded', String(showOverviewBoard))
+  barBtn.title = showOverviewBoard ? '收起三栏总览' : '展开三栏总览'
+  const barLabel = barBtn.querySelector<HTMLElement>('.ov-toggle-label')
+  if (barLabel) barLabel.textContent = showOverviewBoard ? '收起' : '展开'
   if (!showOverviewBoard) return
   const workingRows = items
     .filter((r) => r.active.length > 0)
@@ -258,11 +262,9 @@ function renderOverviewBoard(
       : summary.uncertain
         ? '暂未确认进行中的 Bot'
         : '当前没有进行中的 Bot'
-  const workingExtra =
-    summary.tasks > summary.active ? `<span class="ov-head-extra">${summary.tasks} 并发</span>` : ''
-  patchOverviewCol(
-    'working',
-    `<div class="ov-head"><span class="pill live ov-pill">进行中 ${workingRows.length}</span>${workingExtra}</div><div class="ov-list">${workingHtmlRows || '<div class="ov-empty">' + workingEmpty + '</div>'}</div>`
+  patchOverviewList(
+    'ovWorkingList',
+    workingHtmlRows || '<div class="ov-empty">' + workingEmpty + '</div>'
   )
 
   const activeNeedList = localScope
@@ -273,14 +275,18 @@ function renderOverviewBoard(
     localScope && (activeNeedList.length > 0 || ignoredCount > 0 || currentScopedNeeds.length > 0)
       ? `<button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '详情 ›'}</button>`
       : ''
+  const needsActionEl = $('ovNeedsAction')
+  if (needsActionEl.innerHTML !== needsDrawerLink) needsActionEl.innerHTML = needsDrawerLink
   const needsEmpty = !localScope
     ? '仅统计本机确认事项'
     : ignoredCount > 0
       ? '当前无未忽略的等待事项'
       : '当前没有待你确认的事项'
-  patchOverviewCol(
-    'needs',
-    `<div class="ov-head"><span class="pill needs ov-pill">等我确认 ${activeNeedList.length}</span>${needsDrawerLink}</div><div class="ov-list">${activeNeedList.length ? activeNeedList.map((n) => needRowHtml(n, 'active')).join('') : '<div class="ov-empty">' + needsEmpty + '</div>'}</div>`
+  patchOverviewList(
+    'ovNeedsList',
+    activeNeedList.length
+      ? activeNeedList.map((n) => needRowHtml(n, 'active')).join('')
+      : '<div class="ov-empty">' + needsEmpty + '</div>'
   )
 
   const unreadList = localScope ? currentUnreadReplies : []
@@ -288,10 +294,14 @@ function renderOverviewBoard(
     unreadList.length > 1
       ? '<button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button>'
       : ''
+  const unreadActionEl = $('ovUnreadAction')
+  if (unreadActionEl.innerHTML !== unreadAllBtn) unreadActionEl.innerHTML = unreadAllBtn
   const unreadEmpty = !localScope ? '仅展示本机未读答复' : '暂无已答复待看会话'
-  patchOverviewCol(
-    'unread',
-    `<div class="ov-head"><span class="pill unread ov-pill">已答复待看 ${unreadList.length}</span>${unreadAllBtn}</div><div class="ov-list">${unreadList.length ? unreadList.map((r) => unreadRowHtml(r)).join('') : '<div class="ov-empty">' + unreadEmpty + '</div>'}</div>`
+  patchOverviewList(
+    'ovUnreadList',
+    unreadList.length
+      ? unreadList.map((r) => unreadRowHtml(r)).join('')
+      : '<div class="ov-empty">' + unreadEmpty + '</div>'
   )
 }
 function renderNeedsDrawer() {
@@ -579,24 +589,24 @@ function render() {
   currentUnreadReplies = scopedUnreadReplies(book, dismissedReplies, currentScopeFilter)
   const localScope = !origin || origin === 'local'
   const needsPill = $<HTMLButtonElement>('needsPill')
-  const showNeedsPill = localScope && (currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
-  needsPill.hidden = !showNeedsPill
-  if (showNeedsPill) {
-    const activeCount = currentActiveNeeds.length
-    const ignoredCount = currentIgnoredActiveNeeds.length
-    needsPill.classList.toggle('muted', activeCount === 0)
-    needsPill.textContent =
-      activeCount > 0 ? '等我确认 ' + activeCount : '等我确认 0（忽略 ' + ignoredCount + '）'
-    needsPill.title =
-      '当前等我确认 ' + activeCount + ' 条' + (ignoredCount ? ' · 已忽略 ' + ignoredCount + ' 条' : '')
-  }
+  const activeCount = localScope ? currentActiveNeeds.length : 0
+  const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
+  needsPill.hidden = false
+  needsPill.classList.toggle('muted', activeCount === 0 && ignoredCount > 0)
+  needsPill.textContent =
+    activeCount > 0
+      ? '等我确认 ' + activeCount
+      : ignoredCount > 0
+        ? '等我确认 0（忽略 ' + ignoredCount + '）'
+        : '等我确认 0'
+  needsPill.title = localScope
+    ? '当前等我确认 ' + activeCount + ' 条' + (ignoredCount ? ' · 已忽略 ' + ignoredCount + ' 条' : '')
+    : '仅统计本机确认事项'
   const unreadPill = $<HTMLButtonElement>('unreadPill')
-  const showUnreadPill = localScope && currentUnreadReplies.length > 0
-  unreadPill.hidden = !showUnreadPill
-  if (showUnreadPill) {
-    unreadPill.textContent = '已答复待看 ' + currentUnreadReplies.length
-    unreadPill.title = '你发消息后 Bot 已完成回复且尚未查阅的会话'
-  }
+  const unreadCount = localScope ? currentUnreadReplies.length : 0
+  unreadPill.hidden = false
+  unreadPill.textContent = '已答复待看 ' + unreadCount
+  unreadPill.title = localScope ? '你发消息后 Bot 已完成回复且尚未查阅的会话' : '仅展示本机未读答复'
   const toggleNeedsBtn = $<HTMLButtonElement>('toggleNeeds')
   toggleNeedsBtn.hidden = !localScope || !(book.needsYou?.length ?? 0)
   toggleNeedsBtn.setAttribute('aria-checked', String(showNeedsYou))
@@ -661,7 +671,6 @@ function render() {
   const mainEl = document.querySelector('main')!
   mainEl.classList.toggle('timeline-hidden', !showTimeline)
   mainEl.classList.toggle('overview-hidden', !showOverviewBoard)
-  document.querySelector<HTMLElement>('header .signal')!.hidden = showOverviewBoard
   $('tools').hidden = !showTimeline
   viewport.hidden = !showTimeline
   $('collapsedHint').hidden = showOverviewBoard || showTimeline
@@ -869,7 +878,7 @@ function setShowTimeline(next: boolean) {
 }
 toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
 toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
-$('restoreOverview').onclick = () => setShowOverview(true)
+$('toggleOverviewBar').onclick = () => setShowOverview(!showOverviewBoard)
 $('restoreTimeline').onclick = () => setShowTimeline(true)
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
@@ -1257,16 +1266,20 @@ function showUnreadPillTip(pin = false, fromTick = false) {
   interactiveMode = 'unread-pill'
   pinned = pin
   allParts.hidden = true
-  const list = currentUnreadReplies.slice(0, 10)
+  const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
+  const list = localScope ? currentUnreadReplies.slice(0, 10) : []
   const rows = list.map((r) => unreadRowHtml(r)).join('')
+  const emptyCopy = localScope ? '暂无已答复待看会话' : '仅展示本机未读答复'
   const html = `
-    <div class="pop-head"><strong>已答复待看 · ${currentUnreadReplies.length} 条</strong></div>
+    <div class="pop-head"><strong>已答复待看 · ${localScope ? currentUnreadReplies.length : 0} 条</strong></div>
     <div class="pop-sub">仅展示你发消息后 Bot 已回复且尚未查阅的会话</div>
-    <div class="pop-list">${rows}</div>
+    <div class="pop-list">${rows || '<div class="pop-sub">' + emptyCopy + '</div>'}</div>
     ${
-      currentUnreadReplies.length > 1
+      list.length > 1
         ? '<div class="pop-foot"><span>切入对应窗口后自动清除</span><button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button></div>'
-        : '<div class="pop-foot"><span>点击跳转直达对应窗口并标为已读</span></div>'
+        : list.length === 1
+          ? '<div class="pop-foot"><span>点击跳转直达对应窗口并标为已读</span></div>'
+          : ''
     }`
   setInteractiveHtml(html, fromTick, $('unreadPill').getBoundingClientRect())
 }
@@ -2561,7 +2574,13 @@ orca.document?.onDidChange(scheduleLayout)
 new ResizeObserver(() => {
   if (showTimeline && viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
-window.addEventListener('resize', scheduleLayout)
+window.addEventListener('resize', () => {
+  scheduleLayout()
+  if (!tip.hidden && !resizingPopover) {
+    if (interactiveMode === 'needs-pill') placePopover(needsPillEl.getBoundingClientRect())
+    else if (interactiveMode === 'unread-pill') placePopover(unreadPillEl.getBoundingClientRect())
+  }
+})
 async function readPreference() {
   const current = ++preferenceRevision
   try {
