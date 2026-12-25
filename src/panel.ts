@@ -847,6 +847,7 @@ async function jumpTo(req: {
     const res = await orca.plugin.request('attendance.jump', payload)
     if (res?.ok) {
       dismiss()
+      if (res.fallback === 'workspace') toast('该会话标签页已关闭且无法重开，已打开 Bot 主页')
       return
     }
     if (res?.reason === 'permission') toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')

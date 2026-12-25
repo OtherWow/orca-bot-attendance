@@ -545,6 +545,49 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
   )
 }
 
+export type ReopenChatResult = { ok: boolean; reason?: 'invalid' | 'failed' }
+export type OrcaCliRunner = <T>(args: string[], project: (raw: unknown) => T) => Promise<T>
+const localBotChatIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function isReopenableLocalBotChatId(chatId: unknown): chatId is string {
+  return typeof chatId === 'string' && localBotChatIdPattern.test(chatId)
+}
+
+export function isValidLocalBotName(botName: unknown): botName is string {
+  return (
+    typeof botName === 'string' &&
+    botName.trim().length > 0 &&
+    botName.length <= 200 &&
+    !botName.startsWith('-') &&
+    !/[\x00-\x1f\x7f]/.test(botName)
+  )
+}
+
+export function projectReopenLocalBotChat(raw: unknown): boolean {
+  const envelope = asObj(raw)
+  if (envelope?.ok !== true) throw new Error('invalid metadata')
+  return true
+}
+
+export async function reopenLocalBotChat(
+  botName: string,
+  chatId: string,
+  execCli: OrcaCliRunner = runOrcaCli
+): Promise<ReopenChatResult> {
+  if (!isValidLocalBotName(botName) || !isReopenableLocalBotChatId(chatId)) {
+    return { ok: false, reason: 'invalid' }
+  }
+  try {
+    await execCli(
+      ['bot', 'chats', 'open', chatId, '--bot=' + botName, '--environment', 'local', '--focus', '--json'],
+      projectReopenLocalBotChat
+    )
+    return { ok: true }
+  } catch {
+    return { ok: false, reason: 'failed' }
+  }
+}
+
 async function profileStatePath(baseRoot = root) {
   const index = JSON.parse(await readFile(join(baseRoot, 'orca-profile-index.json'), 'utf8'))
   const id = index.activeProfileId

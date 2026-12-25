@@ -16,7 +16,15 @@ import {
   type Signal,
   type Span
 } from './model.ts'
-import { assemble, buildNeedIntervals, parseSessionAcks, type Inputs, sessionFromPane, sidebarHost } from './source.ts'
+import {
+  assemble,
+  buildNeedIntervals,
+  parseSessionAcks,
+  reopenLocalBotChat,
+  type Inputs,
+  sessionFromPane,
+  sidebarHost
+} from './source.ts'
 import { computeUnreadReplies } from './native.ts'
 import { layoutNeeds } from './timeline.ts'
 import { restore, start, fromEvent } from './worker.ts'
@@ -4468,7 +4476,7 @@ test('attendance.jump validates local allowlists, focuses live chat panes and fa
     focusResult = false
     assert.deepEqual(
       await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: solo }),
-      { ok: true }
+      { ok: true, fallback: 'workspace' }
     )
     assert.deepEqual(hostCalls.at(-1), { method: 'workspace.open', params: { workspaceId: botWs } })
     // 3. Group jump opens group folder workspace
@@ -4839,6 +4847,217 @@ test('pollPeers queues rerun during in-flight remote reads and handles remote gr
     await new Promise((r) => setTimeout(r, 15))
     assert.equal(full, 4)
   } finally {
+    await worker.deactivate()
+  }
+})
+
+test('reopenLocalBotChat validates inputs strictly and passes safe array args without leaking errors', async () => {
+  const calls: string[][] = []
+  let rawResponse: unknown = { ok: true, result: { opened: true } }
+  let shouldThrow = false
+  const execCli = async <T>(args: string[], project: (raw: unknown) => T): Promise<T> => {
+    calls.push(args)
+    if (shouldThrow) throw new Error('raw stderr should never leak')
+    return project(rawResponse)
+  }
+
+  // Valid local bot name and UUID
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli), { ok: true })
+  assert.deepEqual(calls, [
+    ['bot', 'chats', 'open', solo, '--bot=Alpha Bot', '--environment', 'local', '--focus', '--json']
+  ])
+
+  // Non-ok JSON envelope fails cleanly without leaking details
+  rawResponse = { ok: false, error: { code: 'invalid_argument', message: 'private detail' } }
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli), { ok: false, reason: 'failed' })
+
+  // Thrown CLI error fails cleanly
+  shouldThrow = true
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli), { ok: false, reason: 'failed' })
+  shouldThrow = false
+  rawResponse = { ok: true }
+
+  // Invalid inputs are rejected before invoking CLI
+  const before = calls.length
+  for (const [botName, chatId] of [
+    ['Alpha', sid], // bot-group-member-<uuid> is not a Bot home chat
+    ['Alpha', '--help'],
+    ['Alpha', '-' + solo.slice(1)],
+    ['Alpha', '------------------------------------'],
+    ['Alpha', ' ' + solo],
+    ['Alpha', solo + '\n'],
+    ['Alpha', 'not-a-uuid'],
+    ['', solo],
+    ['   ', solo],
+    ['--help', solo],
+    ['-dash', solo],
+    ['Alpha\0Bot', solo],
+    ['Alpha\nBot', solo],
+    ['a'.repeat(201), solo]
+  ]) {
+    assert.deepEqual(await reopenLocalBotChat(botName, chatId, execCli), { ok: false, reason: 'invalid' })
+  }
+  assert.equal(calls.length, before)
+})
+
+test('attendance.jump reopens closed local bot chats and falls back honestly when unavailable', async () => {
+  const botWs = 'folder:' + testId(1)
+  const dashBotWs = 'folder:' + testId(2)
+  const closedChat = testId(7)
+  const hostCalls: { method: string; params: unknown }[] = []
+  const reopenCalls: { botName: string; chatId: string }[] = []
+  let activeAgents: {
+    terminalId: string
+    title: string | null
+    agent: string
+    state: string
+    stateStartedAt: number
+    sessionId: string
+  }[] = [
+    {
+      terminalId: 'term-live-1',
+      title: null,
+      agent: 'codex',
+      state: 'done',
+      stateStartedAt: t,
+      sessionId: solo
+    }
+  ]
+  let reopenOutcome: { ok: boolean; reason?: 'invalid' | 'failed' } | 'throw' = { ok: true }
+  let openFailCode = ''
+  const host = mockHost({
+    results: {
+      'agents.list': (params: unknown) => {
+        hostCalls.push({ method: 'agents.list', params })
+        return { agents: activeAgents }
+      },
+      'terminal.focus': (params: unknown) => {
+        hostCalls.push({ method: 'terminal.focus', params })
+        return { focused: true }
+      },
+      'workspace.open': (params: unknown) => {
+        hostCalls.push({ method: 'workspace.open', params })
+        if (openFailCode) throw hostError(openFailCode, 'denied')
+        return { opened: true }
+      }
+    }
+  })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [
+              { id: 'b', name: 'Alpha', workspace: botWs, home: solo, agent: 'codex' },
+              { id: 'd', name: '-DashBot', workspace: dashBotWs, home: '', agent: 'codex' }
+            ],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local', 'runtime:' + testId(9)],
+              omitted: [],
+              partial: false,
+              rows: [
+                { host: 'local', id: botWs, bot: 'Alpha', home: true, group: '', agents: [] },
+                { host: 'local', id: dashBotWs, bot: '-DashBot', home: true, group: '', agents: [] },
+                { host: 'runtime:' + testId(9), id: 'folder:' + testId(8), bot: 'Remote', home: true, group: '', agents: [] }
+              ]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          async (botName, chatId) => {
+            reopenCalls.push({ botName, chatId })
+            if (reopenOutcome === 'throw') throw new Error('boom')
+            return reopenOutcome
+          }
+        )
+      }
+    },
+    { host }
+  )
+  try {
+    // 1. Active tab hit -> terminal.focus succeeds, reopen is NOT called
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: solo }),
+      { ok: true }
+    )
+    assert.deepEqual(reopenCalls, [])
+    assert.equal(hostCalls.some((c) => c.method === 'workspace.open'), false)
+
+    // 2. Closed local Bot chat -> agents.list misses -> reopen succeeds without workspace fallback
+    activeAgents = []
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: closedChat }),
+      { ok: true }
+    )
+    assert.deepEqual(reopenCalls, [{ botName: 'Alpha', chatId: closedChat }])
+    assert.equal(hostCalls.some((c) => c.method === 'workspace.open'), false)
+
+    // 3. Reopen fails -> falls back to workspace.open and flags fallback: 'workspace'
+    reopenOutcome = { ok: false, reason: 'failed' }
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: closedChat }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(reopenCalls.length, 2)
+    assert.deepEqual(hostCalls.at(-1), { method: 'workspace.open', params: { workspaceId: botWs } })
+
+    // 4. Reopen throws -> still falls back cleanly to workspace.open
+    reopenOutcome = 'throw'
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: closedChat }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(reopenCalls.length, 3)
+
+    // 5. Group member chat, invalid/leading-dash chatId, leading-dash botName, and remote Bot never invoke reopen
+    reopenOutcome = { ok: true }
+    const beforeReopen = reopenCalls.length
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: sid }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: '--help' }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/d', chatId: closedChat }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'runtime:' + testId(9) + '/folder:' + testId(8),
+        chatId: closedChat
+      }),
+      { ok: false, reason: 'remote' }
+    )
+    // Omitted chatId opens workspace without misleading fallback flag
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b' }),
+      { ok: true }
+    )
+    assert.equal(reopenCalls.length, beforeReopen)
+
+    // 6. Workspace fallback preserves permission denial error
+    reopenOutcome = { ok: false, reason: 'failed' }
+    openFailCode = 'capability_denied'
+    assert.deepEqual(
+      await worker.request('attendance.jump', { kind: 'chat', botId: 'local/b', chatId: closedChat }),
+      { ok: false, reason: 'permission' }
+    )
+  } finally {
+    await stop()
     await worker.deactivate()
   }
 })

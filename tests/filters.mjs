@@ -143,7 +143,7 @@ try {
                 if (v === undefined) throw Object.assign(Error('invalid_params: ' + k), { code: 'invalid_params' })
               }
               mock.jumpCalls.push(opts)
-              return { ok: true }
+              return mock.jumpResult ?? { ok: true }
             }
             if (name === 'attendance.release') {
               mock.releaseCalls.push(opts.action)
@@ -956,6 +956,18 @@ try {
   await page.locator('#tip [data-jump-kind]').first().click()
   assert.equal((await page.evaluate(() => window.mock.jumpCalls.length)), 1)
   assert.equal((await page.evaluate(() => window.mock.jumpCalls[0].kind)), 'chat')
+  // Workspace fallback displays honest hint toast
+  await page.evaluate(() => {
+    window.mock.jumpResult = { ok: true, fallback: 'workspace' }
+  })
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive').waitFor()
+  await page.locator('#tip [data-jump-kind]').first().click()
+  await page.locator('#toast').waitFor({ state: 'visible' })
+  assert.equal(await page.innerText('#toast'), '该会话标签页已关闭且无法重开，已打开 Bot 主页')
+  await page.evaluate(() => {
+    window.mock.jumpResult = { ok: true }
+  })
   // Open needs drawer via pinned row button and restore ignored item
   await page.click('#nyRowBtn')
   await page.getByRole('dialog', { name: '等我确认' }).waitFor()

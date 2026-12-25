@@ -17,8 +17,11 @@ import {
 import {
   discoverLocal,
   dispatchFile,
+  isReopenableLocalBotChatId,
+  isValidLocalBotName,
   itemsFile,
   peerPulse,
+  reopenLocalBotChat,
   type Pulse,
   assemble,
   applyDirectory,
@@ -41,7 +44,7 @@ declare module 'orca' {
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
     'attendance.jump': {
       input: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string }
-      output: { ok: boolean; reason?: string }
+      output: { ok: boolean; reason?: string; fallback?: 'workspace' }
     }
   }
   interface PluginPanelEvents {
@@ -151,7 +154,8 @@ export function start(
     getFile?: () => Promise<string>
     open?: (target: string, sidebar?: boolean) => Promise<boolean>
   },
-  readDirectory?: typeof botDirectory
+  readDirectory?: typeof botDirectory,
+  reopenChat?: typeof reopenLocalBotChat
 ) {
   let book = empty(),
     stopped = false,
@@ -690,28 +694,40 @@ export function start(
       if (!target) return { ok: false, reason: 'not_found' }
       if (target.host !== 'local') return { ok: false, reason: 'remote' }
       if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
-      if (
-        req.kind === 'chat' &&
-        typeof req.chatId === 'string' &&
-        /^(?:bot-group-member-)?[0-9a-f-]{36}$/i.test(req.chatId) &&
-        orca.host.has?.('terminal.focus') !== false
-      ) {
-        try {
-          const listed = (await orca.host.call('agents.list', {
-            workspaceId: target.workspace
-          })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
-          const match = listed?.agents?.find(
-            (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
+      if (req.kind === 'chat') {
+        const hasChatId = typeof req.chatId === 'string' && req.chatId.length > 0
+        const validChatId =
+          hasChatId &&
+          /^(?:bot-group-member-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            req.chatId!
           )
-          if (match?.terminalId) {
-            const res = (await orca.host.call('terminal.focus', {
-              terminalId: match.terminalId
-            })) as { focused?: boolean }
-            if (res?.focused) return { ok: true }
+        if (validChatId && orca.host.has?.('terminal.focus') !== false) {
+          try {
+            const listed = (await orca.host.call('agents.list', {
+              workspaceId: target.workspace
+            })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
+            const match = listed?.agents?.find(
+              (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
+            )
+            if (match?.terminalId) {
+              const res = (await orca.host.call('terminal.focus', {
+                terminalId: match.terminalId
+              })) as { focused?: boolean }
+              if (res?.focused) return { ok: true }
+            }
+          } catch {
+            // Fall back cleanly to reopening the closed chat or opening the Bot's home workspace.
           }
-        } catch {
-          // Fall back cleanly to opening the Bot's home workspace.
         }
+        if (reopenChat && isReopenableLocalBotChatId(req.chatId) && isValidLocalBotName(target.name)) {
+          const reopened = await reopenChat(target.name, req.chatId).catch(() => ({
+            ok: false as const,
+            reason: 'failed' as const
+          }))
+          if (reopened?.ok) return { ok: true }
+        }
+        const opened = await openWorkspace(target.workspace)
+        return opened.ok && hasChatId ? { ok: true, fallback: 'workspace' as const } : opened
       }
       return openWorkspace(target.workspace)
     }
@@ -818,7 +834,8 @@ export default function activate(orca: OrcaWorkerApi) {
     readSidebarHost,
     undefined,
     undefined,
-    botDirectory
+    botDirectory,
+    reopenLocalBotChat
   )
 }
 export async function deactivate() {
