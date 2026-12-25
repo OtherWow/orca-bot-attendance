@@ -40,15 +40,13 @@
  </section>
  <section id="board">
   <div id="tools">
+   <div class="timeline-summary" id="timelineSummary" hidden><span class="timeline-title">工作时间轴</span><span class="timeline-muted">已收起</span></div>
    <div class="legend"><span title="已确认的历史时段，含结束待核实的记录"><b></b>已记录</span><span><b class="working"></b>进行中</span><span><b class="current"></b>当前</span><button id="incomplete" aria-haspopup="dialog" title="查看当前时间范围内不完整的原始记录"></button></div>
+   <button id="toggleTimelineBar" type="button" class="ov-toggle-btn" aria-expanded="true" aria-controls="viewport"><span class="ov-toggle-label">收起</span><i data-i="down"></i></button>
    <div class="range"><time id="range"></time><div class="toggle"><button data-range="day">全天 24h</button><button data-range="work" title="08:00 – 20:00">工作时段</button><button data-range="3">近 3h</button><button data-range="6">近 6h</button></div><button id="zoom" aria-label="放大时间轴" title="点击切换 1/2/4×；支持 Ctrl+滚轮或悬停刻度尺直接缩放（1×–8×）">1×</button></div>
   </div>
   <div class="viewport" id="viewport"><div id="chart" aria-label="北京时间工作时间轴"></div></div>
   <div id="empty" hidden></div>
-  <div id="collapsedHint" hidden>
-   <span>时间轴已隐藏</span>
-   <button type="button" id="restoreTimeline">显示时间轴</button>
-  </div>
   <footer>
    <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段</span>
    <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.5.8</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>

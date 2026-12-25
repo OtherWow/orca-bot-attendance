@@ -671,9 +671,13 @@ function render() {
   const mainEl = document.querySelector('main')!
   mainEl.classList.toggle('timeline-hidden', !showTimeline)
   mainEl.classList.toggle('overview-hidden', !showOverviewBoard)
-  $('tools').hidden = !showTimeline
+  $('timelineSummary').hidden = showTimeline
+  const tlBarBtn = $<HTMLButtonElement>('toggleTimelineBar')
+  tlBarBtn.setAttribute('aria-expanded', String(showTimeline))
+  tlBarBtn.title = showTimeline ? '收起工作时间轴' : '展开工作时间轴'
+  const tlBarLabel = tlBarBtn.querySelector<HTMLElement>('.ov-toggle-label')
+  if (tlBarLabel) tlBarLabel.textContent = showTimeline ? '收起' : '展开'
   viewport.hidden = !showTimeline
-  $('collapsedHint').hidden = showOverviewBoard || showTimeline
   renderOverviewBoard(items, localScope, summary)
   $('empty').hidden = !showTimeline || shown.length > 0
   if (showTimeline && !shown.length) {
@@ -879,7 +883,7 @@ function setShowTimeline(next: boolean) {
 toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
 toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
 $('toggleOverviewBar').onclick = () => setShowOverview(!showOverviewBoard)
-$('restoreTimeline').onclick = () => setShowTimeline(true)
+$('toggleTimelineBar').onclick = () => setShowTimeline(!showTimeline)
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
   toggleNeeds.setAttribute('aria-checked', String(value))

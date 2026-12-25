@@ -1087,13 +1087,21 @@ try {
   assert.ok(await page.isHidden('#ovWorkingList'))
   assert.ok(await page.isHidden('#ovNeedsList'))
   assert.ok(await page.isHidden('#ovUnreadList'))
-  assert.ok(await page.isHidden('#collapsedHint'))
+  assert.ok(await page.isHidden('#timelineSummary'))
   assert.ok(await page.isVisible('#tools'))
   assert.ok(await page.isVisible('#viewport'))
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'false')
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
   assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'false')
   assert.equal(await page.innerText('#toggleOverviewBar'), '展开')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '收起')
+  // Right-aligned toggle buttons align vertically underneath each other
+  const [ovRight, tlRight] = await page.evaluate(() => [
+    document.getElementById('toggleOverviewBar').getBoundingClientRect().right,
+    document.getElementById('toggleTimelineBar').getBoundingClientRect().right
+  ])
+  assert.ok(Math.abs(ovRight - tlRight) <= 1, 'toggle buttons must right-align: ' + ovRight + ' vs ' + tlRight)
   const collapsedActiveText = await page.innerText('#active')
   assert.match(collapsedActiveText, /进行中 ≥?5 · 6 并发/)
   assert.equal(await page.innerText('#needsPill'), '等我确认 2')
@@ -1276,18 +1284,24 @@ try {
     await checkContrast(colNeeds.locator('.ov-pill'), false)
     await checkContrast(colUnread.locator('.ov-pill'), false)
     await checkContrast(page.locator('#toggleOverviewBar'))
+    await checkContrast(page.locator('#toggleTimelineBar'))
   }
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
 
-  // Disable timeline via 「自定义」 switch: hides chart cleanly, persists, keeps overview + footer visible
+  // Disable timeline via 「自定义」 switch: collapses chart into slim matching bar, persists, keeps overview + footer visible
   await page.click('#filter')
   await page.click('#toggleTimeline')
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'false')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '展开')
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), false)
-  assert.ok(await page.isHidden('#tools'))
+  assert.ok(await page.isVisible('#tools'))
+  assert.ok(await page.isVisible('#timelineSummary'))
+  assert.match(await page.innerText('#timelineSummary'), /工作时间轴\s*已收起/)
+  assert.ok(await page.isHidden('#tools .legend'))
+  assert.ok(await page.isHidden('#tools .range'))
   assert.ok(await page.isHidden('#viewport'))
-  assert.ok(await page.isHidden('#collapsedHint'))
   assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
   assert.ok(await page.isVisible('#version'))
   assert.ok(await page.isVisible('#updates'))
@@ -1297,23 +1311,54 @@ try {
   await refreshSnapshot(pack(withSignals))
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'false')
   assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#timelineSummary'))
   assert.ok(await page.isHidden('#viewport'))
 
-  // Cross-panel storage sync collapses overview while timeline is OFF -> slim pill strip stays visible + subtle timeline restore hint
+  // Cross-panel storage sync collapses overview while timeline is OFF -> symmetrical slim bars right-aligned with zero overflow
   await page.evaluate(() => {
     localStorage.setItem('panel.showOverviewBoard', 'false')
     window.mock.notify({ key: 'panel.showOverviewBoard' })
   })
-  await page.locator('#collapsedHint').waitFor()
+  await page.waitForFunction(() => document.getElementById('overviewBoard')?.classList.contains('is-collapsed'))
   assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  assert.ok(await page.isVisible('#timelineSummary'))
   assert.ok(await page.isHidden('#viewport'))
   assert.equal(await page.innerText('#toggleOverviewBar'), '展开')
-  // Quick restore button recovers timeline cleanly and persists to storage
-  await page.click('#restoreTimeline')
-  assert.ok(await page.isHidden('#collapsedHint'))
+  assert.equal(await page.innerText('#toggleTimelineBar'), '展开')
+  for (const light of [false, true]) {
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    for (const width of [280, 320, 390, 673, 720, 1080, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      const [r1, r2] = await page.evaluate(() => [
+        document.getElementById('toggleOverviewBar').getBoundingClientRect().right,
+        document.getElementById('toggleTimelineBar').getBoundingClientRect().right
+      ])
+      assert.ok(Math.abs(r1 - r2) <= 1, 'collapsed toggle buttons misaligned at ' + width + 'px: ' + r1 + ' vs ' + r2)
+      const overflow = await page.evaluate(() =>
+        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
+          const el = document.querySelector(s)
+          return el && el.scrollWidth > el.clientWidth + 1
+        })
+      )
+      assert.deepEqual(overflow, [], 'both-collapsed overflow at ' + width + 'px')
+    }
+    await checkContrast(page.locator('.timeline-title'), false)
+    await checkContrast(page.locator('.timeline-muted'), false)
+    await checkContrast(page.locator('#toggleTimelineBar'))
+  }
+  await page.evaluate(() => document.documentElement.classList.remove('light'))
+  await page.setViewportSize({ width: 1080, height: 800 })
+  // Inline timeline bar toggle expands timeline cleanly and syncs with 「自定义」 switch + storage
+  await page.click('#toggleTimelineBar')
+  assert.ok(await page.isHidden('#timelineSummary'))
   assert.ok(await page.isVisible('#viewport'))
-  assert.ok(await page.isVisible('#tools'))
+  assert.ok(await page.isVisible('#tools .legend'))
+  assert.ok(await page.isVisible('#tools .range'))
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '收起')
   assert.equal(await page.locator('button.member').count(), withSignals.bots.length)
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), true)
   // Verify collapsing back preserves exact vertical position and restores pill click popovers

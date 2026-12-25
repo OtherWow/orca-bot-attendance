@@ -733,7 +733,7 @@ button:disabled {
   color: var(--dim);
   flex: none;
   justify-content: space-between;
-  padding: 6px 12px;
+  padding: 6px 9px;
   border-bottom: 1px solid var(--rule);
   flex-wrap: wrap;
 }
@@ -1248,9 +1248,11 @@ footer {
     padding: 6px 7px;
     gap: 6px;
   }
-  header,
-  #tools {
+  header {
     padding: 6px 10px;
+  }
+  #tools {
+    padding: 6px 9px;
   }
   header {
     gap: 6px 8px;
@@ -1375,9 +1377,12 @@ footer {
   main {
     padding: 5px;
   }
-  header,
-  #tools {
+  header {
     padding: 6px 8px;
+    gap: 6px;
+  }
+  #tools {
+    padding: 6px 9px;
     gap: 6px;
   }
   .member {
@@ -2544,7 +2549,7 @@ main.timeline-hidden #overviewBoard:not(.is-collapsed) {
   border: 1px solid var(--edge);
   white-space: nowrap;
 }
-.ov-head-action:not(:empty) + .ov-toggle-btn {
+#overviewBoard:not(.is-collapsed) .ov-head-action:not(:empty) + .ov-toggle-btn {
   margin-left: 2px;
 }
 .ov-toggle-btn:hover {
@@ -2645,39 +2650,62 @@ main.timeline-hidden .ov-list {
   max-width: 110px;
   flex-shrink: 1;
 }
-#collapsedHint {
-  padding: 14px 16px;
-  display: flex;
+.timeline-summary {
+  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  flex-wrap: wrap;
-  gap: 10px;
-  text-align: center;
-  color: var(--dim);
+  gap: 7px;
+  min-width: 0;
 }
-#collapsedHint button {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  font-size: 11.5px;
+.timeline-title {
+  font-size: 12px;
   font-weight: 550;
-  border: 1px solid var(--edge);
-  background: var(--panel);
   color: var(--dim);
+  white-space: nowrap;
 }
-#collapsedHint button:hover {
-  color: var(--text);
-  background: var(--selected);
+.timeline-muted {
+  font-size: 11px;
+  color: var(--soft);
+  white-space: nowrap;
+}
+main:not(.timeline-hidden) #tools .range {
+  order: 1;
+  margin-left: auto;
+}
+main:not(.timeline-hidden) #toggleTimelineBar {
+  order: 2;
+  margin-left: 0;
 }
 main.timeline-hidden #board {
   flex: none;
 }
-main.timeline-hidden:not(.overview-hidden) footer {
-  border-top: 0;
+main.timeline-hidden #tools {
+  background: var(--surface);
+  border-bottom: 0;
+}
+main.timeline-hidden #tools .legend,
+main.timeline-hidden #tools .range {
+  display: none;
+}
+main.timeline-hidden footer {
+  border-top: 1px solid var(--rule);
 }
 main.timeline-hidden .history-hint,
 main.timeline-hidden .explain {
   display: none;
+}
+@media (max-width: 650px) {
+  main:not(.timeline-hidden) #tools .legend {
+    order: 0;
+    margin-right: 0;
+  }
+  main:not(.timeline-hidden) #toggleTimelineBar {
+    order: 1;
+    margin-left: auto;
+  }
+  main:not(.timeline-hidden) #tools .range {
+    order: 2;
+    margin-left: 0;
+  }
 }
 @media (max-width: 719px) {
   #overviewBoard:not(.is-collapsed) {
@@ -2710,7 +2738,8 @@ main.timeline-hidden .explain {
   }
 }
 @media (max-width: 340px) {
-  #overviewBoard.is-collapsed {
+  #overviewBoard.is-collapsed,
+  #tools {
     padding: 5px 6px;
     gap: 4px;
   }
