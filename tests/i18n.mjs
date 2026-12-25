@@ -391,9 +391,17 @@ try {
 
 async function checkDrawers(page, change) {
   const longName = 'A'.repeat(56)
-  const history = Array.from({ length: 35 }, (_, i) => {
+  const history = Array.from({ length: 98 }, (_, i) => {
     const end = start - 60000 * (i + 2)
-    return { ...data.history[0], sid: 'h' + i, start: end - 55000, end, until: end, gaps: [] }
+    return {
+      ...data.history[0],
+      sid: 'h' + i,
+      start: end - 55000,
+      end,
+      until: end,
+      retries: i < 30 ? 2 : 0,
+      gaps: []
+    }
   })
   const needsYou = Array.from({ length: 11 }, (_, i) => ({
     ...data.needsYou[0],
@@ -402,10 +410,10 @@ async function checkDrawers(page, change) {
     chatId: 'chat' + i,
     start: start + i * 1000
   }))
-  const load = async (sessions, count = 5) => {
+  const load = async (sessions, count = 5, records = 35) => {
     const next = {
       ...data,
-      history,
+      history: history.slice(0, records),
       needsYou: needsYou.slice(0, count),
       sessions,
       bots: [{ ...data.bots[0], name: longName }]
@@ -435,6 +443,12 @@ async function checkDrawers(page, change) {
   }
   const focused = async (selector) =>
     assert.ok(await page.locator(selector).evaluate((el) => el === document.activeElement), selector)
+  const pollLocale = async (locale) => {
+    await page.evaluate((locale) => {
+      window.mock.locale = locale
+    }, locale)
+    await page.waitForFunction((locale) => document.documentElement.lang === locale, locale)
+  }
   const reachable = (selector) =>
     page.waitForFunction((s) => {
       const el = document.querySelector(s)
@@ -450,7 +464,8 @@ async function checkDrawers(page, change) {
     }, selector)
   const wheelTo = async (selector) => {
     // Playwright's click auto-scrolls even overflow:hidden. Check real wheel input first.
-    await page.mouse.move(140, 420)
+    const { width, height } = page.viewportSize()
+    await page.mouse.move(width - 140, height / 2)
     await page.mouse.wheel(0, 10000)
     await reachable(selector)
     assert.ok((await scroll()) > 0)
@@ -516,10 +531,7 @@ async function checkDrawers(page, change) {
     await reachable(status)
     assert.equal(await page.textContent(status), dictionaries.en.permission)
     assert.equal(await page.getAttribute(status, 'aria-live'), 'polite')
-    await page.evaluate(() => {
-      window.mock.locale = 'zh-Hant'
-    })
-    await page.waitForFunction(() => document.documentElement.lang === 'zh-Hant')
+    await pollLocale('zh-Hant')
     assert.equal(await page.textContent(status), dictionaries['zh-Hant'].permission)
     await focused(jump)
     if (!waiting) await tick('#detail .stats div + div time', 1)
@@ -535,7 +547,7 @@ async function checkDrawers(page, change) {
     await focused('#more')
     assert.equal(await scroll(), y)
     await page.keyboard.press('Enter')
-    assert.ok((await dialog.locator('.event').count()) >= history.length)
+    assert.ok((await dialog.locator('.event').count()) >= 35)
     assert.equal(await dialog.locator('#more').count(), 0)
     await page.click('#close')
   }
@@ -614,7 +626,7 @@ async function checkDrawers(page, change) {
     await page.click('#nyRowBtn')
     await wheelTo(lastJump)
     await focused('#close')
-    await change('en')
+    await pollLocale('en')
     await reachable(lastJump)
     await focused('#close')
     assert.ok(await dialog.evaluate((d) => d.scrollHeight - d.clientHeight - d.scrollTop <= 1))
@@ -644,5 +656,137 @@ async function checkDrawers(page, change) {
     await focused(third + '.ignore')
     await layout(locale + ' next action', ['#drawerStatus', third + '.ignore'])
     await page.click('#close')
+  }
+
+  // Avoid locator.click/press here. Playwright would bring the target
+  // back into view and hide an offscreen keyboard action.
+  const key = (name) => page.keyboard.press(name)
+  const visibleFocus = async (selector) => {
+    const state = await page.evaluate((s) => {
+      const el = document.activeElement
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+      const header = document.querySelector('dialog[open] .detail-head')
+      return {
+        matches: el.matches(s),
+        id: el.id,
+        action: el.dataset.ignoreNeed,
+        y: Math.round(r.y),
+        inside:
+          r.width > 0 &&
+          r.height > 0 &&
+          r.top >= header.getBoundingClientRect().bottom &&
+          r.bottom <= innerHeight &&
+          r.left >= 0 &&
+          r.right <= innerWidth,
+        hit: el.contains(hit)
+      }
+    }, selector)
+    assert.ok(state.matches && state.inside && state.hit, selector + ' ' + JSON.stringify(state))
+  }
+  const clickCenter = async (selector) => {
+    await reachable(selector)
+    const r = await page.locator(selector).boundingBox()
+    await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2)
+  }
+  const ninth = '#detail [data-ignore-need="n8"]'
+  await load(data.sessions, 9)
+  let seconds = 64
+  for (const [width, height, theme, from, to] of [
+    [280, 500, 'light', 'zh-Hans', 'en'],
+    [280, 700, 'dark', 'zh-Hant', 'en'],
+    [290, 500, 'dark', 'zh-Hans', 'en'],
+    [300, 700, 'light', 'zh-Hant', 'en'],
+    [320, 700, 'dark', 'en', 'zh-Hans'],
+    [360, 700, 'light', 'en', 'zh-Hant'],
+    [1440, 700, 'dark', 'zh-Hans', 'en']
+  ]) {
+    await page.setViewportSize({ width, height })
+    await change(from, theme)
+    await page.focus('#nyRowBtn')
+    await key('Enter')
+    await focused('#close')
+    for (let i = 0; i < 18; i++) await key('Tab')
+    await visibleFocus(ninth)
+    await pollLocale(to)
+    await visibleFocus(ninth)
+    await tick('#detail .stats div + div time', seconds++)
+    await visibleFocus(ninth)
+    if (width === 280 && height === 500) {
+      await page.mouse.move(140, 250)
+      await page.mouse.wheel(0, -10000)
+      await page.waitForFunction(() => document.querySelector('dialog[open]').scrollTop === 0)
+      await tick('#detail .stats div + div time', seconds++)
+      assert.equal(await scroll(), 0)
+      await focused(ninth)
+      await wheelTo(ninth)
+    }
+    await key('Enter')
+    assert.equal(await dialog.locator('[data-ignore-need]').count(), 8)
+    const restoreNinth = '#detail [data-restore-need="n8"]'
+    assert.equal(await page.locator(restoreNinth).count(), 1)
+    await wheelTo(restoreNinth)
+    await clickCenter(restoreNinth)
+    assert.equal(await page.locator(ninth).count(), 1)
+    await key('Escape')
+  }
+
+  // Pin the bottom while an earlier row still has visible focus. English
+  // pushes that row above the sticky header if bottom restoration wins.
+  await page.setViewportSize({ width: 280, height: 700 })
+  await change('zh-Hans')
+  await page.focus('#nyRowBtn')
+  await key('Enter')
+  for (let i = 0; i < 8; i++) await key('Tab')
+  const fourth = '#detail [data-ignore-need="n3"]'
+  await wheelTo(ninth)
+  assert.ok(await dialog.evaluate((d) => d.scrollHeight - d.clientHeight - d.scrollTop <= 1))
+  await visibleFocus(fourth)
+  await pollLocale('en')
+  await visibleFocus(fourth)
+  await key('Escape')
+
+  await load([], 0, 98)
+  for (const locale of Object.keys(dictionaries)) {
+    for (const width of [280, 320, 360, 1440]) {
+      await page.setViewportSize({ width, height: 700 })
+      for (const keyboard of [true, false]) {
+        await change(locale, keyboard ? 'dark' : 'light')
+        await member.focus()
+        await key('Enter')
+        await focused('#close')
+        if (keyboard) await key('Tab') // Open window
+        for (const count of [30, 60, 90]) {
+          assert.equal(await dialog.locator('.event').count(), count)
+          if (keyboard) {
+            await key('Tab')
+            await visibleFocus('#more')
+            await key('Enter')
+          } else {
+            await wheelTo('#more')
+            await clickCenter('#more')
+          }
+          const expected = Math.min(count + 30, 98)
+          const events = dialog.locator('.event')
+          assert.equal(await events.count(), expected)
+          const first = events.nth(count)
+          assert.ok(
+            await first.evaluate((el) => el === document.activeElement),
+            'first new record after ' + count
+          )
+          await visibleFocus('#detail .event')
+          const end = new Date(history[count].end + 8 * 3600000).toISOString().slice(11, 19)
+          assert.ok((await first.locator('time').textContent()).includes(end))
+          if (width === 280 && locale === 'en' && count === 30) {
+            await page.waitForTimeout(1100)
+            await visibleFocus('#detail .event')
+          }
+          await key('Enter')
+          assert.equal(await events.count(), expected, 'Enter on a record must not load another page')
+          assert.equal(await dialog.locator('#more').count(), expected < 98 ? 1 : 0)
+        }
+        await key('Escape')
+      }
+    }
   }
 }

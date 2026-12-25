@@ -86,6 +86,7 @@ button:hover {
   color: var(--text);
 }
 button:focus-visible,
+.event:focus-visible,
 .search:focus-within,
 .picker:focus-within {
   outline: 1px solid var(--gold);

@@ -144,18 +144,14 @@ function updateActions(box: HTMLElement, html: string) {
   const next = document.createElement('template')
   next.innerHTML = html
   const active = box.querySelector<HTMLButtonElement>('button:focus')
-  const rect = languageChanged && active?.getBoundingClientRect()
-  const inView =
-    rect && active?.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
   syncChildren(box, next.content)
-  if (!active) return
-  let button: HTMLButtonElement | undefined = active
-  if (!active.isConnected) {
+  if (active && !active.isConnected) {
     const attrs = active.cloneNode(false)
-    button = Array.from(box.querySelectorAll('button')).find((b) => b.cloneNode(false).isEqualNode(attrs))
+    const button = Array.from(box.querySelectorAll('button')).find((b) =>
+      b.cloneNode(false).isEqualNode(attrs)
+    )
     button?.focus({ preventScroll: true })
   }
-  if (inView) button?.scrollIntoView({ block: 'nearest' })
 }
 function review() {
   const entries = partialRecords.slice(0, limit)
@@ -320,7 +316,7 @@ function event(s: Span) {
   const partial = !s.start || (!s.end && s.result !== 'working' && s.result !== 'suspended')
   const start = s.start || s.resume || 0
   const len = start ? (partial ? '≥ ' : '') + duration(total([s], 0, s.until)) : '—'
-  return `<div class="event"><div class="event-top">${tag(s.group)}${s.worker ? `<small>${t('subchat')}</small>` : ''}
+  return `<div class="event" tabindex="-1"><div class="event-top">${tag(s.group)}${s.worker ? `<small>${t('subchat')}</small>` : ''}
     <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${resultText(s.result, t('done'))}</span><span class="mono">${len}</span></div>
     <time>${when(s.start)} → ${end}</time>${s.resume && !s.start ? '<small>' + t('resumedAt', { time: when(s.resume) }) + '</small>' : ''}
     ${!start && s.end ? `<small>${t('endUntimed')}</small>` : ''}
@@ -2315,10 +2311,17 @@ upgrade.addEventListener('close', () => {
 
 $('detail').onclick = (e) => {
   if (handleInteractiveAction(e)) return
-  if ((e.target as HTMLElement).id === 'more') {
+  if (e.target instanceof HTMLButtonElement && e.target.id === 'more') {
+    // A new More button is a different action. Resume reading at the first
+    // appended record, without skipping the new page or adding a tab stop.
+    e.target.blur()
+    const first = limit
     limit += 30
     if (reviewing) review()
     else render()
+    const record = $('detail').querySelectorAll<HTMLElement>('.event')[first]
+    record?.focus({ preventScroll: true })
+    record?.scrollIntoView({ block: 'nearest' })
   }
 }
 function openFilters(open: boolean) {
@@ -2677,6 +2680,13 @@ function rememberLocale(report: LocaleReport) {
   // Shared state is only for the worker. Each frame renders its own Orca locale.
   if (newerLocale(report, latestLocale)) latestLocale = report
 }
+function visibleAction() {
+  const active = document.activeElement
+  if (!active?.matches('#detail button, #detail .event, #tipText button')) return
+  const r = active.getBoundingClientRect()
+  if (active.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)))
+    return active.cloneNode(false) // Keep the action's data attributes, not the translated label.
+}
 function refreshLanguage() {
   const raw = orca.locale
   const locale = resolveLocale(raw)
@@ -2689,19 +2699,21 @@ function refreshLanguage() {
     rememberLocale({ locale, localeAt })
   }
   if (ui.locale === locale) return changed
-  // Capture the old geometry before :lang() changes wrapping. A user browsing
-  // the end with the wheel may still have focus on the close button.
+  // :lang() can reflow the rows before we even update their text.
+  const action = visibleAction()
   const atEnd = [drawer, ...Array.from(tip.querySelectorAll('.pop-list'))].filter(
-    (el) =>
-      el.scrollTop > 0 &&
-      el.scrollHeight - el.clientHeight - el.scrollTop <= 1 &&
-      !(el === drawer ? $('detail') : el).contains(document.activeElement)
+    (el) => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1
   )
   ui = createI18n(locale)
   languageChanged = true
   translateFrame()
   render()
   for (const el of atEnd) el.scrollTop = el.scrollHeight
+  // Preserve the end for wheel users, then give the same visible action
+  // priority. Ordinary clock ticks must not pull a scrolled-away button back.
+  const active = document.activeElement
+  if (action && active && action.isEqualNode(active.cloneNode(false)))
+    active.scrollIntoView({ block: 'nearest' })
   languageChanged = false
   return true
 }
