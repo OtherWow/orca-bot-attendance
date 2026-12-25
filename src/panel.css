@@ -2484,7 +2484,8 @@ button.member.working:hover {
 }
 main.timeline-hidden #overviewBoard:not(.is-collapsed) {
   flex: 1 1 auto;
-  min-height: 0;
+  min-height: 180px;
+  grid-template-rows: minmax(0, 1fr);
   align-items: stretch;
 }
 .ov-col {
@@ -2667,6 +2668,12 @@ main.timeline-hidden .ov-list {
   color: var(--soft);
   white-space: nowrap;
 }
+main:not(.timeline-hidden) #board {
+  min-height: 204px;
+}
+main:not(.timeline-hidden) .viewport {
+  min-height: 96px;
+}
 main:not(.timeline-hidden) #tools .range {
   order: 1;
   margin-left: auto;
@@ -2702,7 +2709,13 @@ main.timeline-hidden .explain {
     order: 1;
     margin-left: auto;
   }
-  main:not(.timeline-hidden) #tools .range {
+  main:not(.timeline-hidden) #board {
+  min-height: 204px;
+}
+main:not(.timeline-hidden) .viewport {
+  min-height: 96px;
+}
+main:not(.timeline-hidden) #tools .range {
     order: 2;
     margin-left: 0;
   }
@@ -2718,20 +2731,27 @@ main.timeline-hidden .explain {
     scrollbar-color: var(--edge) transparent;
   }
   main.timeline-hidden #overviewBoard:not(.is-collapsed) {
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+    min-height: 360px;
     max-height: none;
-    align-content: start;
+    overflow: hidden;
+    align-items: stretch;
   }
   .ov-col {
     flex: none;
+    min-height: 0;
   }
   .ov-list {
     max-height: 156px;
     padding: 6px;
     gap: 5px;
+    overflow-y: auto;
   }
   main.timeline-hidden .ov-list {
+    flex: 1 1 auto;
+    min-height: 0;
     max-height: none;
-    overflow-y: visible;
+    overflow-y: auto;
   }
   .ov-empty {
     padding: 10px 6px;

@@ -180,13 +180,14 @@ function jumpAttrsForReply(r: UnreadReply) {
   if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}" ${dismissAttrs}`
   return `data-jump-kind="chat" data-jump-bot="${esc(r.bot)}" data-jump-chat="${esc(r.sid)}" ${dismissAttrs}`
 }
-function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
-  const groupTag = n.group && n.group !== '?' ? tag(n.group) : ''
+function needRowMeta(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
   const waited = mode === 'history' ? duration(Math.max(0, (n.end || now) - n.start)) : waitAge(now - n.start)
-  const meta =
-    mode === 'history'
-      ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : '等待中') + ' · ' + waited
-      : '已等 ' + waited + ' · 始于 ' + tipClock(n.start)
+  return mode === 'history'
+    ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : '等待中') + ' · ' + waited
+    : '已等 ' + waited + ' · 始于 ' + tipClock(n.start)
+}
+function needRowStructHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored', metaHtml = '') {
+  const groupTag = n.group && n.group !== '?' ? tag(n.group) : ''
   const num = n.number > 0 ? `<span class="pop-num mono">#${n.number}</span>` : ''
   const statusChip = mode === 'history' ? '<span class="pop-status done">已处理</span>' : ''
   const titleHtml = n.title ? `<div class="pop-item-title" title="${esc(n.title)}">${esc(n.title)}</div>` : ''
@@ -194,20 +195,69 @@ function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
     mode === 'ignored'
       ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">恢复</button>`
       : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">忽略</button>`
-  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
+  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
 }
-function unreadRowHtml(r: UnreadReply) {
+function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
+  return needRowStructHtml(n, mode, esc(needRowMeta(n, mode)))
+}
+function unreadRowMeta(r: UnreadReply) {
+  return '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
+}
+function unreadRowStructHtml(r: UnreadReply, metaHtml = '') {
   const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
   const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
-  const meta = '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
-  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
+  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
 }
-function patchOverviewList(id: 'ovWorkingList' | 'ovNeedsList' | 'ovUnreadList', html: string) {
+function unreadRowHtml(r: UnreadReply) {
+  return unreadRowStructHtml(r, esc(unreadRowMeta(r)))
+}
+type OverviewItem = { key: string; structHtml: string; meta: string }
+let previousWorkingOrder: string[] = []
+function patchOverviewRows(
+  id: 'ovWorkingList' | 'ovNeedsList' | 'ovUnreadList',
+  items: OverviewItem[],
+  emptyText: string
+) {
   const list = $(id)
-  if (list.innerHTML === html) return
-  const prevScroll = list.scrollTop
-  list.innerHTML = html
-  if (prevScroll > 0) list.scrollTop = prevScroll
+  if (!items.length) {
+    const first = list.firstElementChild as HTMLElement | null
+    if (list.childElementCount === 1 && first?.classList.contains('ov-empty')) {
+      if (first.textContent !== emptyText) first.textContent = emptyText
+      return
+    }
+    const emptyEl = document.createElement('div')
+    emptyEl.className = 'ov-empty'
+    emptyEl.textContent = emptyText
+    list.replaceChildren(emptyEl)
+    return
+  }
+  const existing = new Map<string, HTMLElement>()
+  const wanted = new Set(items.map((item) => item.key))
+  for (const child of Array.from(list.children) as HTMLElement[]) {
+    const key = child.dataset.ovKey
+    if (key && wanted.has(key) && !existing.has(key)) existing.set(key, child)
+    else child.remove()
+  }
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    let node = existing.get(item.key)
+    if (node && node.dataset.ovStruct === item.structHtml) {
+      const metaEl = node.querySelector<HTMLElement>('.pop-meta')
+      if (metaEl && metaEl.textContent !== item.meta) metaEl.textContent = item.meta
+    } else {
+      const tpl = document.createElement('template')
+      tpl.innerHTML = item.structHtml
+      const fresh = tpl.content.firstElementChild as HTMLElement
+      fresh.dataset.ovKey = item.key
+      fresh.dataset.ovStruct = item.structHtml
+      const metaEl = fresh.querySelector<HTMLElement>('.pop-meta')
+      if (metaEl) metaEl.textContent = item.meta
+      if (node) node.replaceWith(fresh)
+      node = fresh
+    }
+    const cur = list.children[i]
+    if (cur !== node) list.insertBefore(node, cur ?? null)
+  }
 }
 function renderOverviewBoard(
   items: Row[],
@@ -231,41 +281,50 @@ function renderOverviewBoard(
         b.elapsed - a.elapsed ||
         a.bot.name.localeCompare(b.bot.name, 'zh-CN')
     )
-  const workingHtmlRows = workingRows
-    .map((r) => {
-      const remoteHost =
-        r.bot.host !== 'local'
-          ? `<span class="ov-host" title="${esc(displayHost(r.bot.host))}">${esc(displayHost(r.bot.host))}</span>`
-          : ''
-      const concurBadge =
-        r.active.length > 1 ? `<span class="ov-concur mono">×${r.active.length}</span>` : ''
-      const activeGroups = [...new Set(r.active.map((s) => s.group).filter((g) => g && g !== '?'))]
-      const groupBadge = activeGroups.length
-        ? tag(activeGroups[0]) +
-          (activeGroups.length > 1 ? `<span class="ov-host">+${activeGroups.length - 1}</span>` : '')
+  const workingListEl = $('ovWorkingList')
+  const holdingWorking =
+    workingListEl.matches(':hover') ||
+    workingListEl.contains(document.activeElement) ||
+    workingListEl.scrollTop > 0
+  if (holdingWorking && previousWorkingOrder.length) {
+    const prior = new Map(previousWorkingOrder.map((id, i) => [id, i]))
+    workingRows.sort((a, b) => (prior.get(a.bot.id) ?? Infinity) - (prior.get(b.bot.id) ?? Infinity))
+  }
+  previousWorkingOrder = workingRows.map((r) => r.bot.id)
+  const workingItems: OverviewItem[] = workingRows.map((r) => {
+    const remoteHost =
+      r.bot.host !== 'local'
+        ? `<span class="ov-host" title="${esc(displayHost(r.bot.host))}">${esc(displayHost(r.bot.host))}</span>`
         : ''
-      const metaParts: string[] = []
-      if (r.timed.length) metaParts.push('已进行 ' + duration(r.elapsed))
-      else if (r.unclocked.length) metaParts.push('进行中 · 起点待核实')
-      if (r.today > 0) metaParts.push('今日 ' + duration(r.today))
-      if (!activeGroups.length && r.active.every((s) => !s.group)) metaParts.push('单独会话')
-      const jumpBtn =
-        r.bot.host === 'local'
-          ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">跳转</button>`
-          : ''
-      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${esc(r.bot.name)}</button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta">${esc(metaParts.join(' · ') || '进行中')}</div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`
-    })
-    .join('')
+    const concurBadge =
+      r.active.length > 1 ? `<span class="ov-concur mono">×${r.active.length}</span>` : ''
+    const activeGroups = [...new Set(r.active.map((s) => s.group).filter((g) => g && g !== '?'))]
+    const groupBadge = activeGroups.length
+      ? tag(activeGroups[0]) +
+        (activeGroups.length > 1 ? `<span class="ov-host">+${activeGroups.length - 1}</span>` : '')
+      : ''
+    const metaParts: string[] = []
+    if (r.timed.length) metaParts.push('已进行 ' + duration(r.elapsed))
+    else if (r.unclocked.length) metaParts.push('进行中 · 起点待核实')
+    if (r.today > 0) metaParts.push('今日 ' + duration(r.today))
+    if (!activeGroups.length && r.active.every((s) => !s.group)) metaParts.push('单独会话')
+    const jumpBtn =
+      r.bot.host === 'local'
+        ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">跳转</button>`
+        : ''
+    return {
+      key: 'w:' + r.bot.id,
+      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${esc(r.bot.name)}</button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
+      meta: metaParts.join(' · ') || '进行中'
+    }
+  })
   const workingEmpty =
     !book.at && !failed
       ? '正在同步 Bot 状态…'
       : summary.uncertain
         ? '暂未确认进行中的 Bot'
         : '当前没有进行中的 Bot'
-  patchOverviewList(
-    'ovWorkingList',
-    workingHtmlRows || '<div class="ov-empty">' + workingEmpty + '</div>'
-  )
+  patchOverviewRows('ovWorkingList', workingItems, workingEmpty)
 
   const activeNeedList = localScope
     ? currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
@@ -282,11 +341,14 @@ function renderOverviewBoard(
     : ignoredCount > 0
       ? '当前无未忽略的等待事项'
       : '当前没有待你确认的事项'
-  patchOverviewList(
+  patchOverviewRows(
     'ovNeedsList',
-    activeNeedList.length
-      ? activeNeedList.map((n) => needRowHtml(n, 'active')).join('')
-      : '<div class="ov-empty">' + needsEmpty + '</div>'
+    activeNeedList.map((n) => ({
+      key: 'n:' + n.uid,
+      structHtml: needRowStructHtml(n, 'active'),
+      meta: needRowMeta(n, 'active')
+    })),
+    needsEmpty
   )
 
   const unreadList = localScope ? currentUnreadReplies : []
@@ -297,11 +359,14 @@ function renderOverviewBoard(
   const unreadActionEl = $('ovUnreadAction')
   if (unreadActionEl.innerHTML !== unreadAllBtn) unreadActionEl.innerHTML = unreadAllBtn
   const unreadEmpty = !localScope ? '仅展示本机未读答复' : '暂无已答复待看会话'
-  patchOverviewList(
+  patchOverviewRows(
     'ovUnreadList',
-    unreadList.length
-      ? unreadList.map((r) => unreadRowHtml(r)).join('')
-      : '<div class="ov-empty">' + unreadEmpty + '</div>'
+    unreadList.map((r) => ({
+      key: 'u:' + r.key,
+      structHtml: unreadRowStructHtml(r),
+      meta: unreadRowMeta(r)
+    })),
+    unreadEmpty
   )
 }
 function renderNeedsDrawer() {
@@ -703,11 +768,10 @@ function render() {
   }
   if (tipCloseTimer === 0) {
     if (interactiveMode === 'needs-pill') {
-      if (!showOverviewBoard && (currentActiveNeeds.length || currentIgnoredActiveNeeds.length))
-        showNeedsPillTip(pinned, true)
+      if (!showOverviewBoard) showNeedsPillTip(pinned, true)
       else dismiss()
     } else if (interactiveMode === 'unread-pill') {
-      if (!showOverviewBoard && currentUnreadReplies.length) showUnreadPillTip(pinned, true)
+      if (!showOverviewBoard) showUnreadPillTip(pinned, true)
       else dismiss()
     } else if (interactiveMode === 'needs-seg') {
       const btn = showTimeline
@@ -1246,15 +1310,21 @@ function showNeedsPillTip(pin = false, fromTick = false) {
   interactiveMode = 'needs-pill'
   pinned = pin
   allParts.hidden = true
-  const active = currentActiveNeeds
-    .slice()
-    .sort((a, b) => a.start - b.start || a.number - b.number)
-  const ignoredCount = currentIgnoredActiveNeeds.length
+  const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
+  const active = localScope
+    ? currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
+    : []
+  const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
   const rows = active.slice(0, 8).map((n) => needRowHtml(n, 'active')).join('')
   const moreNote = active.length > 8 ? `<div class="pop-sub">其余 ${active.length - 8} 条请打开完整抽屉查看</div>` : ''
+  const emptyCopy = !localScope
+    ? '仅统计本机确认事项'
+    : ignoredCount > 0
+      ? '当前无未忽略的等待事项'
+      : '当前没有待你确认的事项'
   const html = `
     <div class="pop-head"><strong>等我确认 · 当前 ${active.length} 条</strong><span class="pop-num">${ignoredCount ? '已忽略 ' + ignoredCount : ''}</span></div>
-    <div class="pop-list">${rows || '<div class="pop-sub">当前无未忽略的等待事项</div>'}</div>
+    <div class="pop-list">${rows || '<div class="pop-sub">' + emptyCopy + '</div>'}</div>
     ${moreNote}
     <div class="pop-foot"><span>忽略后立即从时间轨移除</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '查看详情 ›'}</button></div>`
   setInteractiveHtml(html, fromTick, $('needsPill').getBoundingClientRect())

@@ -1373,6 +1373,231 @@ try {
   await page.keyboard.press('Escape')
   assert.ok(await page.isHidden('#tip'))
   console.log('PASS anchored 3-column overview board, zero jump, native pills, collapsible timeline, escaping, delegation, persistence and responsive layout')
+
+  // Regression 1: Narrow & boundary scroll (390px, 719px, 720px) with 13 items per column using real mouse wheel
+  const denseBots = Array.from({ length: 13 }, (_, i) =>
+    bot('local', 'Dense Bot ' + String(i + 1).padStart(2, '0'))
+  )
+  const denseBook = {
+    ...withSignals,
+    bots: denseBots,
+    groups: [
+      {
+        id: 'home',
+        name: '本机组',
+        host: 'local',
+        workspace: 'folder:00000000-1111-2222-3333-444444444441',
+        members: denseBots.map((b) => b.id),
+        complete: true
+      }
+    ],
+    sessions: denseBots.map((b, i) => ({
+      ...session(b, 'home', 'working', 30 - i),
+      sid: 'dense-s-' + (i + 1)
+    })),
+    needsYou: Array.from({ length: 13 }, (_, i) => ({
+      uid: 'dense-ny-' + (i + 1),
+      number: 400 + i + 1,
+      bot: denseBots[i].id,
+      group: 'home',
+      chatId: 'dense-chat-' + (i + 1),
+      title: '确认项 #' + (i + 1),
+      start: now - (20 - i) * 60_000,
+      end: 0
+    })),
+    unreadReplies: Array.from({ length: 13 }, (_, i) => ({
+      key: denseBots[i].id + '|dense-unread-' + (i + 1),
+      bot: denseBots[i].id,
+      group: '',
+      sid: 'dense-unread-' + (i + 1),
+      title: '未读答复 #' + (i + 1),
+      end: now - (20 - i) * 60_000,
+      ackAt: 0
+    }))
+  }
+  await refreshSnapshot(pack(denseBook))
+  await page.click('#toggleOverviewBar')
+  await page.click('#toggleTimelineBar')
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isHidden('#viewport'))
+  for (const width of [390, 719, 720]) {
+    await page.setViewportSize({ width, height: 800 })
+    await page.evaluate(() => {
+      localStorage.setItem('panel.dismissedReplies', '{}')
+      window.mock.notify({ key: 'panel.dismissedReplies' })
+    })
+    await page.waitForFunction(() => document.querySelectorAll('#ovUnreadList .pop-row').length === 13)
+    for (const listId of ['ovWorkingList', 'ovNeedsList', 'ovUnreadList']) {
+      await page.evaluate((id) => {
+        document.getElementById(id).scrollTop = 0
+      }, listId)
+      const listLoc = page.locator('#' + listId)
+      const metrics = await listLoc.evaluate((el) => ({
+        ch: el.clientHeight,
+        sh: el.scrollHeight,
+        oy: getComputedStyle(el).overflowY
+      }))
+      assert.equal(metrics.oy, 'auto', listId + ' must have overflow-y: auto at ' + width + 'px')
+      assert.ok(metrics.sh > metrics.ch, listId + ' must overflow vertically at ' + width + 'px')
+      const box = await listLoc.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + Math.min(box.height / 2, 40))
+      for (let step = 0; step < 12; step++) {
+        const atBottom = await listLoc.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 2)
+        if (atBottom) break
+        await page.mouse.wheel(0, 260)
+      }
+      const after = await listLoc.evaluate((el) => ({
+        st: el.scrollTop,
+        ch: el.clientHeight,
+        sh: el.scrollHeight
+      }))
+      assert.ok(
+        after.st > 0 && after.st + after.ch >= after.sh - 2,
+        listId + ' failed to wheel-scroll to bottom at ' + width + 'px: ' + JSON.stringify(after)
+      )
+      const lastJump = listLoc.locator('.pop-row').last().locator('[data-jump-kind]')
+      const jumpsBeforeScroll = await page.evaluate(() => window.mock.jumpCalls.length)
+      await lastJump.click()
+      assert.equal(
+        await page.evaluate(() => window.mock.jumpCalls.length),
+        jumpsBeforeScroll + 1,
+        'clicking last item in ' + listId + ' at ' + width + 'px must trigger jump'
+      )
+    }
+  }
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  console.log('PASS regression 1: real mouse wheel scrolls to & clicks 13th item in all 3 columns at 390/719/720px')
+
+  // Regression 2: Live per-second timer refresh preserves exact DOM nodes (===), keyboard focus, and held mouse clicks
+  await page.setViewportSize({ width: 1080, height: 800 })
+  await refreshSnapshot(pack(withSignals))
+  // Focus working Bot name, advance live clock + wait across a real 1s tick, assert exact node identity (===)
+  const workingBotLink = page.locator('#ovWorkingList .ov-bot-link').first()
+  await workingBotLink.focus()
+  const workingMetaBefore = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  await page.evaluate(() => {
+    window.__focusedNode = document.activeElement
+  })
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.waitForTimeout(1250)
+  const workingMetaAfter = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  assert.notEqual(workingMetaAfter, workingMetaBefore, 'live tick must update working elapsed meta in place')
+  assert.equal(
+    await page.evaluate(() => document.activeElement === window.__focusedNode),
+    true,
+    'focus on working Bot name must survive live 1s refresh with exact DOM node identity'
+  )
+  // Focus buttons in needs & unread columns across a minute rollover so waitAge changes in place (staying within LOCAL_TTL)
+  for (const [idx, selector] of ['#ovNeedsList [data-ignore-need]', '#ovUnreadList [data-dismiss-reply]'].entries()) {
+    const btn = page.locator(selector).first()
+    await btn.focus()
+    const metaSel = idx === 0 ? '#ovNeedsList .pop-meta' : '#ovUnreadList .pop-meta'
+    const metaBefore = await page.locator(metaSel).first().innerText()
+    await page.evaluate(() => {
+      window.__focusedNode = document.activeElement
+    })
+    await page.clock.setFixedTime(new Date(now + (idx === 0 ? 62_000 : 65_000)))
+    await page.waitForTimeout(1250)
+    const metaAfter = await page.locator(metaSel).first().innerText()
+    if (idx === 0) assert.notEqual(metaAfter, metaBefore, 'waitAge meta must update in place on minute rollover')
+    assert.equal(
+      await page.evaluate(() => document.activeElement === window.__focusedNode),
+      true,
+      'focus on ' + selector + ' must survive live timer refresh with exact DOM node identity'
+    )
+  }
+  // Hold mouse down on a working 「跳转」 button across a live 1s tick, then release -> click must fire!
+  await page.clock.setFixedTime(new Date(now + 68_000))
+  const workingJump = page.locator('#ovWorkingList [data-jump-kind="bot"]').first()
+  const jumpBox = await workingJump.boundingBox()
+  const jumpsBeforeHold = await page.evaluate(() => window.mock.jumpCalls.length)
+  const holdMetaBefore = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  await page.mouse.move(jumpBox.x + jumpBox.width / 2, jumpBox.y + jumpBox.height / 2)
+  await page.mouse.down()
+  await page.clock.setFixedTime(new Date(now + 71_000))
+  await page.waitForTimeout(1250)
+  const holdMetaAfter = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  assert.notEqual(holdMetaAfter, holdMetaBefore, 'tick must fire while mouse is held down')
+  await page.mouse.up()
+  assert.equal(
+    await page.evaluate(() => window.mock.jumpCalls.length),
+    jumpsBeforeHold + 1,
+    'holding mouse down across 1s tick and releasing must still fire jump click'
+  )
+  await page.clock.setFixedTime(new Date(now))
+  console.log('PASS regression 2: live timer ticks preserve DOM node identity (===), keyboard focus and held mouse clicks')
+
+  // Regression 3: Short viewport (390x600) with 自定义 + 三栏总览 + 时间轴 ALL expanded keeps timeline usable & footer unclipped
+  await page.setViewportSize({ width: 390, height: 600 })
+  await page.click('#toggleTimelineBar')
+  await page.click('#filter')
+  assert.ok(await page.isVisible('#filters'))
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#viewport'))
+  const shortMetrics = await page.evaluate(() => {
+    const vp = document.getElementById('viewport').getBoundingClientRect()
+    const scale = document.querySelector('#chart .scale').getBoundingClientRect()
+    const firstRow = document.querySelector('#chart .track:not(.scale)').getBoundingClientRect()
+    return {
+      vpHeight: vp.height,
+      scaleHeight: scale.height,
+      rowHeight: firstRow.height,
+      docScrollHeight: document.documentElement.scrollHeight
+    }
+  })
+  assert.ok(
+    shortMetrics.vpHeight >= shortMetrics.scaleHeight + shortMetrics.rowHeight,
+    'timeline viewport must fit axis + at least 1 row at 390x600: ' + JSON.stringify(shortMetrics)
+  )
+  assert.ok(shortMetrics.docScrollHeight > 600, 'outer page must scroll vertically at 390x600 when all sections are expanded')
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+  const footerBox = await page.evaluate(() => {
+    const f = document.querySelector('footer').getBoundingClientRect()
+    const b = document.getElementById('board').getBoundingClientRect()
+    return { top: f.top, bottom: f.bottom, height: f.height, boardBottom: b.bottom }
+  })
+  assert.ok(footerBox.height >= 24 && footerBox.top >= 0 && footerBox.bottom <= 601, 'footer must be visible after outer scroll: ' + JSON.stringify(footerBox))
+  assert.ok(footerBox.bottom <= footerBox.boardBottom + 1, 'footer must not be clipped by #board')
+  await page.evaluate(() => window.scrollTo(0, 0))
+  await page.click('#filter')
+  console.log('PASS regression 3: 390x600 with filters + overview + timeline keeps timeline >= axis+1 row and footer unclipped via outer scroll')
+
+  // Regression 4: Pinned zero-count empty popovers stay open across refreshes & live ticks
+  await page.setViewportSize({ width: 1080, height: 800 })
+  await page.click('#toggleOverviewBar')
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  const emptySignals = { ...book, needsYou: [], unreadReplies: [] }
+  await refreshSnapshot(pack(emptySignals))
+  assert.equal(await page.innerText('#needsPill'), '等我确认 0')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  // Pin zero-count needsPill open, trigger background update refresh + live 1s tick -> stays open!
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive.pinned').waitFor()
+  assert.match(await page.locator('#tip').innerText(), /当前没有待你确认的事项/)
+  await page.evaluate(() => window.mock.update())
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.waitForTimeout(1250)
+  assert.ok(await page.isVisible('#tip.interactive.pinned'), 'pinned 0-count needs popover must stay open across refresh & tick')
+  assert.match(await page.locator('#tip').innerText(), /当前没有待你确认的事项/)
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tip'))
+  // Pin zero-count unreadPill open, trigger background update refresh + live 1s tick -> stays open, closes on outside click!
+  await page.click('#unreadPill')
+  await page.locator('#tip.interactive.pinned').waitFor()
+  assert.match(await page.locator('#tip').innerText(), /暂无已答复待看会话/)
+  await page.evaluate(() => window.mock.update())
+  await page.clock.setFixedTime(new Date(now + 4000))
+  await page.waitForTimeout(1250)
+  assert.ok(await page.isVisible('#tip.interactive.pinned'), 'pinned 0-count unread popover must stay open across refresh & tick')
+  assert.match(await page.locator('#tip').innerText(), /暂无已答复待看会话/)
+  await page.click('#heading')
+  assert.ok(await page.isHidden('#tip'))
+  await page.clock.setFixedTime(new Date(now))
+  console.log('PASS regression 4: pinned 0-count empty popovers stay open across refresh & live ticks and dismiss cleanly')
+
   assert.deepEqual(errors, [])
   console.log(
     'PASS filter persistence, startup races, synchronization, host/group, reset, IME and storage errors'
