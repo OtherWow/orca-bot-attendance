@@ -6,7 +6,9 @@ import {
   describe,
   empty,
   GAP,
+  HOUR,
   ignoredActiveNeeds,
+  midnightBJ,
   needDuration,
   observe,
   scopedNeeds,
@@ -22,7 +24,7 @@ import { computeUnreadReplies } from './native.ts'
 import { layoutNeeds } from './timeline.ts'
 import { restore, start, fromEvent } from './worker.ts'
 
-const t = new Date(2026, 11, 10, 12).getTime()
+const t = Date.parse('2026-12-10T12:00:00+08:00')
 const testId = (n: number) => ['00000000', '1111', '2222', '3333', '44444444444' + n].join('-')
 const sid = 'bot-group-member-' + testId(4)
 const other = 'bot-group-member-' + testId(5)
@@ -117,9 +119,9 @@ test('simultaneous direct and two groups union only within selected scope', () =
   assert.equal(row(b, t + 10, a.group).elsewhere.length, 2)
   assert.equal(row(b, t + 10, a.group).state, 'idle')
 })
-test('midnight clips at local day and merges intersections', () => {
+test('midnight clips at the UTC+8 day and merges intersections', () => {
   const b = run(),
-    day = new Date(t).setHours(0, 0, 0, 0)
+    day = midnightBJ(t)
   b.history = [span(day - 100, day + 30), span(day + 20, day + 40)]
   assert.equal(row(b, t).today, 40)
   assert.equal(total(b.history, day - 10, day + 5), 15)
@@ -263,7 +265,6 @@ import {
   dateBJ,
   clock
 } from './timeline.ts'
-import { midnightBJ, HOUR } from './model.ts'
 
 test('Beijing day and rolling time windows clip bars across midnight, without resetting sessions', () => {
   const edge = Date.UTC(2026, 11, 15, 16)

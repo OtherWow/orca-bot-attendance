@@ -280,6 +280,19 @@ dialog {
 dialog::backdrop {
   background: #0007;
 }
+dialog[aria-labelledby='drawer-title'] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 45px;
+}
+#drawerStatus:not(:empty) {
+  position: sticky;
+  top: 45px;
+  z-index: 1;
+  padding: 8px 16px;
+  background: var(--lift);
+  overflow-wrap: anywhere;
+}
 .detail-head {
   height: 45px;
   justify-content: space-between;
@@ -291,9 +304,13 @@ dialog::backdrop {
 }
 .detail-head strong {
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 #close,
 #dismissUpgrade {
+  flex: none;
   width: 28px;
   height: 28px;
   border: 1px solid var(--edge);
@@ -301,17 +318,21 @@ dialog::backdrop {
 }
 #detail {
   padding: 16px;
+  overflow-wrap: anywhere;
 }
 #detail > p.sub {
   white-space: normal;
-  overflow-wrap: anywhere;
 }
 .summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 12px;
+}
+.summary .identity {
+  flex-basis: 100%;
 }
 .summary .name {
   font-size: 16px;
@@ -353,6 +374,7 @@ h3 {
   border-top: 1px solid var(--rule);
 }
 .event-top {
+  flex-wrap: wrap;
   gap: 6px;
   justify-content: space-between;
   margin-bottom: 6px;

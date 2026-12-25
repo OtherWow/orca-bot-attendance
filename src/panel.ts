@@ -124,6 +124,39 @@ let currentActiveNeeds: NeedRecord[] = []
 let currentIgnoredActiveNeeds: NeedRecord[] = []
 let currentUnreadReplies: UnreadReply[] = []
 let byNeedKey = new Map<string, NeedSegment>()
+// Keep controls and scroll containers mounted when a clock or translation changes.
+// A changed action (including its data attributes) must never inherit a keypress.
+function syncChildren(parent: Node, next: Node) {
+  const children = Array.from(next.childNodes)
+  while (parent.childNodes.length > children.length) parent.lastChild!.remove()
+  children.forEach((node, i) => {
+    const old = parent.childNodes[i]
+    if (!old) parent.appendChild(node)
+    else if (!old.isEqualNode(node)) {
+      if (old.nodeType === Node.TEXT_NODE && node.nodeType === Node.TEXT_NODE) old.nodeValue = node.nodeValue
+      else if (old.cloneNode(false).isEqualNode(node.cloneNode(false))) syncChildren(old, node)
+      else old.replaceWith(node)
+    }
+  })
+}
+function updateActions(box: HTMLElement, html: string) {
+  if (box.innerHTML === html) return
+  const next = document.createElement('template')
+  next.innerHTML = html
+  const active = box.querySelector<HTMLButtonElement>('button:focus')
+  const rect = languageChanged && active?.getBoundingClientRect()
+  const inView =
+    rect && active?.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+  syncChildren(box, next.content)
+  if (!active) return
+  let button: HTMLButtonElement | undefined = active
+  if (!active.isConnected) {
+    const attrs = active.cloneNode(false)
+    button = Array.from(box.querySelectorAll('button')).find((b) => b.cloneNode(false).isEqualNode(attrs))
+    button?.focus({ preventScroll: true })
+  }
+  if (inView) button?.scrollIntoView({ block: 'nearest' })
+}
 function review() {
   const entries = partialRecords.slice(0, limit)
   const left = partialRecords.length - entries.length
@@ -143,11 +176,12 @@ function review() {
       )
       .join('') +
     (left > 0 ? '<button id="more">' + t('more', { records: recordsText(left) }) + '</button>' : '')
-  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+  updateActions($('detail'), html)
 }
 function openDrawer(title: string) {
   clearProbe()
-  $('drawer-title').textContent = title
+  $('toast').hidden = true
+  $('drawer-title').title = $('drawer-title').textContent = title
   drawer.showModal()
   drawer.scrollTop = 0
 }
@@ -175,8 +209,9 @@ function waitAge(ms: number) {
 }
 function jumpAttrsForNeed(n: NeedRecord) {
   const g = n.group && n.group !== '?' ? book.groups.find((x) => x.id === n.group) : undefined
-  if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}"`
-  return `data-jump-kind="chat" data-jump-bot="${esc(n.bot)}" data-jump-chat="${esc(n.chatId)}"`
+  const id = `data-need="${esc(n.uid)}"`
+  if (g?.workspace) return `${id} data-jump-kind="group" data-jump-group="${esc(g.id)}"`
+  return `${id} data-jump-kind="chat" data-jump-bot="${esc(n.bot)}" data-jump-chat="${esc(n.chatId)}"`
 }
 function jumpAttrsForReply(r: UnreadReply) {
   const g = r.group && r.group !== '?' ? book.groups.find((x) => x.id === r.group) : undefined
@@ -233,7 +268,7 @@ function renderNeedsDrawer() {
             .join('')}</div>`
         : ''
     }`
-  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+  updateActions($('detail'), html)
 }
 function openNeedsDrawer() {
   dismiss()
@@ -316,7 +351,7 @@ function detail(r: Row) {
     r.bot.host === 'local'
       ? `<button type="button" class="jump-bot-btn" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">${t('openWindow')} ↗</button>`
       : ''
-  $('detail').innerHTML = `
+  const html = `
     <div class="summary">${identity(r)}${status(r)}${jumpBtn}</div>
     <div class="caps"><small>${t('groups')}</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? t('noGroups') : t('membersMissing')) + '</small>'}</div>
     <div class="stats"><div><small>${t('todayTime')}</small><time>${duration(r.today)}</time></div><div><small>${t('working')}</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
@@ -326,6 +361,7 @@ function detail(r: Row) {
     <h3>${t('history')} <small>· ${t('lastMonth')}</small></h3>
     ${records.slice(0, limit).map(event).join('') || `<div class="empty">${t('noHistory')}</div>`}
     ${remaining > 0 ? '<button id="more">' + t('more', { records: recordsText(remaining) }) + '</button>' : ''}`
+  updateActions($('detail'), html)
 }
 type FilterPreference = { search: string; group: string; host: string; state: string; sort: string }
 const filterPreference = 'panel.filters'
@@ -1061,13 +1097,7 @@ function placePopover(rect: DOMRect) {
   tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, top)) + 'px'
 }
 function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
-  const box = $('tipText')
-  if (box.innerHTML !== html) {
-    const prevScroll = box.querySelector('.pop-list')?.scrollTop ?? 0
-    box.innerHTML = html
-    const nextList = box.querySelector('.pop-list')
-    if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll
-  }
+  updateActions($('tipText'), html)
   tip.classList.add('interactive')
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
@@ -1312,8 +1342,7 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
       return
     }
   }
-  const html = memberCard(row)
-  if ($('tipText').innerHTML !== html) $('tipText').innerHTML = html
+  updateActions($('tipText'), memberCard(row))
   tip.hidden = false
   if (fromTick) return
   const rect = button.getBoundingClientRect()
@@ -2074,6 +2103,7 @@ function showMember(e: MouseEvent) {
 chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
+  $('drawerStatus').textContent = ''
   reviewedCluster = undefined
   const refreshReview = reviewing || viewingNeeds
   reviewing = false
@@ -2362,10 +2392,14 @@ let hide: number
 let lastToast: Key | undefined
 function toast(key: Key) {
   lastToast = key
-  $('toast').textContent = t(key)
-  $('toast').hidden = false
+  const target = drawer.open ? $('drawerStatus') : $('toast')
+  target.textContent = t(key)
+  target.hidden = false
   clearTimeout(hide)
-  hide = window.setTimeout(() => ($('toast').hidden = true), 3000)
+  hide = window.setTimeout(() => {
+    target.textContent = ''
+    $('toast').hidden = true
+  }, 3000)
 }
 const MAX_SNAPSHOT_BYTES = 2_000_000
 async function unpack(value: unknown): Promise<Book> {
@@ -2552,7 +2586,8 @@ function translateFrame() {
   $('zoom').textContent = formatZoom(zoom)
   if (lastToast && !$('toast').hidden) $('toast').textContent = t(lastToast)
   if (drawer.open) {
-    $('drawer-title').textContent = reviewedCluster
+    if (lastToast && $('drawerStatus').textContent) $('drawerStatus').textContent = t(lastToast)
+    $('drawer-title').title = $('drawer-title').textContent = reviewedCluster
       ? reviewedCluster.name + ' · ' + t('merged')
       : t(viewingNeeds ? 'needs' : reviewing ? 'incomplete' : 'details')
     if (reviewedCluster) renderCluster(reviewedCluster)

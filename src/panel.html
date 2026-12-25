@@ -40,7 +40,11 @@
 <div id="probe" aria-hidden="true" hidden><time></time></div>
 <div id="tip" hidden><div id="tipText" role="tooltip"></div><button id="allParts" hidden></button><div id="tipResize" aria-hidden="true" data-title="resize"></div></div>
 <div id="toast" role="status" hidden></div>
-<dialog aria-labelledby="drawer-title"><div class="line detail-head"><strong id="drawer-title"></strong><button id="close" data-aria-label="closeDetails"><i data-i="close"></i></button></div><div id="detail"></div></dialog>
+<dialog aria-labelledby="drawer-title">
+ <div class="line detail-head"><strong id="drawer-title"></strong><button id="close" data-aria-label="closeDetails"><i data-i="close"></i></button></div>
+ <div id="drawerStatus" role="status" aria-live="polite" aria-atomic="true"></div>
+ <div id="detail"></div>
+</dialog>
 <dialog id="upgrade" aria-labelledby="upgradeTitle">
  <div class="line detail-head"><strong id="upgradeTitle" data-t="updateTitle"></strong><button id="dismissUpgrade" data-aria-label="closeUpdate"><i data-i="close"></i></button></div>
  <section>

@@ -64,7 +64,7 @@ const errors = [],
 const url = 'https://attendance.invalid/panel.html'
 const pathFor = (locale, theme, width, view) =>
   '.dev/layout-' + [locale, theme, width, view].join('-') + '.png'
-try {
+async function createView() {
   // Use a different browser language and time zone from every requested UI.
   const page = await browser.newPage({ locale: 'fr-FR', timezoneId: 'America/Los_Angeles' })
   page.setDefaultTimeout(4000)
@@ -114,9 +114,12 @@ try {
         async request(name, opts) {
           if (name === 'attendance.snapshot') {
             state.reports.push(opts.locale)
-            return payload
+            return state.payload ?? payload
           }
-          if (name === 'attendance.jump') return { ok: false, reason: 'permission' }
+          if (name === 'attendance.jump') {
+            state.jump = opts
+            return { ok: false, reason: 'permission' }
+          }
           if (name === 'attendance.release')
             return {
               stage: 'installing',
@@ -133,8 +136,12 @@ try {
       }
     }
   }, payload)
-  const change = async (locale, theme = 'dark') => {
-    await page.evaluate(
+  return page
+}
+try {
+  const page = await createView()
+  const change = async (locale, theme = 'dark', view = page) => {
+    await view.evaluate(
       ({ locale, theme }) => {
         document.documentElement.classList.toggle('light', theme === 'light')
         window.mock.locale = locale
@@ -142,7 +149,7 @@ try {
       },
       { locale, theme }
     )
-    await page.evaluate(
+    await view.evaluate(
       () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
     )
   }
@@ -152,7 +159,8 @@ try {
         selectors.flatMap((s) =>
           [...document.querySelectorAll(s)].flatMap((el) => {
             const b = el.getBoundingClientRect()
-            if (!b.width) return []
+            if (!b.width && !el.getClientRects().length) return []
+            if (!b.width) return [s + ' zero width']
             return el.scrollWidth > el.clientWidth + 1 || b.left < -1 || b.right > innerWidth + 1
               ? [s + ' ' + el.scrollWidth + '/' + el.clientWidth]
               : []
@@ -322,11 +330,231 @@ try {
   await page.locator('.tip-note').waitFor()
   await change('zh-Hans')
   assert.match(await text('.tip-note'), /模型重试 2 次/)
+  // Simulate Orca delivering the same locale to two independent, mounted frames.
+  const side = await createView()
+  await side.setViewportSize({ width: 320, height: 700 })
+  await side.goto(url)
+  await side.locator('button.member').first().waitFor()
+  await side.click('#nyRowBtn')
+  await page.locator('button.member[data-bot="local/a"]').press('Enter')
+  const views = [side, page]
+  for (const [locale, dict] of Object.entries(dictionaries)) {
+    await Promise.all(views.map((view) => change(locale, 'light', view)))
+    for (const view of views) {
+      assert.equal(await view.title(), dict.title)
+      assert.equal(await view.textContent('#refresh'), dict.refresh)
+      assert.equal(await view.evaluate(() => window.mock.reports.at(-1)), locale)
+      assert.equal(await view.textContent('#drawer-title'), view === side ? dict.needs : dict.details)
+    }
+  }
+  await Promise.all(views.map((view) => view.click('#close')))
+  await checkDrawers(side, (locale, theme) => change(locale, theme, side))
   assert.deepEqual(errors, [])
   assert.deepEqual([...overflow], [])
   console.log(
-    'PASS three locales, two themes, nine widths, state, data, warnings, updates, late locale and reopen'
+    'PASS three locales, two themes, nine widths, state, data, warnings, updates, reopen, dual views, drawer layout, scrolling, focus and actions'
   )
 } finally {
   await browser.close()
+}
+
+async function checkDrawers(page, change) {
+  const longName = 'A'.repeat(56)
+  const history = Array.from({ length: 35 }, (_, i) => {
+    const end = start - 60000 * (i + 2)
+    return { ...data.history[0], sid: 'h' + i, start: end - 55000, end, until: end, gaps: [] }
+  })
+  const needsYou = Array.from({ length: 5 }, (_, i) => ({
+    ...data.needsYou[0],
+    uid: 'n' + i,
+    number: i + 1,
+    chatId: 'chat' + i,
+    start: start + i * 1000
+  }))
+  const load = async (sessions) => {
+    const next = { ...data, history, needsYou, sessions, bots: [{ ...data.bots[0], name: longName }] }
+    await page.evaluate(
+      (p) => {
+        window.mock.payload = p
+      },
+      deflateRawSync(JSON.stringify(next)).toString('base64')
+    )
+    await page.click('#refresh')
+    await page.locator('#refresh:enabled').waitFor()
+  }
+  const dialog = page.locator('dialog[open]')
+  const member = page.locator('button.member[data-bot="local/a"]')
+  const scroll = () => dialog.evaluate((d) => d.scrollTop)
+  const tick = async (selector, seconds) => {
+    const text = await page.textContent(selector)
+    await page.clock.setFixedTime(new Date(now + seconds * 1000))
+    await page.waitForFunction(
+      ([s, before]) => {
+        const el = document.querySelector(s)
+        return el && el.textContent !== before
+      },
+      [selector, text]
+    )
+  }
+  const focused = async (selector) =>
+    assert.ok(await page.locator(selector).evaluate((el) => el === document.activeElement), selector)
+  const reachable = (selector) =>
+    page.waitForFunction((s) => {
+      const el = document.querySelector(s)
+      if (!el) return false
+      const r = el.getBoundingClientRect()
+      return (
+        r.width > 0 &&
+        r.height > 0 &&
+        r.top >= 0 &&
+        r.bottom <= innerHeight &&
+        el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+      )
+    }, selector)
+  const wheelTo = async (selector) => {
+    // Playwright's click auto-scrolls even overflow:hidden. Check real wheel input first.
+    await page.mouse.move(140, 420)
+    await page.mouse.wheel(0, 10000)
+    await reachable(selector)
+    assert.ok((await scroll()) > 0)
+  }
+  const layout = async (label, selectors) => {
+    const problems = await dialog.evaluate((d, selectors) => {
+      const bad = []
+      if (d.scrollWidth > d.clientWidth || d.scrollLeft) bad.push('horizontal scroll')
+      const seen = []
+      for (const s of selectors) {
+        const el = d.querySelector(s)
+        const r = el.getBoundingClientRect()
+        if (
+          r.width < 20 ||
+          !r.height ||
+          r.left < 0 ||
+          r.top < 0 ||
+          r.right > innerWidth ||
+          r.bottom > innerHeight ||
+          (el.matches('button, .identity .sub, .state') && el.scrollWidth > el.clientWidth + 1) ||
+          !el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+        )
+          bad.push(s)
+        for (const [name, b] of seen)
+          if (b.left < r.right && r.left < b.right && b.top < r.bottom && r.top < b.bottom)
+            bad.push(name + ' overlaps ' + s)
+        seen.push([s, r])
+      }
+      return bad
+    }, selectors)
+    assert.deepEqual(problems, [], label)
+  }
+
+  const lastJump = '#detail .pop-row:last-child .jump'
+  const lastIgnore = '#detail [data-ignore-need="n4"]'
+  const status = 'dialog[open] [role="status"]'
+  const jump = '.jump-bot-btn'
+  for (const waiting of [true, false]) {
+    await load(waiting ? [{ ...data.sessions[0], state: 'blocked' }] : data.sessions)
+    await member.press('Enter')
+    for (const [locale, dict] of Object.entries(dictionaries)) {
+      for (const theme of ['dark', 'light']) {
+        await change(locale, theme)
+        for (const width of [280, 320, 360, 1440]) {
+          await page.setViewportSize({ width, height: 700 })
+          const id = [locale, theme, width, waiting ? 'waiting' : 'parallel'].join(' ')
+          await layout(id, ['#close', '.avatar', '.name', '.identity .sub', '.summary .state', jump])
+          assert.equal(await dialog.locator('.name').textContent(), longName)
+          assert.equal(await dialog.locator('.identity .sub').textContent(), dict.local + ' · Codex')
+          assert.equal(
+            await dialog.locator('.summary .state').textContent(),
+            waiting ? dict.waitConfirm : dict.working + ' ×2'
+          )
+          if (width === 280 || width === 1440)
+            await page.screenshot({ path: pathFor(locale, theme, width, waiting ? 'waiting' : 'parallel') })
+        }
+      }
+    }
+    await page.setViewportSize({ width: 320, height: 700 })
+    await change('en')
+    await page.focus(jump)
+    await page.keyboard.press('Enter')
+    await reachable(status)
+    assert.equal(await page.textContent(status), dictionaries.en.permission)
+    assert.equal(await page.getAttribute(status, 'aria-live'), 'polite')
+    await page.evaluate(() => {
+      window.mock.locale = 'zh-Hant'
+    })
+    await page.waitForFunction(() => document.documentElement.lang === 'zh-Hant')
+    assert.equal(await page.textContent(status), dictionaries['zh-Hant'].permission)
+    await focused(jump)
+    if (!waiting) await tick('#detail .stats div + div time', 1)
+    await focused(jump)
+    await page.locator(status).waitFor({ state: 'hidden' })
+    await wheelTo('#more')
+    await page.keyboard.press('Tab')
+    await focused('#more')
+    await change('en')
+    await reachable('#more')
+    const y = await scroll()
+    if (!waiting) await tick('#detail .stats div + div time', 2)
+    await focused('#more')
+    assert.equal(await scroll(), y)
+    await page.keyboard.press('Enter')
+    assert.ok((await dialog.locator('.event').count()) >= history.length)
+    assert.equal(await dialog.locator('#more').count(), 0)
+    await page.click('#close')
+  }
+  await page.locator('.target[data-key*="|h3|"]').first().press('Enter')
+  for (const locale of Object.keys(dictionaries)) {
+    await change(locale)
+    assert.equal(await page.textContent('#drawer-title'), longName + ' · ' + dictionaries[locale].merged)
+    await layout('merged ' + locale, ['#drawer-title', '#close'])
+  }
+  await page.click('#close')
+  await change('en')
+  await page.click('#needsPill')
+  const tipIgnore = '#tip [data-ignore-need="n4"]'
+  await page.focus(tipIgnore)
+  await change('zh-Hans')
+  await change('en')
+  await tick('#tip .pop-meta', 62)
+  await focused(tipIgnore)
+  await reachable(tipIgnore)
+  assert.ok(await page.locator('.pop-list').evaluate((el) => el.scrollTop > 0))
+  await page.keyboard.press('Escape')
+  await page.click('#nyRowBtn')
+  assert.equal(await dialog.locator('.pop-row').count(), 5)
+  await wheelTo(lastJump)
+  await page.click(lastJump)
+  await reachable(status)
+  await reachable(lastIgnore)
+  assert.equal(await page.evaluate(() => window.mock.jump.chatId), 'chat4')
+  assert.equal(await page.textContent(status), dictionaries.en.permission)
+  await page.keyboard.press('Tab')
+  await focused(lastIgnore)
+  await change('zh-Hant')
+  await change('en')
+  await reachable(lastIgnore)
+  const y = await scroll()
+  await tick('#detail .stats div + div time', 63)
+  assert.equal(await scroll(), y)
+  await focused(lastIgnore)
+  await page.keyboard.press('Enter')
+  const restore = '#detail [data-restore-need="n4"]'
+  await page.click(restore)
+  assert.equal(await page.locator(lastIgnore).count(), 1)
+  await page.click('#close')
+  // Chinese rows can fit at 700px. Shorten the sidebar so every locale must scroll.
+  await page.setViewportSize({ width: 280, height: 500 })
+  for (const [locale, dict] of Object.entries(dictionaries)) {
+    for (const theme of ['light', 'dark']) {
+      await change(locale, theme)
+      await page.click('#nyRowBtn')
+      await wheelTo(lastJump)
+      await page.click(lastJump)
+      await reachable(status)
+      assert.equal(await page.textContent(status), dict.permission)
+      await layout(locale + ' ' + theme, ['#close', '#drawerStatus', '.pop-row:last-child .jump', lastIgnore])
+      await page.screenshot({ path: pathFor(locale, theme, 280, 'last') })
+      await page.click('#close')
+    }
+  }
 }
