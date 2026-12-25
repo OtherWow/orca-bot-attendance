@@ -1,4 +1,4 @@
-import { createI18n, message, resolveLocale, type Key } from './i18n.ts'
+import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleReport } from './i18n.ts'
 import type { PluginPanelEvents } from 'orca'
 import {
   activeNeeds,
@@ -181,12 +181,14 @@ function review() {
 function openDrawer(title: string) {
   clearProbe()
   $('toast').hidden = true
+  $('drawerStatus').textContent = ''
   $('drawer-title').title = $('drawer-title').textContent = title
   drawer.showModal()
   drawer.scrollTop = 0
 }
 $('incomplete').onclick = () => {
   dismiss()
+  reviewedCluster = undefined
   viewingNeeds = false
   reviewing = true
   limit = 60
@@ -272,6 +274,7 @@ function renderNeedsDrawer() {
 }
 function openNeedsDrawer() {
   dismiss()
+  reviewedCluster = undefined
   reviewing = false
   selected = ''
   viewingNeeds = true
@@ -1037,6 +1040,7 @@ function effectiveWorkMs(sorted: PieceInfo[]) {
 let reviewedCluster: TargetInfo | undefined
 function showCluster(target: TargetInfo) {
   dismiss()
+  viewingNeeds = false
   reviewing = true
   reviewedCluster = target
   renderCluster(target)
@@ -1071,7 +1075,14 @@ function clearMember() {
   hotMember = undefined
   tip.classList.remove('member-card')
 }
+let cardTrigger: HTMLButtonElement | undefined
+function enterCard(trigger: HTMLButtonElement) {
+  if (tip.hidden) return
+  cardTrigger = trigger
+  $('tipText').focus({ preventScroll: true })
+}
 function dismiss() {
+  const trigger = cardTrigger
   stopPopoverResize?.(false)
   cancelDismiss()
   clearMember()
@@ -1084,6 +1095,8 @@ function dismiss() {
   tip.classList.remove('interactive', 'pinned', 'resizing')
   tip.hidden = true
   chart.querySelector('.picked')?.classList.remove('picked')
+  if (trigger) (trigger.hidden || !trigger.isConnected ? $('filter') : trigger).focus({ preventScroll: true })
+  cardTrigger = undefined
 }
 function placePopover(rect: DOMRect) {
   tip.style.left = '0px'
@@ -1097,6 +1110,8 @@ function placePopover(rect: DOMRect) {
   tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, top)) + 'px'
 }
 function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
+  $('tipText').setAttribute('role', 'group')
+  $('tipText').setAttribute('aria-label', t(interactiveMode === 'unread-pill' ? 'unread' : 'needs'))
   updateActions($('tipText'), html)
   tip.classList.add('interactive')
   tip.classList.toggle('pinned', pinned)
@@ -1342,6 +1357,8 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
       return
     }
   }
+  $('tipText').setAttribute('role', 'group')
+  $('tipText').setAttribute('aria-label', row.bot.name)
   updateActions($('tipText'), memberCard(row))
   tip.hidden = false
   if (fromTick) return
@@ -1373,6 +1390,8 @@ function showTip(button: HTMLElement) {
     allParts.textContent = t('viewAll', { count: cluster.length })
     allParts.onclick = () => showCluster(data)
   }
+  $('tipText').setAttribute('role', 'tooltip')
+  $('tipText').removeAttribute('aria-label')
   $('tipText').innerHTML = segmentTip(data)
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
@@ -1967,9 +1986,12 @@ needsPillEl.addEventListener('pointerenter', (e) => {
 needsPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'needs-pill') scheduleDismiss()
 })
-needsPillEl.onclick = () => {
+needsPillEl.onclick = (e) => {
   if (pinned && interactiveMode === 'needs-pill') dismiss()
-  else showNeedsPillTip(true)
+  else {
+    showNeedsPillTip(true)
+    if (!e.detail) enterCard(needsPillEl)
+  }
 }
 unreadPillEl.addEventListener('pointerenter', (e) => {
   if (e.pointerType !== 'mouse' || pinned) return
@@ -1978,9 +2000,12 @@ unreadPillEl.addEventListener('pointerenter', (e) => {
 unreadPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'unread-pill') scheduleDismiss()
 })
-unreadPillEl.onclick = () => {
+unreadPillEl.onclick = (e) => {
   if (pinned && interactiveMode === 'unread-pill') dismiss()
-  else showUnreadPillTip(true)
+  else {
+    showUnreadPillTip(true)
+    if (!e.detail) enterCard(unreadPillEl)
+  }
 }
 function handleInteractiveAction(e: Event) {
   const el = (e.target as Element).closest<HTMLElement>(
@@ -2029,9 +2054,23 @@ function handleInteractiveAction(e: Event) {
 }
 tip.onclick = (e) => {
   void handleInteractiveAction(e)
+  if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
 }
+tip.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !cardTrigger) return
+  const buttons = $('tipText').querySelectorAll('button')
+  if (
+    e.shiftKey
+      ? e.target === $('tipText') || e.target === buttons[0]
+      : e.target === buttons[buttons.length - 1]
+  ) {
+    e.preventDefault()
+    dismiss()
+  }
+})
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
+  if (e.target === cardTrigger) return // Returning focus must not reopen the card.
   const ny = needSegment(e)
   if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
   const member = memberButton(e)
@@ -2073,7 +2112,10 @@ function showMember(e: MouseEvent) {
   const ny = needSegment(e)
   if (ny) {
     if (pinned && interactiveMode === 'needs-seg' && activeNeedSegKey === ny.dataset.nyKey) dismiss()
-    else showNeedSegmentTip(ny, true)
+    else {
+      showNeedSegmentTip(ny, true)
+      if (!e.detail) enterCard(ny)
+    }
     return
   }
   if ((e.target as Element).closest('#nyRowBtn')) {
@@ -2093,6 +2135,8 @@ function showMember(e: MouseEvent) {
     }
   } else if (btn.dataset.bot) {
     dismiss()
+    reviewing = false
+    reviewedCluster = undefined
     viewingNeeds = false
     selected = btn.dataset.bot
     limit = 30
@@ -2103,6 +2147,7 @@ function showMember(e: MouseEvent) {
 chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
+  if (drawer.open) return
   $('drawerStatus').textContent = ''
   reviewedCluster = undefined
   const refreshReview = reviewing || viewingNeeds
@@ -2390,6 +2435,21 @@ $('reset').onclick = () => updateFilters(defaultFilters())
 $('clearFilters').onclick = () => updateFilters(defaultFilters())
 let hide: number
 let lastToast: Key | undefined
+// Sticky content covers part of the scrollport. Reserve its actual translated
+// height for keyboard navigation and uncover the action that raised the notice.
+const drawerStatus = $('drawerStatus')
+function revealAction() {
+  const button = $('detail').querySelector('button:focus')
+  if (!button || !drawerStatus.textContent) return
+  const r = button.getBoundingClientRect()
+  const notice = drawerStatus.getBoundingClientRect()
+  if (r.top < notice.bottom && r.bottom > notice.top) drawer.scrollTop -= notice.bottom - r.top + 4
+}
+new ResizeObserver(() => {
+  drawer.style.scrollPaddingTop = 45 + drawerStatus.offsetHeight + 'px'
+  revealAction()
+}).observe(drawerStatus)
+drawer.addEventListener('focusin', revealAction)
 function toast(key: Key) {
   lastToast = key
   const target = drawer.open ? $('drawerStatus') : $('toast')
@@ -2432,8 +2492,7 @@ async function unpack(value: unknown): Promise<Book> {
 async function sync(manual = false, open = false) {
   const n = ++revision
   try {
-    // A hidden view can still receive worker events with the previous frame locale.
-    const locale = document.hidden ? {} : { locale: ui.locale }
+    const locale = document.hidden ? {} : latestLocale
     const next = await unpack(
       await orca.plugin.request('attendance.snapshot', { refresh: manual, open, ...locale })
     )
@@ -2608,13 +2667,41 @@ function translateFrame() {
 // Orca 1.4.320 sends the frame locale in its hello, not as a separate event.
 // Recheck on the existing paint tick as well as hello/theme and visibility changes.
 let languageChanged = false
+// The initial handshake belongs to this navigation, even if its reply is late.
+// performance.timeOrigin + now() compares across frames without using ledger time.
+const frameTime = performance.timeOrigin > 0 ? performance.timeOrigin : Date.now()
+let bridgeReady = false
+let observed: LocaleReport['locale'] | undefined
+let latestLocale: LocaleReport | undefined
+function rememberLocale(report: LocaleReport) {
+  // Shared state is only for the worker. Each frame renders its own Orca locale.
+  if (newerLocale(report, latestLocale)) latestLocale = report
+}
 function refreshLanguage() {
-  const locale = resolveLocale(orca.locale)
-  if (ui.locale === locale) return false
+  const raw = orca.locale
+  const locale = resolveLocale(raw)
+  const changed = bridgeReady && typeof raw === 'string' && !!raw.trim() && observed !== locale
+  if (changed) {
+    const localeAt = observed
+      ? Math.max(Math.round((frameTime + performance.now()) * 1000), (latestLocale?.localeAt ?? 0) + 1)
+      : Math.round(frameTime * 1000)
+    observed = locale
+    rememberLocale({ locale, localeAt })
+  }
+  if (ui.locale === locale) return changed
+  // Capture the old geometry before :lang() changes wrapping. A user browsing
+  // the end with the wheel may still have focus on the close button.
+  const atEnd = [drawer, ...Array.from(tip.querySelectorAll('.pop-list'))].filter(
+    (el) =>
+      el.scrollTop > 0 &&
+      el.scrollHeight - el.clientHeight - el.scrollTop <= 1 &&
+      !(el === drawer ? $('detail') : el).contains(document.activeElement)
+  )
   ui = createI18n(locale)
   languageChanged = true
   translateFrame()
   render()
+  for (const el of atEnd) el.scrollTop = el.scrollHeight
   languageChanged = false
   return true
 }
@@ -2625,7 +2712,6 @@ orca.on?.('theme', () => {
   if (refreshLanguage()) void sync()
 })
 if (orca.storage) {
-  void readPreference()
   void readRange()
   void readFilters()
   void readShowNeeds()
@@ -2644,8 +2730,15 @@ if (orca.storage) {
     if (key === dismissedRepliesPreference) void readDismissedReplies()
   })
 }
+orca.plugin.on('attendance.locale', rememberLocale)
 orca.plugin.on('attendance.update', () => void sync())
-void sync(false, true)
+// The locale getter can be provisional before hello. Reuse the initial bridge
+// round trip, then sample again instead of reporting a browser default.
+void readPreference().then(() => {
+  bridgeReady = true
+  refreshLanguage()
+  void sync(false, true)
+})
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return
   refreshLanguage()

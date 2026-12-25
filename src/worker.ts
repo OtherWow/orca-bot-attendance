@@ -1,4 +1,4 @@
-import { createI18n, english, resolveLocale } from './i18n.ts'
+import { createI18n, english, newerLocale, resolveLocale, type LocaleReport } from './i18n.ts'
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
@@ -28,7 +28,10 @@ import {
 
 declare module 'orca' {
   interface PluginRequests {
-    'attendance.snapshot': { input: { refresh: boolean; open?: boolean; locale?: string }; output: string }
+    'attendance.snapshot': {
+      input: { refresh: boolean; open?: boolean; locale?: string; localeAt?: number }
+      output: string
+    }
     'attendance.read': { output: Book }
     'attendance.refresh': { output: Book }
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
@@ -39,6 +42,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'attendance.update': { at: number }
+    'attendance.locale': LocaleReport
     'attendance.release.changed': UpdateState
   }
 }
@@ -145,7 +149,8 @@ export function start(
   },
   readDirectory?: typeof botDirectory
 ) {
-  // The worker has no locale API. Keep the frame's last UI locale in memory only.
+  // The worker has no locale API. Keep the newest observation in memory only.
+  let latestLocale: LocaleReport | undefined
   let ui = english
   let book = empty(),
     stopped = false,
@@ -625,14 +630,19 @@ export function start(
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {
     await ready
-    if (typeof options?.locale === 'string') {
-      const locale = resolveLocale(options.locale)
-      await run(async () => {
-        // Compare inside the queue so rapid changes from two frames stay ordered.
-        if (ui.locale === locale) return
-        ui = createI18n(locale)
-        await updateStatusBar(clock())
-      })
+    if (typeof options?.locale === 'string' && typeof options.localeAt === 'number') {
+      const report = { locale: resolveLocale(options.locale), localeAt: options.localeAt }
+      if (newerLocale(report, latestLocale)) {
+        latestLocale = report
+        // Even a same-language reopen supersedes older frames. Let them relay
+        // this observation if the worker restarts while they are still mounted.
+        orca.panels.post('attendance.locale', report)
+        await run(async () => {
+          if (latestLocale !== report || ui.locale === report.locale) return
+          ui = createI18n(report.locale)
+          await updateStatusBar(clock())
+        })
+      }
     }
     if (options?.open) void syncSidebarHost()
     if (options?.refresh) {

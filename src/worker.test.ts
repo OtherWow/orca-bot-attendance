@@ -1317,7 +1317,9 @@ test('frame snapshots switch worker language without ledger or filter writes', a
   try {
     const before = s.host.data().storage
     const saves = s.host.callsOf('storage.set').length
-    const setLanguage = (locale: string) => s.worker.request('attendance.snapshot', { refresh: false, locale })
+    let stamp = 0
+    const setLanguage = (locale: string, localeAt = ++stamp) =>
+      s.worker.request('attendance.snapshot', { refresh: false, locale, localeAt })
     assert.match(s.bar(), /Local · 2 bots/)
     await setLanguage('ZH_Hant_cn')
     assert.match(s.bar(), /開啟 Bot 工作面板獨立工作區 · 本機 · 2 個 Bot/)
@@ -1326,6 +1328,12 @@ test('frame snapshots switch worker language without ledger or filter writes', a
     await setLanguage('fr')
     assert.match(s.bar(), /Local · 2 bots/)
     await Promise.all([setLanguage('zh-TW'), setLanguage('en')])
+    const bars = s.host.callsOf('statusBar.update').length
+    await setLanguage('en', 10)
+    await setLanguage('zh', 9)
+    await setLanguage('zh-Hant', 10)
+    await s.worker.request('attendance.snapshot', { refresh: false, locale: 'zh' })
+    assert.equal(s.host.callsOf('statusBar.update').length, bars)
     assert.match(s.bar(), /Local · 2 bots/)
     assert.deepEqual(s.host.data().storage, before)
     assert.equal(s.host.callsOf('storage.set').length, saves)

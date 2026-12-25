@@ -2,6 +2,10 @@ import { en, hans, hant, type Key } from './locales.ts'
 export type { Key }
 export const dictionaries = { en, 'zh-Hans': hans, 'zh-Hant': hant }
 export type Locale = keyof typeof dictionaries
+export type LocaleReport = { locale: Locale; localeAt: number }
+export function newerLocale(report: LocaleReport, previous?: LocaleReport) {
+  return Number.isSafeInteger(report.localeAt) && report.localeAt > (previous?.localeAt ?? 0)
+}
 type Values = Record<string, string | number>
 export type Message = { key: Key; values?: Values }
 
@@ -10,7 +14,13 @@ export function resolveLocale(tag: unknown): Locale {
   try {
     // Parse only the language, script and region. Extensions (including private use)
     // must never override an explicit script or region.
-    const { language, script, region } = new Intl.Locale(tag.trim().replaceAll('_', '-'))
+    // Intl.Locale rejects the legacy BCP 47 extlang slot (e.g. zh-cmn-Hant).
+    // Strip only that slot after the primary zh, leaving script and region intact.
+    const normalized = tag
+      .trim()
+      .replaceAll('_', '-')
+      .replace(/^zh(?:-[a-z]{3}){1,3}(?=-|$)/i, 'zh')
+    const { language, script, region } = new Intl.Locale(normalized)
     if (language !== 'zh') return 'en'
     if (script) return script === 'Hant' ? 'zh-Hant' : script === 'Hans' ? 'zh-Hans' : 'en'
     return region === 'TW' || region === 'HK' || region === 'MO' ? 'zh-Hant' : 'zh-Hans'

@@ -11,10 +11,24 @@ test('host locale resolution respects explicit scripts, regions and unsupported 
     'zh-Hans-HK',
     'zh-MY',
     'zh-CN-x-hant',
+    'zh-cmn-Hans-CN',
+    'ZH_CMN_hans_TW',
+    'zh-cmn-CN-x-Hant',
     ' zh_HANS '
   ])
     assert.equal(resolveLocale(tag), 'zh-Hans', tag)
-  for (const tag of ['zh-Hant', 'zh-tW', 'ZH_hk', 'zh_MO', 'zh-Hant-cn', 'ZH_HANT_SG', 'zh-TW-u-nu-latn'])
+  for (const tag of [
+    'zh-Hant',
+    'zh-tW',
+    'ZH_hk',
+    'zh_MO',
+    'zh-Hant-cn',
+    'ZH_HANT_SG',
+    'zh-TW-u-nu-latn',
+    'zh-cmn-Hant-TW',
+    'ZH_cmn_hANT_CN',
+    'zh-yue-HK-u-nu-latn'
+  ])
     assert.equal(resolveLocale(tag), 'zh-Hant', tag)
   for (const tag of [
     undefined,
@@ -27,6 +41,9 @@ test('host locale resolution respects explicit scripts, regions and unsupported 
     'fr-CA',
     'ja',
     'zh-Latn-TW',
+    'zh-cmn-Latn-TW',
+    'en-cmn-Hant-TW',
+    'zh-cmn--TW',
     'en-Hant-TW',
     'zh---TW',
     'zhx'
@@ -50,10 +67,7 @@ test('all dictionaries have the exact same nonempty keys and interpolation param
 test('missing entries use English and inserted user text is never reinterpreted', () => {
   const ui = createI18n('zh-TW', { all: '全部' })
   assert.equal(ui.t('refresh'), 'Refresh')
-  assert.equal(
-    ui.t('heading', { scope: '{scope} $& 工作面板' }),
-    "{scope} $& 工作面板 · Today's work"
-  )
+  assert.equal(ui.t('heading', { scope: '{scope} $& 工作面板' }), "{scope} $& 工作面板 · Today's work")
   assert.equal(ui.count('bot', 'bots', 1), '1 bot')
   assert.equal(ui.count('bot', 'bots', 0), '0 bots')
   assert.equal(ui.count('bot', 'bots', 2300), '2,300 bots')

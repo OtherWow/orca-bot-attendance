@@ -22,6 +22,7 @@ const expected = [
   'orca.locale',
   'zh-Hans',
   'zh-Hant',
+  'zh-cmn-Hant-TW',
   'zh-CN',
   'zh-SG',
   'UTC+8',
@@ -74,13 +75,18 @@ const destinations = (doc) =>
   links(doc)
     .filter((href) => !href.startsWith('#'))
     .sort()
-for (const file of files) {
+const behavior = [
+  ['若独立页打开失败', '跳转失败也不会恢复', '旧视图的日常刷新'],
+  ['若獨立頁開啟失敗', '切換失敗也不會還原', '舊檢視的一般重新整理'],
+  ['If the standalone view fails', 'even if navigation fails', 'Routine refreshes from an older view']
+]
+for (const [i, file] of files.entries()) {
   const doc = read(file)
   assert.equal(doc.split('\n')[0], nav)
   assert.deepEqual(code(doc), commands)
   assert.equal(anchors(doc).length, anchors(read(files[0])).length)
   assert.equal(doc.match(/^- \*\*/gm).length, 10)
-  for (const item of expected) assert.ok(doc.includes(item), file + ' missing ' + item)
+  for (const item of [...expected, ...behavior[i]]) assert.ok(doc.includes(item), file + ' missing ' + item)
   assert.deepEqual(destinations(doc), destinations(read(files[0])))
   for (const href of links(doc)) {
     if (href.startsWith('https://')) {

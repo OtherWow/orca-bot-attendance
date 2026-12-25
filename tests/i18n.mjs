@@ -6,6 +6,7 @@ import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { findChrome } from './chrome.mjs'
 import { empty } from '../src/model.ts'
 import { dictionaries } from '../src/i18n.ts'
+import { checkSharedLocale } from './shared-locale.mjs'
 
 const now = Date.parse('2026-12-16T14:00:00+08:00')
 const name = 'Example <Bot> & {count} ' + 'LongName'.repeat(10)
@@ -64,12 +65,13 @@ const errors = [],
 const url = 'https://attendance.invalid/panel.html'
 const pathFor = (locale, theme, width, view) =>
   '.dev/layout-' + [locale, theme, width, view].join('-') + '.png'
-async function createView() {
+async function createView(initial = {}) {
   // Use a different browser language and time zone from every requested UI.
   const page = await browser.newPage({ locale: 'fr-FR', timezoneId: 'America/Los_Angeles' })
   page.setDefaultTimeout(4000)
   page.on('pageerror', (e) => errors.push(e.message))
-  await page.clock.setFixedTime(new Date(now))
+  // The shared-worker test needs Chromium's cross-frame performance time origins.
+  if (!initial.shared) await page.clock.setFixedTime(new Date(now))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
     if (
@@ -82,63 +84,75 @@ async function createView() {
       body: f.endsWith('.ts') ? stripTypeScriptTypes(raw) : raw
     })
   })
-  await page.addInitScript((payload) => {
-    const prefs = new Map(),
-      state = (window.mock = { locale: sessionStorage.locale, writes: [], reports: [] })
-    window.orca = {
-      document: sessionStorage.editor
-        ? {
-            onDidChange(listener) {
-              state.editorAttached = true
-              listener({ version: 1, readOnly: true, content: { kind: 'text', text: '' } })
-            }
-          }
-        : undefined,
-      get locale() {
-        return state.locale
-      },
-      on(name, cb) {
-        if (name === 'theme') state.theme = cb
-      },
-      storage: {
-        get: async (k) => prefs.get(k),
-        set: async (k, v) => {
-          prefs.set(k, v)
-          state.writes.push(k)
-        }
-      },
-      plugin: {
-        on(name, cb) {
-          if (name === 'attendance.release.changed') state.release = cb
+  await page.addInitScript(
+    ({ payload, initial }) => {
+      const prefs = new Map(),
+        state = (window.mock = {
+          locale: initial.locale ?? sessionStorage.locale,
+          writes: [],
+          reports: [],
+          events: {}
+        })
+      window.orca = {
+        document:
+          initial.editor || sessionStorage.editor
+            ? {
+                onDidChange(listener) {
+                  state.editorAttached = true
+                  listener({ version: 1, readOnly: true, content: { kind: 'text', text: '' } })
+                }
+              }
+            : undefined,
+        get locale() {
+          return state.locale
         },
-        async request(name, opts) {
-          if (name === 'attendance.snapshot') {
-            state.reports.push(opts.locale)
-            return state.payload ?? payload
+        on(name, cb) {
+          if (name === 'theme') state.theme = cb
+        },
+        storage: {
+          get: async (k) => prefs.get(k),
+          set: async (k, v) => {
+            prefs.set(k, v)
+            state.writes.push(k)
           }
-          if (name === 'attendance.jump') {
-            state.jump = opts
-            return { ok: false, reason: 'permission' }
-          }
-          if (name === 'attendance.release')
-            return {
-              stage: 'installing',
-              current: '1.6.0',
-              version: '2.0.0',
-              message: { key: 'stale' },
-              notes: '',
-              progress: 60,
-              step: { key: 'catalog' },
-              startedAt: Date.now() - 61000
+        },
+        plugin: {
+          on(name, cb) {
+            state.events[name] = cb
+            if (name === 'attendance.release.changed') state.release = cb
+          },
+          async request(name, opts) {
+            if (name === 'attendance.snapshot') {
+              state.reports.push(opts.locale)
+              if (initial.shared) return (state.response = window.workerSnapshot(opts))
+              return state.payload ?? payload
             }
-          throw Error(name)
+            if (name === 'attendance.jump') {
+              state.jump = opts
+              return { ok: false, reason: state.jumpFailure ?? 'permission' }
+            }
+            if (name === 'attendance.release')
+              return {
+                stage: 'installing',
+                current: '1.6.0',
+                version: '2.0.0',
+                message: { key: 'stale' },
+                notes: '',
+                progress: 60,
+                step: { key: 'catalog' },
+                startedAt: Date.now() - 61000
+              }
+            throw Error(name)
+          }
         }
       }
-    }
-  }, payload)
+    },
+    { payload, initial }
+  )
   return page
 }
 try {
+  await checkSharedLocale(createView, url)
   const page = await createView()
   const change = async (locale, theme = 'dark', view = page) => {
     await view.evaluate(
@@ -265,6 +279,8 @@ try {
   await page.click('.pop-btn.jump')
   await change('zh-Hant')
   assert.equal(await text('#toast'), dictionaries['zh-Hant'].permission)
+  assert.ok(await page.isHidden('#unreadPill'))
+  assert.ok(await page.evaluate(() => window.mock.writes.includes('panel.dismissedReplies')))
   await page.click('button.member')
   await change('en')
   assert.equal(await text('#drawer-title'), 'Bot details')
@@ -326,6 +342,12 @@ try {
   assert.match(await text('#tipText'), /Needs you · Wait time/)
   assert.equal(await text('.pop-item-title'), title)
   await page.keyboard.press('Escape')
+  await page.locator('.ny-target').first().press('Enter')
+  await page.keyboard.press('Tab')
+  assert.ok(await page.locator('#tip .jump:focus').count())
+  await page.keyboard.press('Escape')
+  assert.ok(await page.locator('.ny-target:focus').count())
+  assert.ok(await page.isHidden('#tip'))
   await page.locator('.target[data-key*="|x|"]').first().focus()
   await page.locator('.tip-note').waitFor()
   await change('zh-Hans')
@@ -348,6 +370,15 @@ try {
     }
   }
   await Promise.all(views.map((view) => view.click('#close')))
+  // close is asynchronous. An old native event must not clear a new selection.
+  await side.evaluate(() => {
+    document.querySelector('[data-bot="local/a"]').click()
+    document.querySelector('#close').click()
+    document.querySelector('[data-bot="peer/b"]').click()
+  })
+  await side.waitForTimeout(1100)
+  assert.equal(await side.textContent('dialog[open] .name'), 'Example B')
+  await side.click('#close')
   await checkDrawers(side, (locale, theme) => change(locale, theme, side))
   assert.deepEqual(errors, [])
   assert.deepEqual([...overflow], [])
@@ -364,15 +395,21 @@ async function checkDrawers(page, change) {
     const end = start - 60000 * (i + 2)
     return { ...data.history[0], sid: 'h' + i, start: end - 55000, end, until: end, gaps: [] }
   })
-  const needsYou = Array.from({ length: 5 }, (_, i) => ({
+  const needsYou = Array.from({ length: 11 }, (_, i) => ({
     ...data.needsYou[0],
     uid: 'n' + i,
     number: i + 1,
     chatId: 'chat' + i,
     start: start + i * 1000
   }))
-  const load = async (sessions) => {
-    const next = { ...data, history, needsYou, sessions, bots: [{ ...data.bots[0], name: longName }] }
+  const load = async (sessions, count = 5) => {
+    const next = {
+      ...data,
+      history,
+      needsYou: needsYou.slice(0, count),
+      sessions,
+      bots: [{ ...data.bots[0], name: longName }]
+    }
     await page.evaluate(
       (p) => {
         window.mock.payload = p
@@ -510,9 +547,22 @@ async function checkDrawers(page, change) {
   }
   await page.click('#close')
   await change('en')
-  await page.click('#needsPill')
+  for (const badge of ['#unreadPill', '#needsPill']) {
+    await page.locator(badge).press('Enter')
+    await focused('#tipText')
+    assert.equal(await page.getAttribute('#tipText', 'role'), 'group')
+    await page.keyboard.press('Tab')
+    await focused('#tip .pop-row:first-child .jump')
+    await page.keyboard.press('Tab')
+    await focused('#tip .pop-row:first-child .ignore')
+    await page.keyboard.press('Escape')
+    await focused(badge)
+    assert.ok(await page.isHidden('#tip'))
+  }
+  await page.locator('#needsPill').press('Space')
   const tipIgnore = '#tip [data-ignore-need="n4"]'
-  await page.focus(tipIgnore)
+  for (let i = 0; i < 10; i++) await page.keyboard.press('Tab')
+  await focused(tipIgnore)
   await change('zh-Hans')
   await change('en')
   await tick('#tip .pop-meta', 62)
@@ -556,5 +606,43 @@ async function checkDrawers(page, change) {
       await page.screenshot({ path: pathFor(locale, theme, 280, 'last') })
       await page.click('#close')
     }
+  }
+  await page.setViewportSize({ width: 320, height: 700 })
+  await load(data.sessions, 9)
+  for (const locale of ['zh-Hans', 'zh-Hant']) {
+    await change(locale)
+    await page.click('#nyRowBtn')
+    await wheelTo(lastJump)
+    await focused('#close')
+    await change('en')
+    await reachable(lastJump)
+    await focused('#close')
+    assert.ok(await dialog.evaluate((d) => d.scrollHeight - d.clientHeight - d.scrollTop <= 1))
+    await page.click('#close')
+  }
+  await load(data.sessions, 11)
+  await page.evaluate(() => {
+    window.mock.jumpFailure = 'failed'
+  })
+  const third = '#detail .pop-row:nth-child(3) '
+  for (const [locale, dict] of Object.entries(dictionaries)) {
+    await change(locale)
+    await page.click('#nyRowBtn')
+    const action = third + '.jump'
+    await page.mouse.move(140, 420)
+    await page.mouse.wheel(0, Math.round((await page.locator(action).boundingBox()).y - 54))
+    await page.waitForFunction(
+      (s) => Math.abs(document.querySelector(s).getBoundingClientRect().y - 54) < 2,
+      action
+    )
+    await page.click(action)
+    await reachable(status)
+    assert.equal(await page.textContent(status), dict.jumpFailed)
+    await focused(action)
+    await layout(locale + ' failed jump', ['#drawerStatus', action])
+    await page.keyboard.press('Tab')
+    await focused(third + '.ignore')
+    await layout(locale + ' next action', ['#drawerStatus', third + '.ignore'])
+    await page.click('#close')
   }
 }
