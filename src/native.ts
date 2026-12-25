@@ -431,7 +431,13 @@ export function syncPeers(
   const paired = (host: string) => host !== 'local' && (!known || known.has(host))
   const data = assemble(
     {
-      page: page ? { ...page, rows: page.rows.filter((r) => paired(r.host)) } : null,
+      page: page
+        ? {
+            ...page,
+            rows: page.rows.filter((r) => paired(r.host)),
+            ...(page.partialHosts ? { partialHosts: page.partialHosts.filter(paired) } : {})
+          }
+        : null,
       roster: [],
       members: [],
       turns: []
@@ -466,19 +472,42 @@ export function syncPeers(
     history: b.history.filter((h) => !local(h.bot)),
     pauses: b.pauses?.filter((h) => !local(h.bot))
   }
+  const liveBefore = new Set(peer.sessions.filter((s) => !s.lost && s.state !== 'done'))
   const lostBefore = new Set(peer.sessions.filter((s) => s.lost && !s.recheck))
+  const hostPresent = (host: string) => !!page && page.hosts.includes(host) && !page.omitted.includes(host)
+  const hostCovered = (host: string) =>
+    hostPresent(host) && !page?.partial && !page?.partialHosts?.includes(host)
   // Only peer rows enter the snapshot model. A peer timeout cannot split a local turn.
   for (const s of peer.sessions)
     if (s.recheck) {
+      const host = s.bot.slice(0, s.bot.indexOf('/'))
       if (
+        now >= s.seen &&
         now - s.seen <= PEER_TTL &&
         data.signals.some((p) => same(p, s) && p.at === s.at && p.state === s.state)
-      )
+      ) {
         s.lost = false
-      delete s.recheck
+        delete s.recheck
+      } else if (
+        hostCovered(host) ||
+        data.signals.some((p) => same(p, s)) ||
+        now < s.seen ||
+        now - s.seen > PEER_TTL
+      ) {
+        delete s.recheck
+      }
     }
   retainProfiles(peer.bots, data.bots)
   apply(peer, data, now)
+  // Transient host omission or truncation must still fail closed while offline,
+  // but allow seamless recheck if the host returns within PEER_TTL with the exact
+  // same state and stateStartedAt.
+  for (const s of peer.sessions) {
+    if (s.lost && s.state !== 'done' && liveBefore.has(s)) {
+      const host = s.bot.slice(0, s.bot.indexOf('/'))
+      if (!hostCovered(host)) s.recheck = true
+    }
+  }
   // A complete inventory can attest that a formerly frozen row is no longer
   // present. Leave its last known endpoint untouched and visible in history.
   for (const s of peer.sessions) {
@@ -495,7 +524,12 @@ export function syncPeers(
   b.bots = [...b.bots.filter((v) => v.host === 'local'), ...peer.bots]
   b.groups = [...b.groups.filter((v) => v.host === 'local'), ...peer.groups]
   for (const host of page?.hosts ?? [])
-    if (host !== 'local' && !page?.partial && !page?.omitted?.includes(host))
+    if (
+      host !== 'local' &&
+      !page?.partial &&
+      !page?.omitted?.includes(host) &&
+      !page?.partialHosts?.includes(host)
+    )
       (b.peerSeenAt ??= {})[host] = now
   if (page?.hostNames) b.hostNames = { ...b.hostNames, ...page.hostNames }
   const hosts = new Set([...peer.bots, ...peer.groups].map((v) => v.host))
@@ -510,7 +544,13 @@ export function syncPeers(
     if (row.host === 'local')
       for (const a of row.agents) {
         const s = b.sessions.find((v) => local(v.bot) && v.sid === a.sid && v.nativeStart)
-        if (a.childWorking && a.state !== 'working' && !page?.partial && sessionFromPane(a.pane) === a.sid) {
+        if (
+          a.childWorking &&
+          a.state !== 'working' &&
+          !page?.partial &&
+          !page?.partialHosts?.includes('local') &&
+          sessionFromPane(a.pane) === a.sid
+        ) {
           const bot = b.bots.find((v) => local(v.id) && v.workspace === row.id)
           if (bot)
             b.liveOnly.push({
@@ -556,11 +596,21 @@ export function checkPulse(b: Book, host: string, observations: import('./source
   const bots = b.bots.filter((bot) => bot.host !== 'local')
   if (!bots.length || bots.some((bot) => bot.host !== host || !bot.ok)) return false
   const ids = new Set(bots.map((bot) => bot.id))
+  const remoteAt = b.remoteAt
   const known = b.sessions.filter(
-    (s) => ids.has(s.bot) && !s.lost && s.seen === (b.remotePageAt ?? b.remoteAt)
+    (s) => ids.has(s.bot) && !s.lost && s.seen === (b.remotePageAt ?? remoteAt)
   )
   const found = new Set<Session>()
   for (const row of observations) {
+    if (row.kind === 'terminal') {
+      if (!Number.isSafeInteger(row.updated) || row.updated <= 0 || row.updated > now) return false
+      if (row.state !== 'done') {
+        if (!row.sid || !knownOutside(host, row.sid)) return false
+        continue
+      }
+      if (row.updated > remoteAt) return false
+      continue
+    }
     const matches = known.filter((s) => s.sid === row.sid)
     const bot = bots.find((v) => v.workspace === row.workspace)
     if (!bot && !matches.length) {
@@ -577,14 +627,17 @@ export function checkPulse(b: Book, host: string, observations: import('./source
       row.updated > now
     )
       return false
-    if (s.state === 'done' && row.updated > b.remoteAt) return false
+    // `agent list` has no stateStartedAt; any fresh activity since remoteAt (including
+    // working updates that could mask a turn boundary or need authoritative s.seen refresh)
+    // must fall back to `worktree ps`.
+    if (row.updated > remoteAt) return false
     found.add(s)
   }
   if (!found.size || found.size !== known.length) return false
   for (const s of b.sessions)
     if (ids.has(s.bot) && s.lost && !observations.some((r) => r.sid === s.sid)) s.absent = true
   // Do not mint a new span endpoint from a state-only hint.
-  b.remotePageAt ??= b.remoteAt
+  b.remotePageAt ??= remoteAt
   b.remoteAt = now
   ;(b.peerSeenAt ??= {})[host] = now
   b.at = Math.max(b.at, now)

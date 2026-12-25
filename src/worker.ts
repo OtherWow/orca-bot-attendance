@@ -368,16 +368,47 @@ export function start(
   }
   let peers: Promise<void> | undefined
   let peerTimer: ReturnType<typeof setTimeout> | undefined
+  let peerEventTimer: ReturnType<typeof setTimeout> | undefined
+  let peerRerun = false
+  let peerRerunForce = false
   let lastAttempt = 0,
     lastFull = 0,
     failures = 0,
     lastOpen = 0,
     stableChecks = 0
+  function triggerRemotePoll() {
+    if (!peerRead || stopped) return
+    if (peers) {
+      peerRerun = true
+      peerRerunForce = true
+      return
+    }
+    const elapsed = clock() - lastAttempt
+    const minGap = failures ? peerDelay(failures, false, false, 1) : 2500
+    if (elapsed >= minGap || elapsed < 0) {
+      void pollPeers(true)
+      return
+    }
+    if (!peerEventTimer) {
+      peerEventTimer = setTimeout(() => {
+        peerEventTimer = undefined
+        void pollPeers(true)
+      }, minGap - elapsed)
+    }
+  }
   function pollPeers(force = false) {
     if (!peerRead || stopped) return
-    if (peers) return peers
+    if (peers) {
+      if (force) {
+        peerRerun = true
+        peerRerunForce = true
+      }
+      return peers
+    }
     const fullRead = peerRead
     clearTimeout(peerTimer)
+    clearTimeout(peerEventTimer)
+    peerEventTimer = undefined
     const asOf = clock()
     lastAttempt = asOf
     const hosts = [...new Set(book.bots.filter((b) => b.host !== 'local').map((b) => b.host))]
@@ -445,7 +476,24 @@ export function start(
       )
       .finally(() => {
         peers = undefined
-        if (stopped || period <= 0) return
+        if (stopped) return
+        if (peerRerun) {
+          const nextForce = peerRerunForce
+          peerRerun = false
+          peerRerunForce = false
+          if (failures > 0) {
+            const wait = peerDelay(failures, false, false, 1)
+            clearTimeout(peerEventTimer)
+            peerEventTimer = setTimeout(() => {
+              peerEventTimer = undefined
+              void pollPeers(nextForce)
+            }, wait)
+          } else {
+            void pollPeers(nextForce)
+          }
+          return
+        }
+        if (period <= 0) return
         const active =
           !!book.liveOnly?.length ||
           book.sessions.some((s) => !s.bot.startsWith('local/') && s.state !== 'done' && !s.lost)
@@ -673,32 +721,54 @@ export function start(
     const sid = sessionFromPane(e.paneKey)
     if (!sid || stopped) return
     await ready
-    if (
+    const wsMatches = (ws: string | undefined) => !!ws && (ws === e.workspaceId || ws === e.workspaceListId)
+    const hasRemoteBots = book.bots.some((b) => b.host !== 'local')
+    const localKnown =
+      book.bots.some((b) => b.host === 'local' && wsMatches(b.workspace)) ||
+      book.groups.some((g) => g.host === 'local' && wsMatches(g.workspace)) ||
+      book.sessions.some((s) => s.bot.startsWith('local/') && s.sid === sid)
+    const definiteRemote =
       peerRead &&
-      book.bots.some(
+      (book.bots.some(
         (b) =>
           b.host !== 'local' &&
-          (b.workspace === e.workspaceId ||
-            b.workspace === e.workspaceListId ||
-            book.sessions.some((s) => s.bot === b.id && s.sid === sid))
-      )
-    ) {
+          (wsMatches(b.workspace) || book.sessions.some((s) => s.bot === b.id && s.sid === sid))
+      ) ||
+        book.groups.some(
+          (g) =>
+            g.host !== 'local' &&
+            (wsMatches(g.workspace) ||
+              (!!e.workspaceId && g.id === g.host + '/' + e.workspaceId) ||
+              (!!e.workspaceListId && g.id === g.host + '/' + e.workspaceListId))
+        ) ||
+        (hasRemoteBots &&
+          !localKnown &&
+          ((typeof e.workspaceId === 'string' && /^(?:runtime|ssh):/i.test(e.workspaceId)) ||
+            (typeof e.workspaceListId === 'string' && /^(?:runtime|ssh):/i.test(e.workspaceListId)) ||
+            (sid.startsWith('bot-group-member-') &&
+              typeof e.workspaceId === 'string' &&
+              e.workspaceId.startsWith('folder:')))))
+    const ambiguousRemoteGroup =
+      peerRead &&
+      !definiteRemote &&
+      hasRemoteBots &&
+      !localKnown &&
+      sid.startsWith('bot-group-member-') &&
+      e.workspaceId == null
+    if (definiteRemote || ambiguousRemoteGroup) {
       // An event is only a hint. Ignore repeats of a verified state.
       const known = book.sessions.find((s) => !s.bot.startsWith('local/') && s.sid === sid)
       if (
-        known &&
-        !known.lost &&
-        known.state === e.state &&
-        e.mainAgent?.state === known.state &&
-        e.mainAgent.stateStartedAt === known.at
+        !(
+          known &&
+          !known.lost &&
+          known.state === e.state &&
+          e.mainAgent?.state === known.state &&
+          e.mainAgent.stateStartedAt === known.at
+        )
       )
-        return
-      if (
-        clock() - lastAttempt >= 2500 &&
-        (!failures || clock() - lastAttempt >= peerDelay(failures, false, false, 1))
-      )
-        void pollPeers()
-      return
+        triggerRemotePoll()
+      if (definiteRemote || !book.groups.some((g) => g.host === 'local')) return
     }
     if (
       peerRead &&
@@ -724,6 +794,7 @@ export function start(
     clearTimeout(checkTimer)
     clearTimeout(debounce)
     clearTimeout(peerTimer)
+    clearTimeout(peerEventTimer)
     command.dispose()
     releases.dispose()
     packed.dispose()

@@ -218,6 +218,7 @@ export type Page = {
   outside?: (Agent & { workspace: string; host: string })[]
   hosts: string[]
   omitted: string[]
+  partialHosts?: string[]
   partial: boolean
   rows: Workspace[]
 }
@@ -495,14 +496,27 @@ export function projectPeerPulse(raw: unknown): (Pulse[number] & { pane: string 
   const out: (Pulse[number] & { pane: string })[] = []
   for (const item of res.agents) {
     const a = asObj(item)
-    if (!a || a.kind !== 'chat' || a.hostId !== 'local' || typeof a.paneKey !== 'string') continue
-    out.push({
-      sid: typeof a.orcaSessionId === 'string' ? a.orcaSessionId : '',
-      workspace: typeof a.worktreeId === 'string' ? a.worktreeId : '',
-      state: typeof a.state === 'string' ? a.state : '',
-      updated: typeof a.updatedAt === 'number' ? a.updatedAt : Number.NaN,
-      pane: a.paneKey
-    })
+    if (!a || a.hostId !== 'local') continue
+    if (a.kind === 'chat') {
+      if (typeof a.paneKey !== 'string') continue
+      out.push({
+        sid: typeof a.orcaSessionId === 'string' ? a.orcaSessionId : '',
+        workspace: typeof a.worktreeId === 'string' ? a.worktreeId : '',
+        state: typeof a.state === 'string' ? a.state : '',
+        updated: typeof a.updatedAt === 'number' ? a.updatedAt : Number.NaN,
+        kind: 'chat',
+        pane: a.paneKey
+      })
+    } else if (a.kind === 'terminal') {
+      out.push({
+        sid: typeof a.orcaSessionId === 'string' ? a.orcaSessionId : '',
+        workspace: typeof a.worktreeId === 'string' ? a.worktreeId : '',
+        state: typeof a.state === 'string' ? a.state : '',
+        updated: typeof a.updatedAt === 'number' ? a.updatedAt : Number.NaN,
+        kind: 'terminal',
+        pane: typeof a.paneKey === 'string' ? a.paneKey : ''
+      })
+    }
   }
   return out
 }
@@ -512,7 +526,7 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
     execFile(
       orcaPaths().cli,
       args,
-      { env: childEnv(), timeout: 8500, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', windowsHide: true },
+      { env: childEnv(), timeout: 12_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', windowsHide: true },
       (err, out) => {
         if (err) return reject(new Error('metadata unavailable'))
         let parsed: unknown
@@ -987,7 +1001,7 @@ async function worktreePage(environment?: string) {
       '--since',
       '365d',
       '--limit',
-      '250',
+      '1000',
       '--json'
     ],
     projectWorktreePage
@@ -1011,9 +1025,19 @@ export async function collectPage(
     rows: local.rows.slice(),
     outside
   }
-  if (peers === null) return data
+  const partialHosts = new Set<string>(local.partialHosts ?? [])
+  if (local.partial) {
+    for (const h of data.hosts) partialHosts.add(h)
+    data.partial = false
+  }
+  if (peers === null) {
+    if (partialHosts.size) data.partialHosts = [...partialHosts]
+    return data
+  }
 
-  // Older Orca versions already include paired hosts in the local snapshot.
+  // Local `worktree ps --since` applies a tight 500ms budget per paired host and
+  // places slower servers in `omittedHostIds`. Always fall back to direct
+  // `--environment <id>` reads for any paired host not cleanly covered.
   const known = new Set<string>()
   const missing: { host: string; id: string }[] = []
   data.hostNames = {}
@@ -1022,7 +1046,7 @@ export async function collectPage(
     if (name.trim()) data.hostNames[host] = name.trim()
     if (known.has(host)) continue
     known.add(host)
-    if (!data.hosts.includes(host) && !data.omitted.includes(host)) missing.push({ host, id })
+    if (!data.hosts.includes(host) || partialHosts.has(host)) missing.push({ host, id })
   }
   data.knownPeers = [...known]
   const pages = await Promise.all(
@@ -1035,15 +1059,25 @@ export async function collectPage(
     })
   )
   for (const { host, peer } of pages) {
-    if (!peer || peer.partial || !peer.hosts.includes('local') || peer.omitted.includes('local')) {
-      data.omitted.push(host)
+    if (!peer || !peer.hosts.includes('local') || peer.omitted.includes('local')) {
+      if (!data.hosts.includes(host) && !data.omitted.includes(host)) data.omitted.push(host)
       continue
     }
     // Only this environment's own rows belong to it, never its nested peers.
-    data.hosts.push(host)
+    data.omitted = data.omitted.filter((h) => h !== host)
+    if (!data.hosts.includes(host)) {
+      data.hosts.push(host)
+    } else {
+      data.rows = data.rows.filter((r) => r.host !== host)
+      for (let i = outside.length - 1; i >= 0; i--) if (outside[i].host === host) outside.splice(i, 1)
+    }
+    if (peer.partial) partialHosts.add(host)
+    else partialHosts.delete(host)
     for (const row of peer.rows) if (row.host === 'local') data.rows.push({ ...row, host })
     for (const agent of peer.outside ?? []) if (agent.host === 'local') outside.push({ ...agent, host })
   }
+  if (partialHosts.size) data.partialHosts = [...partialHosts]
+  else delete data.partialHosts
   return data
 }
 
@@ -1285,13 +1319,14 @@ export function assemble(input: Inputs, now: number): Sample {
   const signals: Signal[] = [],
     history: Sample['turns'] = []
   if (!page || !hosts.size) warnings.push('主机状态不可用')
-  if (page?.partial) warnings.push('工作区列表已截断')
+  if (page?.partial || page?.partialHosts?.length) warnings.push('工作区列表已截断')
   if (page?.ownershipIncomplete) warnings.push('子会话归属待核实')
   if (page?.omitted?.length) warnings.push(page.omitted.length + ' 台主机未覆盖')
   if (!roster) warnings.push('本机 Bot 名册不可用')
   if (!members) warnings.push('本机群名册不可用')
   if (!turns) warnings.push('本机轮次时间不可用')
-  const covered = (host: string) => hosts.has(host) && !page?.omitted?.includes(host) && !page?.partial
+  const hostPartial = (host: string) => !!page?.partial || !!page?.partialHosts?.includes(host)
+  const covered = (host: string) => hosts.has(host) && !page?.omitted?.includes(host) && !hostPartial(host)
   const local = (id: string) => key('local', id)
   for (const r of roster ?? []) {
     bots.push({
@@ -1336,7 +1371,14 @@ export function assemble(input: Inputs, now: number): Sample {
   for (const r of rows) {
     if (r.group) {
       if (r.host !== 'local')
-        groups.push({ id: key(r.host, r.id), name: r.group, host: r.host, members: [], complete: false })
+        groups.push({
+          id: key(r.host, r.id),
+          name: r.group,
+          host: r.host,
+          ...(r.id ? { workspace: r.id } : {}),
+          members: [],
+          complete: false
+        })
     } else if (r.home && r.bot && r.host !== 'local') {
       bots.push({
         id: key(r.host, r.id),
@@ -1446,6 +1488,7 @@ export function assemble(input: Inputs, now: number): Sample {
       !!turns &&
       !!page &&
       !page.partial &&
+      !page.partialHosts?.length &&
       !!hosts.size &&
       page.omitted?.length === 0
   }
@@ -1454,14 +1497,29 @@ export function assemble(input: Inputs, now: number): Sample {
 // The documented environment selector accepts the UUID from runtime:<uuid>.
 // The list is a change detector only: updatedAt isn't a turn start or a finish.
 // Project only ownership/status fields and discard the raw buffer immediately.
-export type Pulse = { sid: string; workspace: string; state: string; updated: number }[]
+export type Pulse = {
+  sid: string
+  workspace: string
+  state: string
+  updated: number
+  kind?: 'chat' | 'terminal'
+}[]
 export async function peerPulse(host: string): Promise<Pulse> {
   if (!/^runtime:[a-f0-9-]{36}$/i.test(host)) throw new Error('unsupported host')
   const rows = await runOrcaCli(
     ['agent', 'list', '--environment', host.slice('runtime:'.length), '--json'],
     projectPeerPulse
   )
-  if (!Array.isArray(rows) || rows.some((x) => !x.sid || sessionFromPane(x.pane) !== x.sid))
+  if (
+    !Array.isArray(rows) ||
+    rows.some((x) => x.kind !== 'terminal' && (!x.sid || sessionFromPane(x.pane) !== x.sid))
+  )
     throw new Error('incomplete list')
-  return rows.map(({ sid, workspace, state, updated }) => ({ sid, workspace, state, updated }))
+  return rows.map(({ sid, workspace, state, updated, kind }) => ({
+    sid,
+    workspace,
+    state,
+    updated,
+    ...(kind ? { kind } : {})
+  }))
 }

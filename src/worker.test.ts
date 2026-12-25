@@ -949,7 +949,7 @@ function peerPage(state: Signal['state'] = 'done', at = t): NonNullable<Inputs['
     ]
   }
 }
-test('saved environments supplement only missing hosts and keep nested peers out of the sample', async () => {
+test('saved environments supplement missing and omitted hosts and keep nested peers out of the sample', async () => {
   const localPage = peerPage()
   const missing = 'runtime:' + uid
   const omitted = testId(8)
@@ -973,10 +973,11 @@ test('saved environments supplement only missing hosts and keep nested peers out
     ],
     async (id) => {
       reads.push(id)
+      if (id === omitted) return null
       return env
     }
   )
-  assert.deepEqual(reads, [uid])
+  assert.deepEqual(reads, [uid, omitted])
   assert.deepEqual(page.hosts, [...localPage.hosts, missing])
   assert.deepEqual(page.omitted, localPage.omitted)
   assert.deepEqual(page.knownPeers, [remoteHost, missing, 'runtime:' + omitted])
@@ -988,7 +989,7 @@ test('saved environments supplement only missing hosts and keep nested peers out
   assert.deepEqual(page.outside, [{ ...env.outside[0], host: missing }])
   assert.deepEqual([localPage, env], before)
 })
-test('failed, partial, omitted and non-local environment pages leave healthy rows verified', async () => {
+test('failed, partial, omitted and non-local environment pages leave healthy rows verified while retaining partial rows', async () => {
   const ids = [1, 2, 3, 4, 5].map(testId)
   const page = await collectPage(
     async () => input().page!,
@@ -1003,15 +1004,18 @@ test('failed, partial, omitted and non-local environment pages leave healthy row
     }
   )
   assert.equal(page.partial, false)
-  assert.deepEqual(page.hosts, ['local', 'runtime:' + ids[4]])
+  assert.deepEqual(page.hosts, ['local', 'runtime:' + ids[1], 'runtime:' + ids[4]])
+  assert.deepEqual(page.partialHosts, ['runtime:' + ids[1]])
   assert.deepEqual(
     page.omitted,
-    ids.slice(0, 4).map((id) => 'runtime:' + id)
+    [ids[0], ids[2], ids[3]].map((id) => 'runtime:' + id)
   )
   const sample = assemble({ ...input(), page }, t)
-  assert.equal(sample.bots.length, 4)
-  assert.ok(sample.bots.every((bot) => bot.ok))
-  assert.deepEqual(sample.warnings, ['4 台主机未覆盖'])
+  assert.equal(sample.bots.length, 6)
+  assert.ok(sample.bots.filter((bot) => bot.host === 'runtime:' + ids[4]).every((bot) => bot.ok))
+  assert.ok(sample.bots.filter((bot) => bot.host === 'runtime:' + ids[1]).every((bot) => !bot.ok))
+  assert.ok(sample.signals.some((sig) => sig.bot.startsWith('runtime:' + ids[1] + '/')))
+  assert.deepEqual(sample.warnings, ['工作区列表已截断', '3 台主机未覆盖'])
 })
 test('only confirmed unpairing retires the roster and freezes sessions without dropping history', async () => {
   const b = empty()
@@ -1720,11 +1724,11 @@ test('confirmed working without a valid start remains green without creating hou
     assert.equal(b.history.length, 0)
   }
 })
-test('stable hints advance verification only and all ownership or state changes force an authoritative read', () => {
+test('stable hints never fabricate seen and any fresh activity or state change forces authoritative read', () => {
   const b = empty()
   local(b, [], t)
   syncPeers(b, peerPage('working'), t + 10)
-  const h = { workspace: 'folder:peer', sid: solo, state: 'working', updated: t + 100 }
+  const h = { workspace: 'folder:peer', sid: solo, state: 'working', updated: t + 10 }
   assert.ok(checkPulse(b, remoteHost, [h], t + 200))
   assert.ok(checkPulse(b, remoteHost, [h], t + 300))
   assert.equal(b.sessions[0].seen, t + 10)
@@ -1733,18 +1737,26 @@ test('stable hints advance verification only and all ownership or state changes 
     [h, h],
     [{ ...h, sid: uid }],
     [{ ...h, state: 'done' }],
+    [{ ...h, updated: t + 350 }],
     [{ ...h, updated: t + 500 }],
-    [h, { ...h, workspace: 'work', sid: uid }]
+    [h, { ...h, workspace: 'work', sid: uid }],
+    [h, { workspace: 'work', sid: uid, state: 'working', updated: t + 5, kind: 'terminal' as const }]
   ]) {
     assert.equal(checkPulse(b, remoteHost, hint, t + 400), false)
   }
+  assert.equal(b.sessions[0].seen, t + 10)
   assert.equal(b.remoteAt, t + 300)
   assert.equal(b.peerSeenAt?.[remoteHost], t + 300)
   syncPeers(b, null, t + 500)
   assert.equal(summaryOf(b, t + 500).active, 0)
   assert.equal(describe(b, b.bots.at(-1)!, '', t + 500).today, 10)
+  // Transient outage within PEER_TTL recovers cleanly when exact same state & start return.
   syncPeers(b, peerPage('working'), t + 1000)
-  assert.equal(describe(b, b.bots.at(-1)!, '', t + 1100).today, 110)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 1100).today, 1100)
+  // Outage longer than PEER_TTL still fails closed and does not bill the missing gap.
+  syncPeers(b, null, t + 1200)
+  syncPeers(b, peerPage('working'), t + 1200 + PEER_TTL + 100)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 1200 + PEER_TTL + 200).today, 1000 + 100)
 })
 test('a fresh disappearance is uncertain until reconfirmed; the old gap then affects only history', () => {
   const b = empty()
@@ -2613,8 +2625,11 @@ test('in-memory CLI projections match closed schemas including Windows group pat
       ]
     }
   })
-  assert.equal(pulse.length, 1)
+  assert.equal(pulse.length, 2)
   assert.equal(pulse[0].sid, sid)
+  assert.equal(pulse[0].kind, 'chat')
+  assert.equal(pulse[1].sid, uid)
+  assert.equal(pulse[1].kind, 'terminal')
 })
 
 test('querySqlite executes read-only WAL queries with json_each, ->> and Windows workspace bindings', async () => {
@@ -3433,7 +3448,7 @@ import {
 test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.6')
+  assert.equal(VERSION, '1.5.7')
   assert.equal(manifest.version, VERSION)
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
@@ -3911,14 +3926,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.7']) {
+    for (const after of [VERSION, '1.5.8']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.7')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.8')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3968,13 +3983,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.7' })
+  const partial = releaseFixture({ after: '1.5.8' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.7')
+  assert.equal(result.current, '1.5.8')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.7')
+  assert.equal(result.message, '已更新至 v1.5.8')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
@@ -4599,4 +4614,224 @@ test('restore strips legacy unreadHistory field from persisted v1.5.3 snapshots'
   const encoded = deflateRawSync(JSON.stringify(legacy)).toString('base64')
   const restored = restore(encoded) as Record<string, unknown>
   assert.equal('unreadHistory' in restored, false)
+})
+
+test('collectPage retries omitted paired hosts directly and clears omitted when fallback succeeds', async () => {
+  const slowId = testId(7)
+  const slowHost = 'runtime:' + slowId
+  const localPage = input().page!
+  localPage.omitted.push(slowHost)
+  const envPage = input().page!
+  const reads: string[] = []
+  const merged = await collectPage(
+    async () => localPage,
+    async () => [{ id: slowId, name: 'Remote Cloud' }],
+    async (id) => {
+      reads.push(id)
+      return envPage
+    }
+  )
+  assert.deepEqual(reads, [slowId])
+  assert.deepEqual(merged.hosts, ['local', slowHost])
+  assert.deepEqual(merged.omitted, [])
+  assert.equal(merged.hostNames?.[slowHost], 'Remote Cloud')
+  assert.ok(merged.rows.some((r) => r.host === slowHost && r.home))
+})
+
+test('collectPage replaces truncated local paired rows and syncPeers keeps recovered peers healthy', async () => {
+  const localPage = peerPage('working')
+  localPage.partial = true
+  const freshEnv = input().page!
+  freshEnv.rows[0].agents = [chat(uid, 'working', t + 50)]
+  const merged = await collectPage(
+    async () => localPage,
+    async () => [{ id: solo, name: 'Remote Server' }],
+    async () => freshEnv
+  )
+  assert.equal(merged.partial, false)
+  assert.deepEqual(merged.partialHosts, ['local'])
+  assert.equal(merged.hosts.filter((h) => h === remoteHost).length, 1)
+  const remoteRows = merged.rows.filter((r) => r.host === remoteHost)
+  assert.equal(remoteRows.length, 2)
+  assert.equal(remoteRows[0].agents[0].sid, uid)
+
+  const b = empty()
+  local(b, [], t + 100)
+  syncPeers(b, merged, t + 100)
+  const remoteBot = b.bots.find((bot) => bot.host === remoteHost && bot.workspace === 'folder:b')!
+  assert.equal(remoteBot.ok, true)
+  assert.equal(b.remoteAt, t + 100)
+  assert.equal(b.peerSeenAt?.[remoteHost], t + 100)
+  assert.deepEqual(b.remoteWarnings, [])
+  assert.equal(describe(b, remoteBot, '', t + 150).state, 'working')
+})
+
+test('transient host omission and consecutive partial polls recover continuous work within PEER_TTL but fail closed on state change', () => {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage('working', t), t + 20_000)
+  // Transient 500ms omission drops remoteHost for one poll.
+  syncPeers(b, { ...input().page!, omitted: [remoteHost] }, t + 45_000)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 45_000).state, 'unknown')
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 45_000).today, 20_000)
+  // A consecutive partial poll missing this bot still preserves recheck within PEER_TTL.
+  syncPeers(
+    b,
+    { ...input().page!, hosts: ['local', remoteHost], partialHosts: [remoteHost] },
+    t + 55_000
+  )
+  assert.equal(b.sessions[0].recheck, true)
+  // Host returns cleanly within PEER_TTL with identical state & start: continuous work preserved.
+  syncPeers(b, peerPage('working', t), t + 65_000)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 65_000).state, 'working')
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 65_000).today, 65_000)
+  assert.equal(b.history.length, 0)
+  // Another transient omission followed by a different turn end still fails closed.
+  syncPeers(b, { ...input().page!, omitted: [remoteHost] }, t + 85_000)
+  syncPeers(b, peerPage('done', t + 90_000), t + 95_000)
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 95_000).state, 'idle')
+  assert.equal(describe(b, b.bots.at(-1)!, '', t + 95_000).today, 65_000)
+  assert.equal(b.history[0].result, 'lost')
+  assert.equal(b.history[0].until, t + 65_000)
+})
+
+test('checkPulse detects active or newly finished terminal workers and forces authoritative read on working updates', () => {
+  const b = empty()
+  local(b, [], t)
+  syncPeers(b, peerPage('working', t), t + 1000)
+  const quietChat = { workspace: 'folder:peer', sid: solo, state: 'working', updated: t + 1000, kind: 'chat' as const }
+  const oldTerminal = { workspace: 'work/repo', sid: uid, state: 'done', updated: t + 500, kind: 'terminal' as const }
+  // Quiet working row (updated <= remoteAt) + old idle terminal passes without mutating s.seen.
+  assert.equal(checkPulse(b, remoteHost, [quietChat, oldTerminal], t + 25_000), true)
+  assert.equal(b.sessions[0].seen, t + 1000)
+  // Fresh working activity (updated > remoteAt) forces authoritative worktree ps read (never fabricates seen).
+  assert.equal(
+    checkPulse(b, remoteHost, [{ ...quietChat, updated: t + 30_000 }, oldTerminal], t + 35_000),
+    false
+  )
+  assert.equal(b.sessions[0].seen, t + 1000)
+  // Newly finished terminal worker (updated > remoteAt) forces fullRead immediately.
+  assert.equal(
+    checkPulse(b, remoteHost, [quietChat, { ...oldTerminal, updated: t + 30_000 }], t + 35_000),
+    false
+  )
+  // Active terminal worker forces fullRead immediately even if updated <= remoteAt.
+  assert.equal(
+    checkPulse(b, remoteHost, [quietChat, { ...oldTerminal, state: 'working', updated: t + 500 }], t + 35_000),
+    false
+  )
+  assert.equal(b.sessions[0].seen, t + 1000)
+})
+
+test('pollPeers queues rerun during in-flight remote reads and handles remote group/child events', async () => {
+  let now = t
+  let full = 0
+  let pulses = 0
+  let releaseSecond!: () => void
+  let secondGate: Promise<void> | null = null
+  const groupWs = 'folder:' + testId(9)
+  const remoteGroupSid = 'bot-group-member-' + testId(9)
+  let state: Signal['state'] = 'done'
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => input(),
+          () => now,
+          0,
+          async () => {
+            full++
+            if (full === 2 && secondGate) await secondGate
+            const p = peerPage(state, now)
+            p.rows.push({
+              host: remoteHost,
+              id: groupWs,
+              home: false,
+              bot: '',
+              group: '远端群',
+              agents: []
+            })
+            return p
+          },
+          async () => {
+            pulses++
+            return [{ workspace: 'folder:peer', sid: solo, state, updated: now, kind: 'chat' as const }]
+          }
+        )
+      },
+      deactivate() {
+        return stop()
+      }
+    },
+    { host: mockHost() }
+  )
+  try {
+    await worker.request('attendance.read')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(full, 1)
+    assert.equal(pulses, 0)
+
+    // Remote group workspace event triggers forced fullRead (bypassing pulse).
+    secondGate = new Promise<void>((resolve) => {
+      releaseSecond = resolve
+    })
+    now += 5000
+    state = 'working'
+    await worker.emit('agent.status.changed', {
+      workspaceId: groupWs,
+      paneKey: 'structured-agent-session-' + remoteGroupSid + ':1',
+      state: 'working',
+      receivedAt: now,
+      mainAgent: { state: 'working', stateStartedAt: now }
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(full, 2)
+    assert.equal(pulses, 0)
+
+    // Another remote event arriving while poll #2 is in-flight queues rerun #3 instead of dropping.
+    now += 1000
+    state = 'done'
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'runtime:' + solo + '/child-wt',
+      paneKey: 'structured-agent-session-' + uid + ':1',
+      state: 'done',
+      receivedAt: now,
+      mainAgent: { state: 'done', stateStartedAt: now }
+    })
+    releaseSecond()
+    await new Promise((r) => setTimeout(r, 25))
+    assert.equal(full, 3)
+    assert.equal(pulses, 0)
+
+    // Throttled remote event within 2.5s schedules a follow-up fullRead instead of dropping.
+    now += 2450
+    state = 'working'
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'folder:peer',
+      paneKey: 'structured-agent-session-' + solo + ':1',
+      state: 'working',
+      receivedAt: now,
+      mainAgent: { state: 'working', stateStartedAt: now }
+    })
+    assert.equal(full, 3)
+    await new Promise((r) => setTimeout(r, 120))
+    assert.equal(full, 4)
+    assert.equal(pulses, 0)
+
+    // Unrelated local workspace event must NOT trigger remote poll.
+    now += 5000
+    await worker.emit('agent.status.changed', {
+      workspaceId: 'local-unrelated-repo',
+      paneKey: 'structured-agent-session-' + testId(8) + ':1',
+      state: 'working',
+      receivedAt: now,
+      mainAgent: { state: 'working', stateStartedAt: now }
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(full, 4)
+  } finally {
+    await worker.deactivate()
+  }
 })
