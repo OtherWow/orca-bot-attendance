@@ -1949,7 +1949,7 @@ button.member.working:hover {
   cursor: pointer;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
-.pill-btn.needs {
+.pill.needs {
   color: var(--ny-text);
   background: color-mix(in srgb, var(--ny-2) 13%, var(--surface));
   border-color: color-mix(in srgb, var(--ny-2) 26%, transparent);
@@ -1957,12 +1957,12 @@ button.member.working:hover {
 .pill-btn.needs:hover {
   background: color-mix(in srgb, var(--ny-2) 22%, var(--surface));
 }
-.pill-btn.needs.muted {
+.pill.needs.muted {
   color: var(--dim);
   background: var(--panel);
   border-color: var(--edge);
 }
-.pill-btn.unread {
+.pill.unread {
   color: var(--unread);
   background: color-mix(in srgb, var(--unread) 12%, var(--surface));
   border-color: color-mix(in srgb, var(--unread) 24%, transparent);
@@ -2475,81 +2475,23 @@ main.timeline-hidden #overviewBoard {
   background: var(--surface);
   border-radius: 10px;
   overflow: hidden;
-  transition: border-color 0.16s ease;
-}
-.ov-col.is-pulse {
-  border-color: var(--blue);
 }
 .ov-head {
   flex: none;
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 7px 10px;
+  padding: 6px 9px;
   background: var(--toolbar);
   border-bottom: 1px solid var(--rule);
   min-width: 0;
 }
-.ov-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
+.ov-pill {
   flex: none;
-  background: currentColor;
-}
-.ov-col[data-col='working'] .ov-dot {
-  color: var(--mint);
-}
-.ov-col[data-col='needs'] .ov-dot {
-  color: var(--ny-2);
-}
-.ov-col[data-col='unread'] .ov-dot {
-  color: var(--unread);
-}
-.ov-head strong {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text);
-  white-space: nowrap;
-}
-.ov-count {
-  font-size: 11px;
-  line-height: 16px;
-  padding: 0 5px;
-  border-radius: 9px;
-  background: var(--panel);
-  border: 1px solid var(--rule);
-  color: var(--dim);
-  flex: none;
-}
-.ov-col[data-col='working'] .ov-count.has-items {
-  color: var(--mint);
-  background: #18392c;
-  border-color: color-mix(in srgb, var(--mint) 24%, transparent);
-}
-.ov-col[data-col='needs'] .ov-count.has-items {
-  color: var(--ny-text);
-  background: #403421;
-  border-color: color-mix(in srgb, var(--ny-2) 28%, transparent);
-}
-.ov-col[data-col='unread'] .ov-count.has-items {
-  color: var(--unread);
-  background: #213a4c;
-  border-color: color-mix(in srgb, var(--unread) 26%, transparent);
-}
-.light .ov-col[data-col='working'] .ov-count.has-items {
-  color: #0e6849;
-  background: #e2f5ed;
-}
-.light .ov-col[data-col='needs'] .ov-count.has-items {
-  color: var(--ny-text);
-  background: #fff2d9;
-}
-.light .ov-col[data-col='unread'] .ov-count.has-items {
-  color: var(--unread);
-  background: #e1f1fc;
 }
 .ov-head-extra {
+  margin-left: auto;
+  flex: none;
   font-size: 11px;
   color: var(--soft);
   white-space: nowrap;

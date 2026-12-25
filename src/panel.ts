@@ -262,7 +262,7 @@ function renderOverviewBoard(
     summary.tasks > summary.active ? `<span class="ov-head-extra">${summary.tasks} 并发</span>` : ''
   patchOverviewCol(
     'working',
-    `<div class="ov-head"><b class="ov-dot"></b><strong>进行中</strong><span class="ov-count mono${workingRows.length ? ' has-items' : ''}">${workingRows.length}</span>${workingExtra}</div><div class="ov-list">${workingHtmlRows || '<div class="ov-empty">' + workingEmpty + '</div>'}</div>`
+    `<div class="ov-head"><span class="pill live ov-pill">进行中 ${workingRows.length}</span>${workingExtra}</div><div class="ov-list">${workingHtmlRows || '<div class="ov-empty">' + workingEmpty + '</div>'}</div>`
   )
 
   const activeNeedList = localScope
@@ -280,7 +280,7 @@ function renderOverviewBoard(
       : '当前没有待你确认的事项'
   patchOverviewCol(
     'needs',
-    `<div class="ov-head"><b class="ov-dot"></b><strong>等我确认</strong><span class="ov-count mono${activeNeedList.length ? ' has-items' : ''}">${activeNeedList.length}</span>${needsDrawerLink}</div><div class="ov-list">${activeNeedList.length ? activeNeedList.map((n) => needRowHtml(n, 'active')).join('') : '<div class="ov-empty">' + needsEmpty + '</div>'}</div>`
+    `<div class="ov-head"><span class="pill needs ov-pill">等我确认 ${activeNeedList.length}</span>${needsDrawerLink}</div><div class="ov-list">${activeNeedList.length ? activeNeedList.map((n) => needRowHtml(n, 'active')).join('') : '<div class="ov-empty">' + needsEmpty + '</div>'}</div>`
   )
 
   const unreadList = localScope ? currentUnreadReplies : []
@@ -291,7 +291,7 @@ function renderOverviewBoard(
   const unreadEmpty = !localScope ? '仅展示本机未读答复' : '暂无已答复待看会话'
   patchOverviewCol(
     'unread',
-    `<div class="ov-head"><b class="ov-dot"></b><strong>已答复待看</strong><span class="ov-count mono${unreadList.length ? ' has-items' : ''}">${unreadList.length}</span>${unreadAllBtn}</div><div class="ov-list">${unreadList.length ? unreadList.map((r) => unreadRowHtml(r)).join('') : '<div class="ov-empty">' + unreadEmpty + '</div>'}</div>`
+    `<div class="ov-head"><span class="pill unread ov-pill">已答复待看 ${unreadList.length}</span>${unreadAllBtn}</div><div class="ov-list">${unreadList.length ? unreadList.map((r) => unreadRowHtml(r)).join('') : '<div class="ov-empty">' + unreadEmpty + '</div>'}</div>`
   )
 }
 function renderNeedsDrawer() {
@@ -661,6 +661,7 @@ function render() {
   const mainEl = document.querySelector('main')!
   mainEl.classList.toggle('timeline-hidden', !showTimeline)
   mainEl.classList.toggle('overview-hidden', !showOverviewBoard)
+  document.querySelector<HTMLElement>('header .signal')!.hidden = showOverviewBoard
   $('tools').hidden = !showTimeline
   viewport.hidden = !showTimeline
   $('collapsedHint').hidden = showOverviewBoard || showTimeline
@@ -2062,18 +2063,6 @@ tip.addEventListener('pointerleave', () => {
 })
 const needsPillEl = $<HTMLButtonElement>('needsPill')
 const unreadPillEl = $<HTMLButtonElement>('unreadPill')
-let pulseTimer = 0
-function focusOverviewCol(colName: 'needs' | 'unread') {
-  const col = $('overviewBoard').querySelector<HTMLElement>(`.ov-col[data-col="${colName}"]`)
-  if (!col) return
-  col.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-  $('overviewBoard')
-    .querySelectorAll('.ov-col.is-pulse')
-    .forEach((el) => el.classList.remove('is-pulse'))
-  col.classList.add('is-pulse')
-  clearTimeout(pulseTimer)
-  pulseTimer = window.setTimeout(() => col.classList.remove('is-pulse'), 900)
-}
 needsPillEl.addEventListener('pointerenter', (e) => {
   if (showOverviewBoard || e.pointerType !== 'mouse' || pinned) return
   showNeedsPillTip(false)
@@ -2082,11 +2071,7 @@ needsPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'needs-pill') scheduleDismiss()
 })
 needsPillEl.onclick = () => {
-  if (showOverviewBoard) {
-    dismiss()
-    focusOverviewCol('needs')
-    return
-  }
+  if (showOverviewBoard) return
   if (pinned && interactiveMode === 'needs-pill') dismiss()
   else showNeedsPillTip(true)
 }
@@ -2098,11 +2083,7 @@ unreadPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'unread-pill') scheduleDismiss()
 })
 unreadPillEl.onclick = () => {
-  if (showOverviewBoard) {
-    dismiss()
-    focusOverviewCol('unread')
-    return
-  }
+  if (showOverviewBoard) return
   if (pinned && interactiveMode === 'unread-pill') dismiss()
   else showUnreadPillTip(true)
 }

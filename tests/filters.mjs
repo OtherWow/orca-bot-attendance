@@ -1080,28 +1080,47 @@ try {
   // Verify opt-in 3-column overview board & collapsible timeline toggle.
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
-  // Default state: overview board OFF, timeline ON, unchanged upstream layout
+  // Default state: overview board OFF, timeline ON, header signal pill row visible
   assert.ok(await page.isHidden('#overviewBoard'))
   assert.ok(await page.isHidden('#collapsedHint'))
+  assert.ok(await page.isVisible('header .signal'))
+  assert.ok(await page.isVisible('#active'))
+  assert.ok(await page.isVisible('#needsPill'))
+  assert.ok(await page.isVisible('#unreadPill'))
   assert.ok(await page.isVisible('#tools'))
   assert.ok(await page.isVisible('#viewport'))
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'false')
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
 
-  // Enable 3-column overview board via 「自定义」 switch and verify persistence
+  // Enable 3-column overview board via 「自定义」 switch: hides redundant header pill row & persists
   await page.click('#filter')
   await page.click('#toggleOverview')
   assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
   assert.ok(await page.isVisible('#overviewBoard'))
+  assert.ok(await page.isHidden('header .signal'), 'header pill row must hide when overview board is ON')
+  assert.ok(await page.isHidden('#active'))
+  assert.ok(await page.isHidden('#needsPill'))
+  assert.ok(await page.isHidden('#unreadPill'))
   await page.click('#filter')
 
   const colWorking = page.locator('#overviewBoard .ov-col[data-col="working"]')
   const colNeeds = page.locator('#overviewBoard .ov-col[data-col="needs"]')
   const colUnread = page.locator('#overviewBoard .ov-col[data-col="unread"]')
-  assert.equal(await colWorking.locator('.ov-count').innerText(), '5')
-  assert.equal(await colNeeds.locator('.ov-count').innerText(), '2')
-  assert.equal(await colUnread.locator('.ov-count').innerText(), '2')
+  // Each column header renders dot + label + count inside one native .pill chip (no separate .ov-count badge)
+  assert.equal(await page.locator('#overviewBoard .ov-count').count(), 0)
+  assert.equal(await colWorking.locator('.ov-head .pill.live.ov-pill').innerText(), '进行中 5')
+  assert.equal(await colWorking.locator('.ov-head .ov-head-extra').innerText(), '6 并发')
+  assert.equal(await colNeeds.locator('.ov-head .pill.needs.ov-pill').innerText(), '等我确认 2')
+  assert.equal(await colUnread.locator('.ov-head .pill.unread.ov-pill').innerText(), '已答复待看 2')
+  for (const col of [colWorking, colNeeds, colUnread]) {
+    const hasDot = await col.locator('.ov-head .ov-pill').evaluate((el) => {
+      const before = getComputedStyle(el, '::before')
+      const style = getComputedStyle(el)
+      return before.width === '6px' && before.height === '6px' && parseFloat(style.borderTopWidth) >= 1
+    })
+    assert.ok(hasDot, 'column header pill must reuse native pill dot + border styling')
+  }
   // Local active Bot shows concurrency badge ×2 and local jump button; remote Bots show host label and NO jump button
   const localWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Local' })
   assert.equal(await localWorkingRow.locator('.ov-concur').innerText(), '×2')
@@ -1119,33 +1138,24 @@ try {
   await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
   await page.click('#close')
 
-  // Pill hover/click does not open redundant floating popover while overview board is ON
-  const needsPillBox = await page.locator('#needsPill').boundingBox()
-  await page.mouse.move(needsPillBox.x + needsPillBox.width / 2, needsPillBox.y + needsPillBox.height / 2)
-  assert.ok(await page.isHidden('#tip'))
-  await page.click('#needsPill')
-  assert.ok(await page.isHidden('#tip'))
-  await page.click('#unreadPill')
-  assert.ok(await page.isHidden('#tip'))
-
   // Needs column inline actions: jump, ignore, and drawer restore
   await colNeeds.locator('[data-jump-kind]').first().click()
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 2)
   await colNeeds.locator('[data-ignore-need="ny-1"]').click()
-  assert.equal(await colNeeds.locator('.ov-count').innerText(), '1')
+  assert.equal(await colNeeds.locator('.ov-head .ov-pill').innerText(), '等我确认 1')
   assert.match(await colNeeds.locator('[data-open-needs-drawer]').innerText(), /管理已忽略 \(1\)/)
   await colNeeds.locator('[data-open-needs-drawer]').click()
   await page.getByRole('dialog', { name: '等我确认' }).waitFor()
   await page.locator('#detail [data-restore-need="ny-1"]').click()
   await page.click('#close')
-  assert.equal(await colNeeds.locator('.ov-count').innerText(), '2')
+  assert.equal(await colNeeds.locator('.ov-head .ov-pill').innerText(), '等我确认 2')
 
   // Unread column inline actions: jump (marks read + jumps), single dismiss, and mark all read
   await colUnread.locator('[data-jump-kind="group"]').click()
-  assert.equal(await colUnread.locator('.ov-count').innerText(), '1')
+  assert.equal(await colUnread.locator('.ov-head .ov-pill').innerText(), '已答复待看 1')
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.at(-1).kind), 'group')
   await colUnread.locator('[data-dismiss-reply]').first().click()
-  assert.equal(await colUnread.locator('.ov-count').innerText(), '0')
+  assert.equal(await colUnread.locator('.ov-head .ov-pill').innerText(), '已答复待看 0')
   assert.match(await colUnread.locator('.ov-empty').innerText(), /暂无已答复待看会话/)
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
@@ -1153,7 +1163,7 @@ try {
   })
   await colUnread.locator('[data-dismiss-all-replies="1"]').waitFor()
   await colUnread.locator('[data-dismiss-all-replies="1"]').click()
-  assert.equal(await colUnread.locator('.ov-count').innerText(), '0')
+  assert.equal(await colUnread.locator('.ov-head .ov-pill').innerText(), '已答复待看 0')
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
     window.mock.notify({ key: 'panel.dismissedReplies' })
@@ -1234,9 +1244,9 @@ try {
       )
       assert.deepEqual(overflow, [], 'overview board overflow at ' + width + 'px')
     }
-    await checkContrast(colWorking.locator('.ov-count'), false)
-    await checkContrast(colNeeds.locator('.ov-count'), false)
-    await checkContrast(colUnread.locator('.ov-count'), false)
+    await checkContrast(colWorking.locator('.ov-pill'), false)
+    await checkContrast(colNeeds.locator('.ov-pill'), false)
+    await checkContrast(colUnread.locator('.ov-pill'), false)
   }
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
@@ -1285,12 +1295,16 @@ try {
   assert.ok(await page.isHidden('#collapsedHint'))
   assert.ok(await page.isVisible('#overviewBoard'))
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
-  // Restore defaults cleanly
+  // Restore defaults cleanly: header signal pill row becomes visible again
   await page.click('#filter')
   await page.click('#toggleTimeline')
   await page.click('#toggleOverview')
   await page.click('#filter')
   assert.ok(await page.isHidden('#overviewBoard'))
+  assert.ok(await page.isVisible('header .signal'), 'header pill row must reappear when overview board is OFF')
+  assert.ok(await page.isVisible('#active'))
+  assert.ok(await page.isVisible('#needsPill'))
+  assert.ok(await page.isVisible('#unreadPill'))
   assert.ok(await page.isVisible('#viewport'))
   console.log('PASS 3-column overview board, collapsible timeline, escaping, delegation, persistence and responsive layout')
   assert.deepEqual(errors, [])
