@@ -3445,11 +3445,18 @@ import {
   updater
 } from './update.ts'
 
-test('the manifest, fallback version, footer and update dialog agree before the worker responds', () => {
+test('the release manifest matches Marketplace searches by name with or without a space and by id', () => {
   const manifest = JSON.parse(fs.readFileSync(join(pluginRoot, 'orca-plugin.json'), 'utf8'))
-  const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.5.7')
   assert.equal(manifest.version, VERSION)
+  const fields = [manifest.name, manifest.id, manifest.description]
+  for (const query of ['Bot工作面板', 'Bot 工作面板', '工作面板', 'bot-attendance']) {
+    assert.ok(fields.some((s) => s.toLowerCase().includes(query.toLowerCase())), query)
+  }
+})
+
+test('the fallback version, footer and update dialog agree before the worker responds', () => {
+  const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
+  assert.equal(VERSION, '1.5.8')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion">当前版本 v' + VERSION + '<'))
   assert.equal(updater().request('status').current, VERSION)
@@ -3926,14 +3933,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.5.8']) {
+    for (const after of [VERSION, '1.5.9']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.8')
+      assert.equal(result.message, after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.5.9')
       assert.match(result.notes, after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -3983,13 +3990,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.5.8' })
+  const partial = releaseFixture({ after: '1.5.9' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.5.8')
+  assert.equal(result.current, '1.5.9')
   assert.equal(result.version, '1.6.0')
-  assert.equal(result.message, '已更新至 v1.5.8')
+  assert.equal(result.message, '已更新至 v1.5.9')
   assert.match(result.notes, /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

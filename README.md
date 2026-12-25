@@ -6,7 +6,7 @@
 
 支持 **macOS** 与 **Windows**，需要 Orca 1.4.311 或更高版本。插件使用内置 Node.js `node:sqlite` 只读模块与内存投影，无需额外安装 `sqlite3` 或 `jq`。
 
-在 Orca 的 **Settings → Plugins** 打开插件市场（Marketplace），搜索「Bot 工作面板」，核对发布者 OtherWow 和所需权限后安装。也可以直接从 GitHub 安装。
+在 Orca 的 **Settings → Plugins** 打开插件市场（Marketplace），搜索「Bot工作面板」或「工作面板」，核对发布者 OtherWow 和所需权限后安装。也可以直接从 GitHub 安装。
 
 ```sh
 orca plugin install OtherWow/orca-bot-attendance
