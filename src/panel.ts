@@ -443,6 +443,11 @@ function options(el: HTMLSelectElement, list: [string, string][], value = el.val
   el.parentElement!.classList.toggle('selected', !!el.value)
 }
 function render() {
+  const action = visibleAction()
+  renderPanel()
+  restoreVisibleAction(action)
+}
+function renderPanel() {
   now = Date.now()
   const hosts = [...new Set([...book.bots, ...book.groups].map((b) => b.host))]
   options(
@@ -1324,12 +1329,28 @@ function memberCard(r: Row) {
     ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
     <div class="profile-foot"><small class="profile-hint">${t('historyPrompt')}</small>${jumpAction}</div>`
 }
+function placeMemberCard(button: HTMLButtonElement) {
+  const rect = button.getBoundingClientRect()
+  const right = rect.right + 8
+  const width = tip.offsetWidth
+  const beside = right + width <= innerWidth - 6
+  // Leave a 6px gap both at the trigger and at the viewport edge.
+  const above = rect.top - 12
+  const below = innerHeight - rect.bottom - 12
+  const space = beside ? innerHeight - 12 : Math.max(above, below)
+  tip.style.setProperty('--card-space', space + 'px')
+  const height = tip.getBoundingClientRect().height
+  const top = beside ? rect.top - 6 : below >= above ? rect.bottom + 6 : rect.top - height - 6
+  tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
+  tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
+}
 function showMemberCard(button: HTMLButtonElement, fromTick = false) {
   const row = visibleRows.find((r) => r.bot.id === button.dataset.bot)
   if (!row || !chart.contains(button) || drawer.open || upgrade.open) return dismiss()
-  if (fromTick && tipCloseTimer !== 0) return
+  if (fromTick && tipCloseTimer !== 0) return placeMemberCard(button)
   if (!fromTick) cancelDismiss()
-  if (hotMember !== button) {
+  const changed = hotMember !== button
+  if (changed) {
     dismiss()
     clearProbe()
     hotMember = button
@@ -1350,23 +1371,15 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
     if (todayEl?.dataset.profileBot === row.bot.id && elapsedEl && stateEl?.textContent === nextState) {
       if (todayEl.textContent !== nextToday) todayEl.textContent = nextToday
       if (elapsedEl.textContent !== nextElapsed) elapsedEl.textContent = nextElapsed
-      return
+      return placeMemberCard(button)
     }
   }
   $('tipText').setAttribute('role', 'group')
   $('tipText').setAttribute('aria-label', row.bot.name)
   updateActions($('tipText'), memberCard(row))
   tip.hidden = false
-  if (fromTick) return
-  const rect = button.getBoundingClientRect()
-  const { width, height } = tip.getBoundingClientRect()
-  const right = rect.right + 8
-  const beside = right + width <= innerWidth - 6
-  const below = rect.bottom + 6
-  const useBelow = below + height <= innerHeight - 6 || innerHeight - rect.bottom >= rect.top
-  const top = beside ? rect.top - 6 : useBelow ? below : rect.top - height - 6
-  tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
-  tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
+  if (changed) $('tipText').scrollTop = 0
+  placeMemberCard(button)
 }
 function showTip(button: HTMLElement) {
   cancelDismiss()
@@ -1942,6 +1955,7 @@ function hover(e: PointerEvent) {
   if (member) {
     cancelDismiss()
     if (hotMember !== member) showMemberCard(member)
+    else if (e.type === 'pointerover') placeMemberCard(member)
     return
   }
   const old = choices,
@@ -2003,11 +2017,38 @@ unreadPillEl.onclick = (e) => {
     if (!e.detail) enterCard(unreadPillEl)
   }
 }
-function handleInteractiveAction(e: Event) {
-  const el = (e.target as Element).closest<HTMLElement>(
+function actionButton(e: Event) {
+  if (!(e.target instanceof Element)) return null
+  return e.target.closest<HTMLElement>(
     '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer]'
   )
+}
+// Native Space activation spans two events. Neither a replacement button
+// nor a button scrolled out of view may consume the pending key release.
+let spaceAction: HTMLElement | null = null
+document.addEventListener('keydown', (e) => {
+  if (e.key !== ' ' && e.key !== 'Enter') return
+  if (e.key === ' ' && !e.repeat) spaceAction = null
+  const button = actionButton(e)
+  if (!button) return
+  if (e.repeat || !centerHit(button)) {
+    e.preventDefault()
+    return
+  }
+  if (e.key === ' ') spaceAction = button
+})
+document.addEventListener('keyup', (e) => {
+  if (e.key !== ' ') return
+  const button = actionButton(e)
+  if (button && (button !== spaceAction || !centerHit(button))) e.preventDefault()
+  spaceAction = null
+})
+function handleInteractiveAction(e: MouseEvent) {
+  const el = actionButton(e)
   if (!el) return false
+  // Recheck at activation, including assistive clicks without key events.
+  // A real pointer can also hit a visible edge of a partly clipped button.
+  if (!e.detail && !centerHit(el)) return true
   if (el.dataset.openNeedsDrawer) {
     openNeedsDrawer()
     return true
@@ -2058,7 +2099,7 @@ tip.addEventListener('keydown', (e) => {
   if (
     e.shiftKey
       ? e.target === $('tipText') || e.target === buttons[0]
-      : e.target === buttons[buttons.length - 1]
+      : !buttons.length || e.target === buttons[buttons.length - 1]
   ) {
     e.preventDefault()
     dismiss()
@@ -2092,6 +2133,12 @@ document.addEventListener('pointerdown', (e) => {
   if (!hit(e) && !needSegment(e)) dismiss()
 })
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && hotMember && e.target === hotMember) {
+    e.preventDefault()
+    pinned = true
+    enterCard(hotMember)
+    return
+  }
   const data = e.key === 'Enter' && segment(e) ? byKey.get(segment(e)!.dataset.key!) : undefined
   if (data?.cluster) {
     e.preventDefault()
@@ -2680,12 +2727,23 @@ function rememberLocale(report: LocaleReport) {
   // Shared state is only for the worker. Each frame renders its own Orca locale.
   if (newerLocale(report, latestLocale)) latestLocale = report
 }
+function centerHit(el: Element, r = el.getBoundingClientRect()) {
+  return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+}
 function visibleAction() {
   const active = document.activeElement
   if (!active?.matches('#detail button, #detail .event, #tipText button')) return
-  const r = active.getBoundingClientRect()
-  if (active.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)))
-    return active.cloneNode(false) // Keep the action's data attributes, not the translated label.
+  const rect = active.getBoundingClientRect()
+  if (centerHit(active, rect)) return { attrs: active.cloneNode(false), rect }
+}
+function restoreVisibleAction(action: ReturnType<typeof visibleAction>) {
+  // Match the action and record attributes, never a row index or translated
+  // label. A user who scrolled away before the update keeps that position.
+  const active = document.activeElement
+  if (!action || !active || !action.attrs.isEqualNode(active.cloneNode(false))) return
+  const rect = active.getBoundingClientRect()
+  if (rect.top !== action.rect.top || rect.bottom !== action.rect.bottom || !centerHit(active, rect))
+    active.scrollIntoView({ block: 'nearest' })
 }
 function refreshLanguage() {
   const raw = orca.locale
@@ -2707,13 +2765,9 @@ function refreshLanguage() {
   ui = createI18n(locale)
   languageChanged = true
   translateFrame()
-  render()
+  renderPanel()
   for (const el of atEnd) el.scrollTop = el.scrollHeight
-  // Preserve the end for wheel users, then give the same visible action
-  // priority. Ordinary clock ticks must not pull a scrolled-away button back.
-  const active = document.activeElement
-  if (action && active && action.isEqualNode(active.cloneNode(false)))
-    active.scrollIntoView({ block: 'nearest' })
+  restoreVisibleAction(action)
   languageChanged = false
   return true
 }

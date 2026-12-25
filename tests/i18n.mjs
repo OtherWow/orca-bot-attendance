@@ -410,13 +410,14 @@ async function checkDrawers(page, change) {
     chatId: 'chat' + i,
     start: start + i * 1000
   }))
-  const load = async (sessions, count = 5, records = 35) => {
+  const load = async (sessions, count = 5, records = 35, overrides = {}) => {
     const next = {
       ...data,
       history: history.slice(0, records),
       needsYou: needsYou.slice(0, count),
       sessions,
-      bots: [{ ...data.bots[0], name: longName }]
+      bots: [{ ...data.bots[0], name: longName }],
+      ...overrides
     }
     await page.evaluate(
       (p) => {
@@ -424,8 +425,10 @@ async function checkDrawers(page, change) {
       },
       deflateRawSync(JSON.stringify(next)).toString('base64')
     )
-    await page.click('#refresh')
+    await page.focus('#refresh')
+    await page.keyboard.press('Enter')
     await page.locator('#refresh:enabled').waitFor()
+    return next
   }
   const dialog = page.locator('dialog[open]')
   const member = page.locator('button.member[data-bot="local/a"]')
@@ -690,7 +693,19 @@ async function checkDrawers(page, change) {
     await page.mouse.click(r.x + r.width / 2, r.y + r.height / 2)
   }
   const ninth = '#detail [data-ignore-need="n8"]'
-  await load(data.sessions, 9)
+  const ignored = () =>
+    page.evaluate(async () => ({
+      ids: (await window.orca.storage.get('panel.ignoredNeedsYou')) ?? [],
+      writes: window.mock.writes.filter((k) => k === 'panel.ignoredNeedsYou').length
+    }))
+  const publish = (snapshot) =>
+    page.evaluate(
+      (p) => {
+        window.mock.payload = p
+        window.mock.events['attendance.update']()
+      },
+      deflateRawSync(JSON.stringify(snapshot)).toString('base64')
+    )
   let seconds = 64
   for (const [width, height, theme, from, to] of [
     [280, 500, 'light', 'zh-Hans', 'en'],
@@ -703,6 +718,11 @@ async function checkDrawers(page, change) {
   ]) {
     await page.setViewportSize({ width, height })
     await change(from, theme)
+    const pending = needsYou.slice(0, 9)
+    if (width === 280)
+      pending.push({ ...needsYou[9], start: start - 60000, snoozedUntil: now + seconds * 1000 })
+    const snapshot = await load(data.sessions, 9, 35, { needsYou: pending })
+    const before = await ignored()
     await page.focus('#nyRowBtn')
     await key('Enter')
     await focused('#close')
@@ -711,28 +731,72 @@ async function checkDrawers(page, change) {
     await pollLocale(to)
     await visibleFocus(ninth)
     await tick('#detail .stats div + div time', seconds++)
+    assert.equal(await dialog.locator('[data-ignore-need]').count(), pending.length)
     await visibleFocus(ninth)
     if (width === 280 && height === 500) {
+      // Move the same item through the list, then remove the first row.
+      const earlier = { ...pending[8], start: start - 120000 }
+      await publish({ ...snapshot, needsYou: [earlier, ...pending.filter((n) => n.uid !== earlier.uid)] })
+      await page.locator('#detail .pop-row:first-child [data-ignore-need="n8"]').waitFor()
+      await visibleFocus(ninth)
+      await publish({ ...snapshot, needsYou: pending.slice(0, 9) })
+      await page.locator('#detail .pop-row:last-child [data-ignore-need="n8"]').waitFor()
+      await visibleFocus(ninth)
+      // Space starts on a visible action, but is released after scrolling away.
+      await page.keyboard.down('Space')
       await page.mouse.move(140, 250)
       await page.mouse.wheel(0, -10000)
       await page.waitForFunction(() => document.querySelector('dialog[open]').scrollTop === 0)
+      await page.keyboard.up('Space')
       await tick('#detail .stats div + div time', seconds++)
       assert.equal(await scroll(), 0)
       await focused(ninth)
+      for (const action of ['Enter', 'Space']) {
+        await key(action)
+        assert.deepEqual(await ignored(), before)
+        assert.equal(await scroll(), 0)
+      }
+      // A new row appears and the button becomes visible before Space is released.
+      await page.keyboard.down('Space')
+      await publish(snapshot)
+      await page.locator('#detail [data-ignore-need="n9"]').waitFor()
+      await focused(ninth)
+      assert.equal(await scroll(), 0)
+      await wheelTo(ninth)
+      await page.keyboard.up('Space')
+      await visibleFocus(ninth)
+      assert.deepEqual(await ignored(), before)
+      // The browser has accepted Enter, but the action is hidden before
+      // its click handler runs. A stale activation must still do nothing.
+      await page.evaluate(() =>
+        document.addEventListener(
+          'click',
+          () => {
+            document.querySelector('dialog[open]').scrollTop = 0
+          },
+          { capture: true, once: true }
+        )
+      )
+      await key('Enter')
+      assert.equal(await scroll(), 0)
+      assert.deepEqual(await ignored(), before)
       await wheelTo(ninth)
     }
-    await key('Enter')
-    assert.equal(await dialog.locator('[data-ignore-need]').count(), 8)
+    await key(height === 700 ? 'Space' : 'Enter')
+    assert.deepEqual(await ignored(), { ids: ['n8'], writes: before.writes + 1 })
+    assert.equal(await dialog.locator('[data-ignore-need]').count(), pending.length - 1)
     const restoreNinth = '#detail [data-restore-need="n8"]'
     assert.equal(await page.locator(restoreNinth).count(), 1)
     await wheelTo(restoreNinth)
     await clickCenter(restoreNinth)
     assert.equal(await page.locator(ninth).count(), 1)
+    assert.deepEqual(await ignored(), { ids: [], writes: before.writes + 2 })
     await key('Escape')
   }
 
   // Pin the bottom while an earlier row still has visible focus. English
   // pushes that row above the sticky header if bottom restoration wins.
+  await load(data.sessions, 9)
   await page.setViewportSize({ width: 280, height: 700 })
   await change('zh-Hans')
   await page.focus('#nyRowBtn')
@@ -744,6 +808,29 @@ async function checkDrawers(page, change) {
   await visibleFocus(fourth)
   await pollLocale('en')
   await visibleFocus(fourth)
+  const unchanged = await ignored()
+  // The button is in the viewport but its centre is behind the sticky title.
+  const rect = await page.locator(fourth).boundingBox()
+  await page.mouse.move(140, 350)
+  await page.mouse.wheel(0, Math.round(rect.y - 10))
+  await page.waitForFunction((s) => {
+    const r = document.querySelector(s).getBoundingClientRect()
+    return (
+      r.top > 0 && document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)?.closest('.detail-head')
+    )
+  }, fourth)
+  await key('Enter')
+  await key('Space')
+  assert.deepEqual(await ignored(), unchanged)
+  await page.mouse.wheel(0, -80)
+  await reachable(fourth)
+  // A different record taking this slot must not inherit a held key.
+  await page.keyboard.down('Space')
+  await publish({ ...data, needsYou: needsYou.filter((n) => n.uid !== 'n3') })
+  await page.locator(fourth).waitFor({ state: 'detached' })
+  await page.keyboard.up('Space')
+  assert.equal(await dialog.locator('[data-ignore-need]:focus').count(), 0)
+  assert.deepEqual(await ignored(), unchanged)
   await key('Escape')
 
   await load([], 0, 98)
@@ -789,4 +876,141 @@ async function checkDrawers(page, change) {
       }
     }
   }
+  await checkProfiles(page, change, load, member)
+}
+
+async function checkProfiles(page, change, load, member) {
+  const card = page.locator('#tip.member-card')
+  const jump = card.locator('.jump')
+  const key = (name) => page.keyboard.press(name)
+  const center = async (locator) => {
+    const r = await locator.boundingBox()
+    return [r.x + r.width / 2, r.y + r.height / 2]
+  }
+  const hover = async (target) => {
+    // Closing the dialog can return keyboard focus to the previous member.
+    await page.mouse.move(1, 1)
+    await key('Escape')
+    await card.waitFor({ state: 'hidden' })
+    const point = await center(target)
+    await page.mouse.move(...point)
+    await card.waitFor()
+    return point
+  }
+  const check = async (target) => {
+    const geometry = await target.evaluate((button) => {
+      const r = button.getBoundingClientRect()
+      const box = document.querySelector('#tip').getBoundingClientRect()
+      const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)
+      const text = document.querySelector('#tipText')
+      return {
+        clear: box.bottom <= r.top || box.top >= r.bottom || box.left >= r.right,
+        inside: box.top >= 5 && box.bottom <= innerHeight - 5 && box.left >= 5 && box.right <= innerWidth - 5,
+        readable: text.clientHeight > 0 && text.scrollWidth <= text.clientWidth,
+        hit: button.contains(hit),
+        top: box.top,
+        bottom: box.bottom,
+        buttonY: r.top,
+        coveredBy: hit?.className
+      }
+    })
+    assert.ok(
+      geometry.clear && geometry.inside && geometry.readable && geometry.hit,
+      JSON.stringify(geometry)
+    )
+  }
+  await page.clock.setFixedTime(new Date(now))
+  for (const full of [false, true]) {
+    const profile = { ...data.bots[0], name: full ? name : 'Demo', specialty: full ? title.repeat(3) : '' }
+    await load([], 9, 98, {
+      bots: [profile],
+      groups: [{ ...data.groups[0], name: 'Test' }],
+      unreadReplies: [],
+      warnings: []
+    })
+    for (const locale of Object.keys(dictionaries)) {
+      for (const [width, height] of [
+        [280, 500],
+        [320, 700],
+        [360, 500],
+        [1440, 700]
+      ]) {
+        await page.setViewportSize({ width, height })
+        await change(locale, full ? 'light' : 'dark')
+        const point = await hover(member)
+        await check(member)
+        assert.equal(await card.locator('strong').textContent(), profile.name)
+        if (full) {
+          const role = card.locator('.profile-role')
+          assert.equal(await role.textContent(), profile.specialty)
+          assert.ok(await role.evaluate((el) => el.scrollHeight <= el.clientHeight + 1))
+          await page.mouse.move(...(await center(card)))
+          await page.mouse.wheel(0, 10000)
+          await page.waitForFunction(() => {
+            const el = document.querySelector('#tip.member-card .jump')
+            const r = el?.getBoundingClientRect()
+            return r && el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+          })
+          await page.mouse.move(...point)
+          await check(member)
+        }
+        await page.mouse.click(...point)
+        assert.equal(await page.textContent('dialog[open] .name'), profile.name)
+        await key('Escape')
+      }
+    }
+  }
+  await page.mouse.move(1, 1)
+  await page.setViewportSize({ width: 280, height: 500 })
+  await page.focus('#nyRowBtn')
+  for (let i = 0; i < 12 && !(await member.evaluate((el) => el === document.activeElement)); i++)
+    await key('Tab')
+  assert.ok(await member.evaluate((el) => el === document.activeElement))
+  await card.waitFor()
+  await key('Tab')
+  assert.ok(await card.locator('#tipText:focus').count())
+  await key('End')
+  await key('Tab')
+  assert.ok(await jump.evaluate((el) => el === document.activeElement))
+  await check(member)
+  await key('Enter')
+  assert.deepEqual(await page.evaluate(() => window.mock.jump), { kind: 'bot', botId: bot })
+  await key('Escape')
+  assert.ok(await member.evaluate((el) => el === document.activeElement))
+  await key('Enter')
+  assert.equal(await page.textContent('dialog[open] .name'), name)
+  await key('Escape')
+
+  // Keep both extreme rows reachable in a full chart, including a remote
+  // member whose card has no Open window action.
+  const bots = Array.from({ length: 11 }, (_, i) => ({
+    ...data.bots[1],
+    id: 'peer/' + i,
+    name: 'Demo ' + i,
+    specialty: title.repeat(3)
+  }))
+  await page.setViewportSize({ width: 320, height: 700 })
+  await load([], 0, 0, { bots, groups: [], warnings: [], unreadReplies: [] })
+  const rows = page.locator('button.member')
+  assert.equal(await rows.count(), bots.length)
+  for (const row of [rows.first(), rows.last()]) {
+    const point = await hover(row)
+    await check(row)
+    const r = await card.boundingBox()
+    if (point[1] < 350) assert.ok(r.y > point[1])
+    else assert.ok(r.y + r.height < point[1])
+    const label = await row.locator('span').textContent()
+    await page.mouse.click(...point)
+    assert.equal(await page.textContent('dialog[open] .name'), label)
+    await key('Escape')
+  }
+  await page.mouse.move(1, 1)
+  await page.focus('#zoom')
+  await key('Tab')
+  await card.waitFor()
+  await key('Tab')
+  assert.ok(await card.locator('#tipText:focus').count())
+  await key('Tab')
+  assert.ok(await rows.first().evaluate((el) => el === document.activeElement))
+  assert.ok(await page.isHidden('#tip'))
 }
