@@ -196,6 +196,104 @@ function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
       : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">忽略</button>`
   return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
 }
+function unreadRowHtml(r: UnreadReply) {
+  const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
+  const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
+  const meta = '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
+  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
+}
+function patchOverviewCol(colName: 'working' | 'needs' | 'unread', html: string) {
+  const col = $('overviewBoard').querySelector<HTMLElement>(`.ov-col[data-col="${colName}"]`)
+  if (!col || col.innerHTML === html) return
+  const prevScroll = col.querySelector('.ov-list')?.scrollTop ?? 0
+  col.innerHTML = html
+  const nextList = col.querySelector('.ov-list')
+  if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll
+}
+function renderOverviewBoard(
+  items: Row[],
+  localScope: boolean,
+  summary: ReturnType<typeof activity>
+) {
+  const boardEl = $('overviewBoard')
+  boardEl.hidden = !showOverviewBoard
+  if (!showOverviewBoard) return
+  const workingRows = items
+    .filter((r) => r.active.length > 0)
+    .slice()
+    .sort(
+      (a, b) =>
+        b.active.length - a.active.length ||
+        b.elapsed - a.elapsed ||
+        a.bot.name.localeCompare(b.bot.name, 'zh-CN')
+    )
+  const workingHtmlRows = workingRows
+    .map((r) => {
+      const remoteHost =
+        r.bot.host !== 'local'
+          ? `<span class="ov-host" title="${esc(displayHost(r.bot.host))}">${esc(displayHost(r.bot.host))}</span>`
+          : ''
+      const concurBadge =
+        r.active.length > 1 ? `<span class="ov-concur mono">×${r.active.length}</span>` : ''
+      const activeGroups = [...new Set(r.active.map((s) => s.group).filter((g) => g && g !== '?'))]
+      const groupBadge = activeGroups.length
+        ? tag(activeGroups[0]) +
+          (activeGroups.length > 1 ? `<span class="ov-host">+${activeGroups.length - 1}</span>` : '')
+        : ''
+      const metaParts: string[] = []
+      if (r.timed.length) metaParts.push('已进行 ' + duration(r.elapsed))
+      else if (r.unclocked.length) metaParts.push('进行中 · 起点待核实')
+      if (r.today > 0) metaParts.push('今日 ' + duration(r.today))
+      if (!activeGroups.length && r.active.every((s) => !s.group)) metaParts.push('单独会话')
+      const jumpBtn =
+        r.bot.host === 'local'
+          ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">跳转</button>`
+          : ''
+      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${esc(r.bot.name)}</button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta">${esc(metaParts.join(' · ') || '进行中')}</div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`
+    })
+    .join('')
+  const workingEmpty =
+    !book.at && !failed
+      ? '正在同步 Bot 状态…'
+      : summary.uncertain
+        ? '暂未确认进行中的 Bot'
+        : '当前没有进行中的 Bot'
+  const workingExtra =
+    summary.tasks > summary.active ? `<span class="ov-head-extra">${summary.tasks} 并发</span>` : ''
+  patchOverviewCol(
+    'working',
+    `<div class="ov-head"><b class="ov-dot"></b><strong>进行中</strong><span class="ov-count mono${workingRows.length ? ' has-items' : ''}">${workingRows.length}</span>${workingExtra}</div><div class="ov-list">${workingHtmlRows || '<div class="ov-empty">' + workingEmpty + '</div>'}</div>`
+  )
+
+  const activeNeedList = localScope
+    ? currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
+    : []
+  const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
+  const needsDrawerLink =
+    localScope && (activeNeedList.length > 0 || ignoredCount > 0 || currentScopedNeeds.length > 0)
+      ? `<button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '详情 ›'}</button>`
+      : ''
+  const needsEmpty = !localScope
+    ? '仅统计本机确认事项'
+    : ignoredCount > 0
+      ? '当前无未忽略的等待事项'
+      : '当前没有待你确认的事项'
+  patchOverviewCol(
+    'needs',
+    `<div class="ov-head"><b class="ov-dot"></b><strong>等我确认</strong><span class="ov-count mono${activeNeedList.length ? ' has-items' : ''}">${activeNeedList.length}</span>${needsDrawerLink}</div><div class="ov-list">${activeNeedList.length ? activeNeedList.map((n) => needRowHtml(n, 'active')).join('') : '<div class="ov-empty">' + needsEmpty + '</div>'}</div>`
+  )
+
+  const unreadList = localScope ? currentUnreadReplies : []
+  const unreadAllBtn =
+    unreadList.length > 1
+      ? '<button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button>'
+      : ''
+  const unreadEmpty = !localScope ? '仅展示本机未读答复' : '暂无已答复待看会话'
+  patchOverviewCol(
+    'unread',
+    `<div class="ov-head"><b class="ov-dot"></b><strong>已答复待看</strong><span class="ov-count mono${unreadList.length ? ' has-items' : ''}">${unreadList.length}</span>${unreadAllBtn}</div><div class="ov-list">${unreadList.length ? unreadList.map((r) => unreadRowHtml(r)).join('') : '<div class="ov-empty">' + unreadEmpty + '</div>'}</div>`
+  )
+}
 function renderNeedsDrawer() {
   const todayStart = midnightBJ(now)
   const todayTotal = needDuration(currentScopedNeeds, todayStart, now, now)
@@ -560,8 +658,15 @@ function render() {
     incomplete && !list.length
       ? '名册待核实'
       : (shown.length === list.length ? shown.length : shown.length + ' / ' + list.length) + ' 个 Bot'
-  $('empty').hidden = shown.length > 0
-  if (!shown.length) {
+  const mainEl = document.querySelector('main')!
+  mainEl.classList.toggle('timeline-hidden', !showTimeline)
+  mainEl.classList.toggle('overview-hidden', !showOverviewBoard)
+  $('tools').hidden = !showTimeline
+  viewport.hidden = !showTimeline
+  $('collapsedHint').hidden = showOverviewBoard || showTimeline
+  renderOverviewBoard(items, localScope, summary)
+  $('empty').hidden = !showTimeline || shown.length > 0
+  if (showTimeline && !shown.length) {
     $('empty').textContent =
       incomplete && !list.length
         ? '配对主机没有返回群成员名册。'
@@ -577,18 +682,25 @@ function render() {
         })
       )
   }
-  draw(shown)
+  if (showTimeline) draw(shown)
+  else {
+    clearProbe()
+    if (interactiveMode !== 'needs-pill' && interactiveMode !== 'unread-pill') dismiss()
+  }
   if (tipCloseTimer === 0) {
     if (interactiveMode === 'needs-pill') {
-      if (currentActiveNeeds.length || currentIgnoredActiveNeeds.length) showNeedsPillTip(pinned, true)
+      if (!showOverviewBoard && (currentActiveNeeds.length || currentIgnoredActiveNeeds.length))
+        showNeedsPillTip(pinned, true)
       else dismiss()
     } else if (interactiveMode === 'unread-pill') {
-      if (currentUnreadReplies.length) showUnreadPillTip(pinned, true)
+      if (!showOverviewBoard && currentUnreadReplies.length) showUnreadPillTip(pinned, true)
       else dismiss()
     } else if (interactiveMode === 'needs-seg') {
-      const btn = Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
-        (b) => b.dataset.nyKey === activeNeedSegKey
-      )
+      const btn = showTimeline
+        ? Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
+            (b) => b.dataset.nyKey === activeNeedSegKey
+          )
+        : undefined
       if (btn) showNeedSegmentTip(btn, pinned, true)
       else dismiss()
     }
@@ -650,7 +762,7 @@ function applyMerge(value: boolean) {
   mergeAdjacent = value
   merge.setAttribute('aria-checked', String(value))
   dismiss()
-  draw(visibleRows)
+  if (showTimeline) draw(visibleRows)
 }
 let writes = Promise.resolve()
 let preferenceRevision = 0
@@ -662,6 +774,8 @@ merge.onclick = () => {
     .then(() => orca.storage.set(preference, next))
     .catch(() => toast('本次已切换，偏好未能保存'))
 }
+const showOverviewPreference = 'panel.showOverviewBoard'
+const showTimelinePreference = 'panel.showTimeline'
 const showNeedsPreference = 'panel.showNeedsYou'
 const showDepthPreference = 'panel.showConcurrencyDepth'
 const popoverWidthPreference = 'panel.popoverWidth'
@@ -670,6 +784,8 @@ const dismissedRepliesPreference = 'panel.dismissedReplies'
 const DEFAULT_POPOVER_WIDTH = 440
 const MIN_POPOVER_WIDTH = 300
 const MAX_POPOVER_WIDTH = 760
+let showOverviewBoard = false
+let showTimeline = true
 let showNeedsYou = true
 let showConcurrencyDepth = true
 let popoverWidth = DEFAULT_POPOVER_WIDTH
@@ -677,16 +793,22 @@ let resizingPopover = false
 let stopPopoverResize: ((commit: boolean) => void) | null = null
 let ignoredNeeds = new Set<string>()
 let dismissedReplies: Record<string, number> = {}
-let showNeedsRevision = 0,
+let showOverviewRevision = 0,
+  showTimelineRevision = 0,
+  showNeedsRevision = 0,
   showDepthRevision = 0,
   popoverWidthRevision = 0,
   ignoredRevision = 0,
   dismissedRevision = 0
-let showNeedsWrites = Promise.resolve(),
+let showOverviewWrites = Promise.resolve(),
+  showTimelineWrites = Promise.resolve(),
+  showNeedsWrites = Promise.resolve(),
   showDepthWrites = Promise.resolve(),
   popoverWidthWrites = Promise.resolve(),
   ignoredWrites = Promise.resolve(),
   dismissedWrites = Promise.resolve()
+const toggleOverview = $('toggleOverview')
+const toggleTimeline = $('toggleTimeline')
 const toggleNeeds = $('toggleNeeds')
 const toggleDepth = $('toggleDepth')
 function normalizePopoverWidth(raw: unknown): number {
@@ -709,6 +831,45 @@ function savePopoverWidth(value: number) {
       toast('卡片宽度未能保存')
     })
 }
+function applyShowOverview(value: boolean) {
+  showOverviewBoard = value
+  toggleOverview.setAttribute('aria-checked', String(value))
+  dismiss()
+  render()
+}
+function applyShowTimeline(value: boolean) {
+  showTimeline = value
+  toggleTimeline.setAttribute('aria-checked', String(value))
+  if (!value) clearProbe()
+  dismiss()
+  render()
+}
+function setShowOverview(next: boolean) {
+  showOverviewRevision++
+  applyShowOverview(next)
+  if (!orca.storage) return
+  showOverviewWrites = showOverviewWrites
+    .then(() => orca.storage.set(showOverviewPreference, next))
+    .catch(() => {
+      showOverviewRevision++
+      toast('本次已切换，偏好未能保存')
+    })
+}
+function setShowTimeline(next: boolean) {
+  showTimelineRevision++
+  applyShowTimeline(next)
+  if (!orca.storage) return
+  showTimelineWrites = showTimelineWrites
+    .then(() => orca.storage.set(showTimelinePreference, next))
+    .catch(() => {
+      showTimelineRevision++
+      toast('本次已切换，偏好未能保存')
+    })
+}
+toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
+toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
+$('restoreOverview').onclick = () => setShowOverview(true)
+$('restoreTimeline').onclick = () => setShowTimeline(true)
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
   toggleNeeds.setAttribute('aria-checked', String(value))
@@ -1096,14 +1257,7 @@ function showUnreadPillTip(pin = false, fromTick = false) {
   pinned = pin
   allParts.hidden = true
   const list = currentUnreadReplies.slice(0, 10)
-  const rows = list
-    .map((r) => {
-      const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
-      const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
-      const meta = '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
-      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
-    })
-    .join('')
+  const rows = list.map((r) => unreadRowHtml(r)).join('')
   const html = `
     <div class="pop-head"><strong>已答复待看 · ${currentUnreadReplies.length} 条</strong></div>
     <div class="pop-sub">仅展示你发消息后 Bot 已回复且尚未查阅的会话</div>
@@ -1908,25 +2062,47 @@ tip.addEventListener('pointerleave', () => {
 })
 const needsPillEl = $<HTMLButtonElement>('needsPill')
 const unreadPillEl = $<HTMLButtonElement>('unreadPill')
+let pulseTimer = 0
+function focusOverviewCol(colName: 'needs' | 'unread') {
+  const col = $('overviewBoard').querySelector<HTMLElement>(`.ov-col[data-col="${colName}"]`)
+  if (!col) return
+  col.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  $('overviewBoard')
+    .querySelectorAll('.ov-col.is-pulse')
+    .forEach((el) => el.classList.remove('is-pulse'))
+  col.classList.add('is-pulse')
+  clearTimeout(pulseTimer)
+  pulseTimer = window.setTimeout(() => col.classList.remove('is-pulse'), 900)
+}
 needsPillEl.addEventListener('pointerenter', (e) => {
-  if (e.pointerType !== 'mouse' || pinned) return
+  if (showOverviewBoard || e.pointerType !== 'mouse' || pinned) return
   showNeedsPillTip(false)
 })
 needsPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'needs-pill') scheduleDismiss()
 })
 needsPillEl.onclick = () => {
+  if (showOverviewBoard) {
+    dismiss()
+    focusOverviewCol('needs')
+    return
+  }
   if (pinned && interactiveMode === 'needs-pill') dismiss()
   else showNeedsPillTip(true)
 }
 unreadPillEl.addEventListener('pointerenter', (e) => {
-  if (e.pointerType !== 'mouse' || pinned) return
+  if (showOverviewBoard || e.pointerType !== 'mouse' || pinned) return
   showUnreadPillTip(false)
 })
 unreadPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'unread-pill') scheduleDismiss()
 })
 unreadPillEl.onclick = () => {
+  if (showOverviewBoard) {
+    dismiss()
+    focusOverviewCol('unread')
+    return
+  }
   if (pinned && interactiveMode === 'unread-pill') dismiss()
   else showUnreadPillTip(true)
 }
@@ -1975,6 +2151,19 @@ function handleInteractiveAction(e: Event) {
 }
 tip.onclick = (e) => {
   void handleInteractiveAction(e)
+}
+$('overviewBoard').onclick = (e) => {
+  if (handleInteractiveAction(e)) return
+  const botBtn = (e.target as Element).closest<HTMLButtonElement>('[data-open-bot]')
+  if (botBtn?.dataset.openBot) {
+    dismiss()
+    viewingNeeds = false
+    reviewing = false
+    selected = botBtn.dataset.openBot
+    limit = 30
+    render()
+    openDrawer('Bot 详情')
+  }
 }
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
@@ -2379,7 +2568,9 @@ refresh.onclick = async () => {
 let frame = 0
 function scheduleLayout() {
   cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(() => draw(visibleRows))
+  frame = requestAnimationFrame(() => {
+    if (showTimeline && viewport.clientWidth) draw(visibleRows)
+  })
 }
 // The dedicated blank editor is only a host for this live view. No document
 // content is consumed or modified. Relayout when Orca attaches the editor.
@@ -2387,7 +2578,7 @@ orca.document?.onDidChange(scheduleLayout)
 // A resize observer fires before paint. Deferring this particular redraw by
 // another frame exposes the previous ruler width in the new viewport.
 new ResizeObserver(() => {
-  if (viewport.clientWidth) draw(visibleRows)
+  if (showTimeline && viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
 window.addEventListener('resize', scheduleLayout)
 async function readPreference() {
@@ -2418,6 +2609,26 @@ async function readFilters() {
     if (current === filterRevision && !composingSearch && !sameFilters(filters, saved)) applyFilters(saved)
   } catch {
     /* Keep the current filters if storage is unavailable. */
+  }
+}
+async function readShowOverview() {
+  const current = ++showOverviewRevision
+  try {
+    await showOverviewWrites
+    const enabled = (await orca.storage.get(showOverviewPreference)) === true
+    if (current === showOverviewRevision && showOverviewBoard !== enabled) applyShowOverview(enabled)
+  } catch {
+    /* Keep current overview visibility if storage is unavailable. */
+  }
+}
+async function readShowTimeline() {
+  const current = ++showTimelineRevision
+  try {
+    await showTimelineWrites
+    const enabled = (await orca.storage.get(showTimelinePreference)) !== false
+    if (current === showTimelineRevision && showTimeline !== enabled) applyShowTimeline(enabled)
+  } catch {
+    /* Keep current timeline visibility if storage is unavailable. */
   }
 }
 async function readShowNeeds() {
@@ -2494,6 +2705,8 @@ if (orca.storage) {
   void readPreference()
   void readRange()
   void readFilters()
+  void readShowOverview()
+  void readShowTimeline()
   void readShowNeeds()
   void readShowDepth()
   void readPopoverWidth()
@@ -2503,6 +2716,8 @@ if (orca.storage) {
     if (key === preference) void readPreference()
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
+    if (key === showOverviewPreference) void readShowOverview()
+    if (key === showTimelinePreference) void readShowTimeline()
     if (key === showNeedsPreference) void readShowNeeds()
     if (key === showDepthPreference) void readShowDepth()
     if (key === popoverWidthPreference) void readPopoverWidth()
@@ -2519,6 +2734,8 @@ document.addEventListener('visibilitychange', () => {
     void readPreference()
     void readRange()
     void readFilters()
+    void readShowOverview()
+    void readShowTimeline()
     void readShowNeeds()
     void readShowDepth()
     void readPopoverWidth()

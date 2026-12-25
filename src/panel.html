@@ -20,10 +20,15 @@
    <label>状态<select id="state"><option value="all">全部</option><option value="working">进行中</option><option value="idle">空闲</option><option value="unknown">待核实</option></select></label>
    <label>排序<select id="sort"><option value="state">工作状态</option><option value="today">今日时长</option><option value="start">最近开始</option><option value="name">Bot 名称</option></select></label>
    <button id="reset">重置筛选</button>
-   <div class="switches"><span class="switch-label">显示</span><button id="toggleNeeds" role="switch" aria-checked="true" hidden title="在时间轴顶部显示「等我确认」独立行"><i aria-hidden="true"></i>等我确认</button><button id="toggleDepth" role="switch" aria-checked="true" title="按 1 / 2 / 3+ 并发路数加深时间条颜色，关闭后恢复单色"><i aria-hidden="true"></i>并发深浅</button><button id="merge" role="switch" aria-checked="true" title="将间距不超过 3 像素的相邻时段连起来显示，间隔不计时"><i aria-hidden="true"></i>合并相邻</button></div>
+   <div class="switches"><span class="switch-label">显示</span><button id="toggleOverview" role="switch" aria-checked="false" title="在顶部展开「进行中 / 等我确认 / 已答复待看」三栏总览"><i aria-hidden="true"></i>三栏总览</button><button id="toggleTimeline" role="switch" aria-checked="true" title="显示或折叠下方工作时间轴"><i aria-hidden="true"></i>时间轴</button><button id="toggleNeeds" role="switch" aria-checked="true" hidden title="在时间轴顶部显示「等我确认」独立行"><i aria-hidden="true"></i>等我确认</button><button id="toggleDepth" role="switch" aria-checked="true" title="按 1 / 2 / 3+ 并发路数加深时间条颜色，关闭后恢复单色"><i aria-hidden="true"></i>并发深浅</button><button id="merge" role="switch" aria-checked="true" title="将间距不超过 3 像素的相邻时段连起来显示，间隔不计时"><i aria-hidden="true"></i>合并相邻</button></div>
   </div>
  </header>
  <div id="notice" role="status"></div>
+ <section id="overviewBoard" aria-label="状态三栏总览" hidden>
+  <section class="ov-col" data-col="working" aria-label="进行中"></section>
+  <section class="ov-col" data-col="needs" aria-label="等我确认"></section>
+  <section class="ov-col" data-col="unread" aria-label="已答复待看"></section>
+ </section>
  <section id="board">
   <div id="tools">
    <div class="legend"><span title="已确认的历史时段，含结束待核实的记录"><b></b>已记录</span><span><b class="working"></b>进行中</span><span><b class="current"></b>当前</span><button id="incomplete" aria-haspopup="dialog" title="查看当前时间范围内不完整的原始记录"></button></div>
@@ -31,6 +36,13 @@
   </div>
   <div class="viewport" id="viewport"><div id="chart" aria-label="北京时间工作时间轴"></div></div>
   <div id="empty" hidden></div>
+  <div id="collapsedHint" hidden>
+   <span>三栏总览与时间轴均已隐藏</span>
+   <div class="collapsed-actions">
+    <button type="button" id="restoreOverview">开启三栏总览</button>
+    <button type="button" id="restoreTimeline">显示时间轴</button>
+   </div>
+  </div>
   <footer>
    <span id="count"></span><span class="history-hint">点击成员查看历史 · 并发时长去重</span><span class="explain">仅累计已确认时段</span>
    <span class="footer-meta"><span id="version" class="mono" title="当前插件版本">v1.5.8</span><button id="updates" aria-haspopup="dialog" title="检查工作面板更新">检查更新</button></span>

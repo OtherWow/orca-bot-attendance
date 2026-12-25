@@ -1076,6 +1076,223 @@ try {
     await checkContrast(page.locator('#unreadPill'))
   }
   console.log('PASS needs-you track, hover-bridge popover, ignore/restore, unread replies, jump and responsive contrast')
+
+  // Verify opt-in 3-column overview board & collapsible timeline toggle.
+  await page.evaluate(() => document.documentElement.classList.remove('light'))
+  await page.setViewportSize({ width: 1080, height: 800 })
+  // Default state: overview board OFF, timeline ON, unchanged upstream layout
+  assert.ok(await page.isHidden('#overviewBoard'))
+  assert.ok(await page.isHidden('#collapsedHint'))
+  assert.ok(await page.isVisible('#tools'))
+  assert.ok(await page.isVisible('#viewport'))
+  assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'false')
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
+
+  // Enable 3-column overview board via 「自定义」 switch and verify persistence
+  await page.click('#filter')
+  await page.click('#toggleOverview')
+  assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
+  assert.ok(await page.isVisible('#overviewBoard'))
+  await page.click('#filter')
+
+  const colWorking = page.locator('#overviewBoard .ov-col[data-col="working"]')
+  const colNeeds = page.locator('#overviewBoard .ov-col[data-col="needs"]')
+  const colUnread = page.locator('#overviewBoard .ov-col[data-col="unread"]')
+  assert.equal(await colWorking.locator('.ov-count').innerText(), '5')
+  assert.equal(await colNeeds.locator('.ov-count').innerText(), '2')
+  assert.equal(await colUnread.locator('.ov-count').innerText(), '2')
+  // Local active Bot shows concurrency badge ×2 and local jump button; remote Bots show host label and NO jump button
+  const localWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Local' })
+  assert.equal(await localWorkingRow.locator('.ov-concur').innerText(), '×2')
+  assert.equal(await localWorkingRow.locator('.tag', { hasText: '本机组' }).count(), 1)
+  assert.equal(await localWorkingRow.locator('[data-jump-kind="bot"]').count(), 1)
+  const remoteWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Z' })
+  assert.match(await remoteWorkingRow.locator('.ov-host').innerText(), /配对 · Orchid/)
+  assert.equal(await remoteWorkingRow.locator('[data-jump-kind]').count(), 0, 'remote Bot must not show local jump button')
+  // Local working Bot jump & Bot detail drawer trigger work via overview board delegation
+  const jumpsBefore = await page.evaluate(() => window.mock.jumpCalls.length)
+  await localWorkingRow.locator('[data-jump-kind="bot"]').click()
+  assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 1)
+  assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls.at(-1)), { kind: 'bot', botId: local.id })
+  await localWorkingRow.locator('[data-open-bot]').click()
+  await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
+  await page.click('#close')
+
+  // Pill hover/click does not open redundant floating popover while overview board is ON
+  const needsPillBox = await page.locator('#needsPill').boundingBox()
+  await page.mouse.move(needsPillBox.x + needsPillBox.width / 2, needsPillBox.y + needsPillBox.height / 2)
+  assert.ok(await page.isHidden('#tip'))
+  await page.click('#needsPill')
+  assert.ok(await page.isHidden('#tip'))
+  await page.click('#unreadPill')
+  assert.ok(await page.isHidden('#tip'))
+
+  // Needs column inline actions: jump, ignore, and drawer restore
+  await colNeeds.locator('[data-jump-kind]').first().click()
+  assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 2)
+  await colNeeds.locator('[data-ignore-need="ny-1"]').click()
+  assert.equal(await colNeeds.locator('.ov-count').innerText(), '1')
+  assert.match(await colNeeds.locator('[data-open-needs-drawer]').innerText(), /管理已忽略 \(1\)/)
+  await colNeeds.locator('[data-open-needs-drawer]').click()
+  await page.getByRole('dialog', { name: '等我确认' }).waitFor()
+  await page.locator('#detail [data-restore-need="ny-1"]').click()
+  await page.click('#close')
+  assert.equal(await colNeeds.locator('.ov-count').innerText(), '2')
+
+  // Unread column inline actions: jump (marks read + jumps), single dismiss, and mark all read
+  await colUnread.locator('[data-jump-kind="group"]').click()
+  assert.equal(await colUnread.locator('.ov-count').innerText(), '1')
+  assert.equal(await page.evaluate(() => window.mock.jumpCalls.at(-1).kind), 'group')
+  await colUnread.locator('[data-dismiss-reply]').first().click()
+  assert.equal(await colUnread.locator('.ov-count').innerText(), '0')
+  assert.match(await colUnread.locator('.ov-empty').innerText(), /暂无已答复待看会话/)
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await colUnread.locator('[data-dismiss-all-replies="1"]').waitFor()
+  await colUnread.locator('[data-dismiss-all-replies="1"]').click()
+  assert.equal(await colUnread.locator('.ov-count').innerText(), '0')
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await colUnread.locator('[data-dismiss-all-replies="1"]').waitFor()
+
+  // Escaping check: HTML payloads in Bot name, remote host, group name, need title and unread title never inject DOM
+  const xss = '<img src=x onerror=alert(1)> & "test"'
+  const xssBook = {
+    ...withSignals,
+    hostNames: { peer: 'Host ' + xss },
+    bots: [
+      { ...local, name: 'Local ' + xss },
+      { ...peer[0], name: 'Peer ' + xss }
+    ],
+    groups: [
+      { id: 'home', name: 'Grp ' + xss, host: 'local', workspace: 'folder:00000000-1111-2222-3333-444444444441', members: [local.id], complete: true },
+      { id: 'team', name: 'PeerGrp ' + xss, host: 'peer', members: [peer[0].id], complete: true }
+    ],
+    sessions: [
+      { ...session(local, 'home', 'working', 15), sid: 'xss-local-1' },
+      { ...session(peer[0], 'team', 'working', 10), sid: 'xss-peer-1' }
+    ],
+    needsYou: [
+      { uid: 'ny-xss', number: 301, bot: local.id, group: 'home', chatId: 'chat-xss', title: 'Need ' + xss, start: now - 600_000, end: 0 }
+    ],
+    unreadReplies: [
+      { key: local.id + '|chat-xss', bot: local.id, group: 'home', sid: 'chat-xss', title: 'Reply ' + xss, end: now - 120_000, ackAt: 0 }
+    ]
+  }
+  await refreshSnapshot(pack(xssBook))
+  assert.equal(await page.locator('#overviewBoard img').count(), 0, 'XSS payload must not inject elements')
+  assert.ok((await colWorking.innerText()).includes('Local ' + xss))
+  assert.ok((await colWorking.innerText()).includes('Peer ' + xss))
+  assert.ok((await colNeeds.innerText()).includes('Need ' + xss))
+  assert.ok((await colUnread.innerText()).includes('Reply ' + xss))
+  await refreshSnapshot(pack(withSignals))
+
+  // Remote host filter scopes working column to remote Bots and shows local-only copy in needs/unread
+  await page.click('#filter')
+  await page.selectOption('#host', 'peer')
+  assert.equal(await colWorking.locator('[data-jump-kind]').count(), 0)
+  assert.match(await colNeeds.locator('.ov-empty').innerText(), /仅统计本机确认事项/)
+  assert.match(await colUnread.locator('.ov-empty').innerText(), /仅展示本机未读答复/)
+  await page.selectOption('#host', '')
+  await page.click('#filter')
+
+  // Responsive layout check: 3 equal columns at >= 720px, 1 stacked column at < 720px, zero overflow, dark & light themes
+  for (const light of [false, true]) {
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    for (const width of [280, 320, 390, 673, 720, 1080, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      const boxes = await page.locator('#overviewBoard .ov-col').evaluateAll((els) =>
+        els.map((el) => {
+          const r = el.getBoundingClientRect()
+          return { left: r.left, top: r.top, width: r.width, sw: el.scrollWidth, cw: el.clientWidth }
+        })
+      )
+      assert.equal(boxes.length, 3)
+      if (width >= 720) {
+        assert.ok(
+          Math.max(...boxes.map((b) => b.top)) - Math.min(...boxes.map((b) => b.top)) <= 2,
+          '3 columns must align side-by-side at ' + width + 'px'
+        )
+        assert.ok(boxes[0].left < boxes[1].left && boxes[1].left < boxes[2].left)
+      } else {
+        assert.ok(
+          Math.max(...boxes.map((b) => b.left)) - Math.min(...boxes.map((b) => b.left)) <= 2,
+          'narrow sidebar must stack columns vertically at ' + width + 'px'
+        )
+        assert.ok(boxes[0].top < boxes[1].top && boxes[1].top < boxes[2].top)
+      }
+      const overflow = await page.evaluate(() =>
+        ['html', 'header', '#overviewBoard', 'footer', ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)].filter((s) => {
+          const el = document.querySelector(s)
+          return el && el.scrollWidth > el.clientWidth + 1
+        })
+      )
+      assert.deepEqual(overflow, [], 'overview board overflow at ' + width + 'px')
+    }
+    await checkContrast(colWorking.locator('.ov-count'), false)
+    await checkContrast(colNeeds.locator('.ov-count'), false)
+    await checkContrast(colUnread.locator('.ov-count'), false)
+  }
+  await page.evaluate(() => document.documentElement.classList.remove('light'))
+  await page.setViewportSize({ width: 1080, height: 800 })
+
+  // Disable timeline via 「自定义」 switch: hides chart cleanly, persists, keeps overview + footer visible
+  await page.click('#filter')
+  await page.click('#toggleTimeline')
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), false)
+  assert.ok(await page.isHidden('#tools'))
+  assert.ok(await page.isHidden('#viewport'))
+  assert.ok(await page.isHidden('#collapsedHint'))
+  assert.ok(await page.isVisible('#overviewBoard'))
+  assert.ok(await page.isVisible('#version'))
+  assert.ok(await page.isVisible('#updates'))
+
+  // Reload preserves both showOverviewBoard=true and showTimeline=false
+  await reload()
+  await refreshSnapshot(pack(withSignals))
+  assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
+  assert.ok(await page.isVisible('#overviewBoard'))
+  assert.ok(await page.isHidden('#viewport'))
+
+  // Cross-panel storage sync turns overview OFF while timeline is OFF -> shows compact collapsed hint
+  await page.evaluate(() => {
+    localStorage.setItem('panel.showOverviewBoard', 'false')
+    window.mock.notify({ key: 'panel.showOverviewBoard' })
+  })
+  await page.locator('#collapsedHint').waitFor()
+  assert.ok(await page.isHidden('#overviewBoard'))
+  assert.ok(await page.isHidden('#viewport'))
+  // Quick restore buttons recover timeline and overview cleanly and persist to storage
+  await page.click('#restoreTimeline')
+  assert.ok(await page.isHidden('#collapsedHint'))
+  assert.ok(await page.isVisible('#viewport'))
+  assert.ok(await page.isVisible('#tools'))
+  assert.equal(await page.locator('button.member').count(), withSignals.bots.length)
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), true)
+  // Turn timeline back off -> collapsed hint returns -> restoreOverview turns overview back on
+  await page.click('#filter')
+  await page.click('#toggleTimeline')
+  await page.click('#filter')
+  await page.locator('#collapsedHint').waitFor()
+  await page.click('#restoreOverview')
+  assert.ok(await page.isHidden('#collapsedHint'))
+  assert.ok(await page.isVisible('#overviewBoard'))
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
+  // Restore defaults cleanly
+  await page.click('#filter')
+  await page.click('#toggleTimeline')
+  await page.click('#toggleOverview')
+  await page.click('#filter')
+  assert.ok(await page.isHidden('#overviewBoard'))
+  assert.ok(await page.isVisible('#viewport'))
+  console.log('PASS 3-column overview board, collapsible timeline, escaping, delegation, persistence and responsive layout')
   assert.deepEqual(errors, [])
   console.log(
     'PASS filter persistence, startup races, synchronization, host/group, reset, IME and storage errors'
