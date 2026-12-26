@@ -545,6 +545,127 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
   )
 }
 
+export type ReopenChatTarget = { botId?: string; botName?: string }
+export type ReopenChatResult = {
+  ok: boolean
+  focused?: boolean
+  reason?: 'invalid' | 'failed' | 'unfocused'
+}
+export type OrcaCliRunner = <T>(args: string[], project: (raw: unknown) => T) => Promise<T>
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function isReopenableLocalBotChatId(chatId: unknown): chatId is string {
+  return typeof chatId === 'string' && uuidPattern.test(chatId)
+}
+
+export function isValidLocalBotId(botId: unknown): botId is string {
+  return typeof botId === 'string' && uuidPattern.test(botId)
+}
+
+export function isValidLocalBotName(botName: unknown): botName is string {
+  return (
+    typeof botName === 'string' &&
+    botName.trim().length > 0 &&
+    botName.length <= 200 &&
+    !botName.startsWith('-') &&
+    !/[\x00-\x1f\x7f]/.test(botName)
+  )
+}
+
+function normalizeReturnedChatId(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^chat:/i, '')
+    .replace(/^orca_session_id:/i, '')
+    .toLowerCase()
+}
+
+export function projectReopenLocalBotChat(
+  raw: unknown,
+  expected?: { chatId?: string; botId?: string; botName?: string }
+): { focused: boolean } {
+  const envelope = asObj(raw)
+  if (envelope?.ok !== true) throw new Error('invalid metadata')
+  const res = asObj(envelope.result)
+  if (res) {
+    if (res.opened === false) throw new Error('invalid metadata')
+    if (expected?.chatId) {
+      const wantChat = expected.chatId.toLowerCase()
+      const chatObj = asObj(res.chat)
+      const returnedChats = [
+        res.chatId,
+        res.sessionId,
+        typeof res.chat === 'string' ? res.chat : undefined,
+        chatObj?.id,
+        chatObj?.chatId,
+        chatObj?.sessionId
+      ]
+      for (const candidate of returnedChats) {
+        if (candidate === undefined || candidate === null) continue
+        if (typeof candidate !== 'string' || normalizeReturnedChatId(candidate) !== wantChat) {
+          throw new Error('invalid metadata')
+        }
+      }
+    }
+    const botObj = asObj(res.bot)
+    const returnedBotId =
+      typeof res.botId === 'string' && res.botId
+        ? res.botId
+        : typeof botObj?.id === 'string' && botObj.id
+          ? botObj.id
+          : undefined
+    const returnedBotName =
+      typeof res.botName === 'string' && res.botName
+        ? res.botName
+        : typeof botObj?.name === 'string' && botObj.name
+          ? botObj.name
+          : typeof res.bot === 'string' && res.bot
+            ? res.bot
+            : undefined
+    let botIdVerified = false
+    if (returnedBotId !== undefined) {
+      if (expected?.botId && returnedBotId.toLowerCase() !== expected.botId.toLowerCase()) {
+        throw new Error('invalid metadata')
+      }
+      if (expected?.botId) botIdVerified = true
+    }
+    if (returnedBotName !== undefined && !botIdVerified) {
+      const matchesName = !!expected?.botName && returnedBotName === expected.botName
+      const matchesId = !!expected?.botId && returnedBotName.toLowerCase() === expected.botId.toLowerCase()
+      if ((expected?.botName || expected?.botId) && !matchesName && !matchesId) {
+        throw new Error('invalid metadata')
+      }
+    }
+    if (res.focused === false) return { focused: false }
+  }
+  return { focused: true }
+}
+
+export async function reopenLocalBotChat(
+  bot: string | ReopenChatTarget,
+  chatId: string,
+  execCli: OrcaCliRunner = runOrcaCli
+): Promise<ReopenChatResult> {
+  const botId = typeof bot === 'string' ? undefined : bot?.botId
+  const botName = typeof bot === 'string' ? bot : bot?.botName
+  const validId = isValidLocalBotId(botId) ? botId : undefined
+  const validName = isValidLocalBotName(botName) ? botName : undefined
+  const selector = validId ?? validName
+  if (!selector || !isReopenableLocalBotChatId(chatId)) {
+    return { ok: false, reason: 'invalid' }
+  }
+  try {
+    const projected = await execCli(
+      ['bot', 'chats', 'open', chatId, '--bot=' + selector, '--environment', 'local', '--focus', '--json'],
+      (raw) => projectReopenLocalBotChat(raw, { chatId, botId: validId, botName: validName })
+    )
+    if (!projected.focused) return { ok: true, focused: false, reason: 'unfocused' }
+    return { ok: true, focused: true }
+  } catch {
+    return { ok: false, reason: 'failed' }
+  }
+}
+
 async function profileStatePath(baseRoot = root) {
   const index = JSON.parse(await readFile(join(baseRoot, 'orca-profile-index.json'), 'utf8'))
   const id = index.activeProfileId

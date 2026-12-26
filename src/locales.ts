@@ -184,6 +184,9 @@ export const en = {
   remote: 'Only local windows can be opened',
   jumpFailed: 'Could not open the window. Try again later.',
   notFound: 'No matching window found',
+  jumpFallback: 'Could not locate that chat. Opened the bot home instead.',
+  jumpCancelled: 'Window switch cancelled',
+  jumpRateLimited: 'Too many requests. Try again later.',
 
   pauseDuration: 'Paused for',
   partDuration: 'Segment duration',
@@ -500,6 +503,9 @@ export const hans: Record<Key, string> = {
   remote: '暂仅支持跳转本机窗口',
   jumpFailed: '窗口跳转失败，请稍后重试',
   notFound: '未找到可打开的对应窗口',
+  jumpFallback: '未能定位到该会话，已打开 Bot 主页',
+  jumpCancelled: '已取消窗口跳转',
+  jumpRateLimited: '跳转请求过于频繁，请稍后重试',
 
   pauseDuration: '暂停时长',
   partDuration: '本段时长',
@@ -811,6 +817,9 @@ export const hant: Record<Key, string> = {
   remote: '目前僅支援切換至本機視窗',
   jumpFailed: '視窗切換失敗，請稍後再試',
   notFound: '找不到可開啟的對應視窗',
+  jumpFallback: '無法定位該對話，已開啟 Bot 主頁',
+  jumpCancelled: '已取消視窗切換',
+  jumpRateLimited: '視窗切換請求過於頻繁，請稍後再試',
 
   pauseDuration: '暫停時長',
   partDuration: '本段時長',

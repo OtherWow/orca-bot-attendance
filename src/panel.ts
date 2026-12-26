@@ -922,9 +922,13 @@ async function jumpTo(req: {
     const res = await orca.plugin.request('attendance.jump', payload)
     if (res?.ok) {
       dismiss()
+      if (res.fallback === 'workspace') toast('jumpFallback')
       return
     }
+    if (res?.reason === 'superseded') return
     if (res?.reason === 'permission') toast('permission')
+    else if (res?.reason === 'cancelled') toast('jumpCancelled')
+    else if (res?.reason === 'rate_limited') toast('jumpRateLimited')
     else if (res?.reason === 'remote') toast('remote')
     else if (res?.reason === 'failed') toast('jumpFailed')
     else toast('notFound')
@@ -932,6 +936,8 @@ async function jumpTo(req: {
     const code = (err as { code?: string })?.code
     if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted')
       toast('permission')
+    else if (code === 'cancelled') toast('jumpCancelled')
+    else if (code === 'rate_limited') toast('jumpRateLimited')
     else toast('jumpFailed')
   }
 }
@@ -2522,16 +2528,18 @@ function revealAction() {
   const notice = drawerStatus.getBoundingClientRect()
   if (r.top < notice.bottom && r.bottom > notice.top) drawer.scrollTop -= notice.bottom - r.top + 4
 }
-new ResizeObserver(() => {
+function syncDrawerStatus() {
   drawer.style.scrollPaddingTop = 45 + drawerStatus.offsetHeight + 'px'
   revealAction()
-}).observe(drawerStatus)
+}
+new ResizeObserver(syncDrawerStatus).observe(drawerStatus)
 drawer.addEventListener('focusin', revealAction)
 function toast(key: Key) {
   lastToast = key
   const target = drawer.open ? $('drawerStatus') : $('toast')
   target.textContent = t(key)
   target.hidden = false
+  if (target === drawerStatus) syncDrawerStatus()
   clearTimeout(hide)
   hide = window.setTimeout(() => {
     target.textContent = ''
