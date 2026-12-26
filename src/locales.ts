@@ -312,7 +312,28 @@ export const en = {
   pinned:
     'This installation may track a specific commit or branch. Check its source in Orca Settings → Plugins or run orca plugin update {key}',
   checkFailed: 'Update check failed. Check your connection and try again.',
-  installFailed: 'Update failed. Try later or update manually in Orca Plugins.'
+  installFailed: 'Update failed. Try later or update manually in Orca Plugins.',
+
+  overview: 'Overview',
+  overviewHint: 'Expand the Active / Needs you / Unread 3-column overview at the top',
+  overviewAria: 'Status overview',
+  timeline: 'Timeline',
+  timelineHint: 'Show or collapse the work timeline below',
+  workTimeline: 'Work timeline',
+  collapsed: 'Collapsed',
+  expand: 'Expand',
+  collapse: 'Collapse',
+  expandOverview: 'Expand 3-column overview',
+  collapseOverview: 'Collapse 3-column overview',
+  expandTimeline: 'Expand work timeline',
+  collapseTimeline: 'Collapse work timeline',
+  workingElapsed: 'Elapsed {time}',
+  workingUnclocked: 'Active · Start unverified',
+  noActiveConfirmed: 'No confirmed active bots',
+  noActiveBots: 'No active bots right now',
+  localNeedsOnly: 'Local items only',
+  localUnreadOnly: 'Local unread replies only',
+  noUnread: 'No unread replies'
 } as const
 export type Key = keyof typeof en
 
@@ -623,7 +644,28 @@ export const hans: Record<Key, string> = {
   still: '当前版本仍为 v{version}',
   pinned: '当前安装可能固定在特定提交或分支，请在 Orca「设置 → 插件」检查来源或运行 orca plugin update {key}',
   checkFailed: '检查更新失败，请检查网络后重试',
-  installFailed: '更新失败，请稍后重试或在 Orca 插件页手动更新'
+  installFailed: '更新失败，请稍后重试或在 Orca 插件页手动更新',
+
+  overview: '三栏总览',
+  overviewHint: '在顶部展开「进行中 / 等我确认 / 已答复待看」三栏总览',
+  overviewAria: '状态三栏总览',
+  timeline: '时间轴',
+  timelineHint: '显示或折叠下方工作时间轴',
+  workTimeline: '工作时间轴',
+  collapsed: '已收起',
+  expand: '展开',
+  collapse: '收起',
+  expandOverview: '展开三栏总览',
+  collapseOverview: '收起三栏总览',
+  expandTimeline: '展开工作时间轴',
+  collapseTimeline: '收起工作时间轴',
+  workingElapsed: '已进行 {time}',
+  workingUnclocked: '进行中 · 起点待核实',
+  noActiveConfirmed: '暂未确认进行中的 Bot',
+  noActiveBots: '当前没有进行中的 Bot',
+  localNeedsOnly: '仅统计本机确认事项',
+  localUnreadOnly: '仅展示本机未读答复',
+  noUnread: '暂无已答复待看会话'
 }
 
 export const hant: Record<Key, string> = {
@@ -935,5 +977,26 @@ export const hant: Record<Key, string> = {
   still: '目前版本仍為 v{version}',
   pinned: '目前安裝可能固定在特定提交或分支，請在 Orca「設定 → 外掛」檢查來源或執行 orca plugin update {key}',
   checkFailed: '檢查更新失敗，請檢查網路後再試',
-  installFailed: '更新失敗，請稍後再試或在 Orca 外掛頁手動更新'
+  installFailed: '更新失敗，請稍後再試或在 Orca 外掛頁手動更新',
+
+  overview: '三欄總覽',
+  overviewHint: '在頂部展開「進行中 / 等我確認 / 已回覆待看」三欄總覽',
+  overviewAria: '狀態三欄總覽',
+  timeline: '時間軸',
+  timelineHint: '顯示或收合下方工作時間軸',
+  workTimeline: '工作時間軸',
+  collapsed: '已收合',
+  expand: '展開',
+  collapse: '收合',
+  expandOverview: '展開三欄總覽',
+  collapseOverview: '收合三欄總覽',
+  expandTimeline: '展開工作時間軸',
+  collapseTimeline: '收合工作時間軸',
+  workingElapsed: '已進行 {time}',
+  workingUnclocked: '進行中 · 起點待確認',
+  noActiveConfirmed: '暫未確認進行中的 Bot',
+  noActiveBots: '目前沒有進行中的 Bot',
+  localNeedsOnly: '僅統計本機確認事項',
+  localUnreadOnly: '僅顯示本機未讀回覆',
+  noUnread: '暫無已回覆待看對話'
 }

@@ -8,7 +8,7 @@
 <main>
  <header>
   <div class="overview"><h1 id="heading"></h1><span class="date"><span data-t="beijing"></span> <time id="day"></time></span></div>
-  <div class="signal"><span class="pill live" id="active"></span><button class="pill pill-btn needs" id="needsPill" type="button" hidden></button><button class="pill pill-btn unread" id="unreadPill" type="button" hidden></button><span class="fresh"><span id="localSync"><span data-t="local"></span> <time id="updated"></time></span><span id="peerSync" hidden><span data-t="paired"></span> <time id="peerTime"></time></span></span></div>
+  <span class="fresh"><span id="localSync"><span data-t="local"></span> <time id="updated"></time></span><span id="peerSync" hidden><span data-t="paired"></span> <time id="peerTime"></time></span></span>
   <div class="actions">
    <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false"><span data-t="customize"></span> <i data-i="down"></i></button><button id="clearFilters" hidden data-aria-label="clear" data-title="clear"><i data-i="close"></i></button></div>
    <button id="refresh"></button>
@@ -20,13 +20,29 @@
    <label><span data-t="state"></span><select id="state"><option value="all" data-t="all"></option><option value="working" data-t="working"></option><option value="idle" data-t="idle"></option><option value="unknown" data-t="unknown"></option></select></label>
    <label><span data-t="sort"></span><select id="sort"><option value="state" data-t="sortState"></option><option value="today" data-t="todayTime"></option><option value="start" data-t="latestStart"></option><option value="name" data-t="botName"></option></select></label>
    <button id="reset" data-t="reset"></button>
-   <div class="switches"><span class="switch-label" data-t="display"></span><button id="toggleNeeds" role="switch" aria-checked="true" hidden data-title="showNeeds"><i aria-hidden="true"></i><span data-t="needs"></span></button><button id="toggleDepth" role="switch" aria-checked="true" data-title="depthHint"><i aria-hidden="true"></i><span data-t="depth"></span></button><button id="merge" role="switch" aria-checked="true" data-title="mergeHint"><i aria-hidden="true"></i><span data-t="merge"></span></button></div>
+   <div class="switches"><span class="switch-label" data-t="display"></span><button id="toggleOverview" role="switch" aria-checked="false" data-title="overviewHint"><i aria-hidden="true"></i><span data-t="overview"></span></button><button id="toggleTimeline" role="switch" aria-checked="true" data-title="timelineHint"><i aria-hidden="true"></i><span data-t="timeline"></span></button><button id="toggleNeeds" role="switch" aria-checked="true" hidden data-title="showNeeds"><i aria-hidden="true"></i><span data-t="needs"></span></button><button id="toggleDepth" role="switch" aria-checked="true" data-title="depthHint"><i aria-hidden="true"></i><span data-t="depth"></span></button><button id="merge" role="switch" aria-checked="true" data-title="mergeHint"><i aria-hidden="true"></i><span data-t="merge"></span></button></div>
   </div>
  </header>
  <div id="notice" role="status"></div>
+ <section id="overviewBoard" class="is-collapsed" data-aria-label="overviewAria">
+  <section class="ov-col" data-col="working" data-aria-label="working">
+   <div class="ov-head"><span class="pill live ov-pill" id="active"></span></div>
+   <div class="ov-list" id="ovWorkingList"></div>
+  </section>
+  <section class="ov-col" data-col="needs" data-aria-label="needs">
+   <div class="ov-head"><button class="pill pill-btn needs ov-pill" id="needsPill" type="button"></button><span class="ov-head-action" id="ovNeedsAction"></span></div>
+   <div class="ov-list" id="ovNeedsList"></div>
+  </section>
+  <section class="ov-col" data-col="unread" data-aria-label="unread">
+   <div class="ov-head"><button class="pill pill-btn unread ov-pill" id="unreadPill" type="button"></button><span class="ov-head-action" id="ovUnreadAction"></span><button id="toggleOverviewBar" type="button" class="ov-toggle-btn" aria-expanded="false" aria-controls="overviewBoard"><span class="ov-toggle-label"></span><i data-i="down"></i></button></div>
+   <div class="ov-list" id="ovUnreadList"></div>
+  </section>
+ </section>
  <section id="board">
   <div id="tools">
+   <div class="timeline-summary" id="timelineSummary" hidden><span class="timeline-title" data-t="workTimeline"></span><span class="timeline-muted" data-t="collapsed"></span></div>
    <div class="legend"><span data-title="recordedHint"><b></b><span data-t="recorded"></span></span><span><b class="working"></b><span data-t="working"></span></span><span><b class="current"></b><span data-t="now"></span></span><button id="incomplete" aria-haspopup="dialog" data-title="incompleteHint"></button></div>
+   <button id="toggleTimelineBar" type="button" class="ov-toggle-btn" aria-expanded="true" aria-controls="viewport"><span class="ov-toggle-label"></span><i data-i="down"></i></button>
    <div class="range"><time id="range"></time><div class="toggle"><button data-range="day" data-t="dayRange"></button><button data-range="work" title="08:00 – 20:00" data-t="workRange"></button><button data-range="3" data-t="last3"></button><button data-range="6" data-t="last6"></button></div><button id="zoom" data-aria-label="zoom" data-title="zoomHint">1×</button></div>
   </div>
   <div class="viewport" id="viewport"><div id="chart" role="region" data-aria-label="chart"></div></div>

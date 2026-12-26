@@ -558,11 +558,13 @@ h1 {
   border-color: color-mix(in srgb, var(--mint) 20%, transparent);
 }
 .fresh {
+  order: 2;
   gap: 6px;
   color: var(--soft);
   white-space: nowrap;
   font-size: 11px;
   margin-left: auto;
+  flex: none;
 }
 .fresh time {
   font-size: 11px;
@@ -576,34 +578,30 @@ h1 {
 .fresh > span {
   white-space: nowrap;
 }
-.signal {
-  order: 3;
-  flex: 1 0 100%;
-  flex-wrap: wrap;
-  gap: 6px 7px;
-  min-width: 0;
+@media (max-width: 640px) {
+  header .fresh {
+    order: 3;
+    flex: 1 0 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
 }
 @media (max-width: 520px) {
   .date {
     display: none;
   }
 }
-@media (max-width: 450px) {
-  .signal .fresh {
-    margin-left: 0;
-  }
-}
-@media (max-width: 380px) {
-  .signal .fresh {
-    flex-basis: 100%;
-    justify-content: space-between;
-  }
-}
 .actions {
-  order: 2;
-  margin-left: auto;
+  order: 3;
+  margin-left: 0;
   flex: none;
   gap: 6px;
+}
+@media (max-width: 640px) {
+  .actions {
+    order: 2;
+    margin-left: auto;
+  }
 }
 .filter-group {
   display: inline-flex;
@@ -761,7 +759,7 @@ button:disabled {
   color: var(--dim);
   flex: none;
   justify-content: space-between;
-  padding: 6px 12px;
+  padding: 6px 9px;
   border-bottom: 1px solid var(--rule);
   flex-wrap: wrap;
 }
@@ -1276,9 +1274,11 @@ footer {
     padding: 6px 7px;
     gap: 6px;
   }
-  header,
-  #tools {
+  header {
     padding: 6px 10px;
+  }
+  #tools {
+    padding: 6px 9px;
   }
   header {
     gap: 6px 8px;
@@ -1403,9 +1403,12 @@ footer {
   main {
     padding: 5px;
   }
-  header,
-  #tools {
+  header {
     padding: 6px 8px;
+    gap: 6px;
+  }
+  #tools {
+    padding: 6px 9px;
     gap: 6px;
   }
   .member {
@@ -1973,7 +1976,7 @@ button.member.working:hover {
   cursor: pointer;
   transition: background-color 0.12s ease, border-color 0.12s ease;
 }
-.pill-btn.needs {
+.pill.needs {
   color: var(--ny-text);
   background: color-mix(in srgb, var(--ny-2) 13%, var(--surface));
   border-color: color-mix(in srgb, var(--ny-2) 26%, transparent);
@@ -1981,12 +1984,12 @@ button.member.working:hover {
 .pill-btn.needs:hover {
   background: color-mix(in srgb, var(--ny-2) 22%, var(--surface));
 }
-.pill-btn.needs.muted {
+.pill.needs.muted {
   color: var(--dim);
   background: var(--panel);
   border-color: var(--edge);
 }
-.pill-btn.unread {
+.pill.unread {
   color: var(--unread);
   background: color-mix(in srgb, var(--unread) 12%, var(--surface));
   border-color: color-mix(in srgb, var(--unread) 24%, transparent);
@@ -2011,6 +2014,8 @@ button.member.working:hover {
   color: var(--soft);
   white-space: nowrap;
 }
+#toggleOverview,
+#toggleTimeline,
 #toggleNeeds,
 #toggleDepth {
   min-height: 24px;
@@ -2018,6 +2023,8 @@ button.member.working:hover {
   white-space: nowrap;
   gap: 6px;
 }
+#toggleOverview i,
+#toggleTimeline i,
 #toggleNeeds i,
 #toggleDepth i {
   width: 23px;
@@ -2026,6 +2033,8 @@ button.member.working:hover {
   background: var(--soft);
   border-radius: 8px;
 }
+#toggleOverview i::before,
+#toggleTimeline i::before,
 #toggleNeeds i::before,
 #toggleDepth i::before {
   content: '';
@@ -2033,6 +2042,14 @@ button.member.working:hover {
   height: 9px;
   background: var(--surface);
   border-radius: 50%;
+}
+#toggleOverview[aria-checked='true'] i {
+  justify-content: flex-end;
+  background: var(--mint);
+}
+#toggleTimeline[aria-checked='true'] i {
+  justify-content: flex-end;
+  background: var(--finished-2);
 }
 #toggleNeeds[aria-checked='true'] i {
   justify-content: flex-end;
@@ -2351,6 +2368,8 @@ button.member.working:hover {
     gap: 6px 10px;
   }
   #merge,
+  #toggleOverview,
+  #toggleTimeline,
   #toggleNeeds,
   #toggleDepth {
     font-size: 11px;
@@ -2367,6 +2386,8 @@ button.member.working:hover {
     gap: 5px 8px;
   }
   #merge,
+  #toggleOverview,
+  #toggleTimeline,
   #toggleNeeds,
   #toggleDepth {
     min-height: 20px;
@@ -2456,6 +2477,317 @@ button.member.working:hover {
   }
   .pop-actions {
     margin-left: auto;
+  }
+}
+
+/* Anchored 3-column overview board (collapsed slim pill strip <-> expanded 3-column grid) & collapsible timeline */
+#overviewBoard {
+  flex: none;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+#overviewBoard.is-collapsed {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  border-radius: 10px;
+}
+#overviewBoard.is-collapsed .ov-col,
+#overviewBoard.is-collapsed .ov-head {
+  display: contents;
+}
+#overviewBoard.is-collapsed .ov-list,
+#overviewBoard.is-collapsed .ov-head-action {
+  display: none;
+}
+main.timeline-hidden #overviewBoard:not(.is-collapsed) {
+  flex: 1 1 auto;
+  min-height: 180px;
+  grid-template-rows: minmax(0, 1fr);
+  align-items: stretch;
+}
+.ov-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--edge);
+  background: var(--surface);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.ov-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  padding: 6px 9px;
+  background: var(--toolbar);
+  border-bottom: 1px solid var(--rule);
+  min-width: 0;
+}
+.ov-pill {
+  flex: none;
+}
+#overviewBoard:not(.is-collapsed) .ov-pill {
+  cursor: default;
+}
+#overviewBoard:not(.is-collapsed) .pill-btn.needs:hover {
+  background: color-mix(in srgb, var(--ny-2) 13%, var(--surface));
+}
+#overviewBoard:not(.is-collapsed) .pill-btn.unread:hover {
+  background: color-mix(in srgb, var(--unread) 12%, var(--surface));
+}
+.ov-head-action {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.ov-head-action:not(:empty) {
+  margin-left: auto;
+}
+.ov-head-action:empty {
+  display: none;
+}
+.ov-head .pop-link {
+  flex: none;
+  white-space: nowrap;
+}
+.ov-toggle-btn {
+  margin-left: auto;
+  flex: none;
+  height: 22px;
+  padding: 0 7px;
+  gap: 3px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--dim);
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  white-space: nowrap;
+}
+#overviewBoard:not(.is-collapsed) .ov-head-action:not(:empty) + .ov-toggle-btn {
+  margin-left: 2px;
+}
+.ov-toggle-btn:hover {
+  color: var(--text);
+  background: var(--selected);
+}
+.ov-toggle-btn i svg {
+  width: 11px;
+  height: 11px;
+  transition: transform 0.14s ease;
+}
+.ov-toggle-btn[aria-expanded='true'] i svg {
+  transform: rotate(180deg);
+}
+.ov-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  max-height: min(232px, 32dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+  min-width: 0;
+}
+main.timeline-hidden .ov-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+}
+.ov-empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--soft);
+}
+#overviewBoard .pop-row {
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  padding: 6px 7px;
+  min-width: 0;
+}
+#overviewBoard .pop-info {
+  min-width: min(130px, 100%);
+}
+#overviewBoard .pop-title {
+  flex-wrap: wrap;
+  gap: 4px 5px;
+}
+#overviewBoard .pop-title .tag {
+  max-width: 110px;
+}
+#overviewBoard .pop-actions {
+  margin-left: auto;
+}
+.ov-bot-link {
+  color: var(--text);
+  font-weight: 550;
+  font-size: 12px;
+  max-width: 100%;
+  justify-content: flex-start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  display: inline-block;
+}
+.ov-bot-link:hover {
+  color: var(--finished);
+}
+.ov-concur {
+  font-size: 10.5px;
+  line-height: 15px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #18392c;
+  border: 1px solid color-mix(in srgb, var(--mint) 28%, transparent);
+  color: var(--mint);
+  font-weight: 600;
+  flex: none;
+}
+.light .ov-concur {
+  color: #0e6849;
+  background: #e2f5ed;
+}
+.ov-host {
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--edge);
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 110px;
+  flex-shrink: 1;
+}
+.timeline-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.timeline-title {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.timeline-muted {
+  font-size: 11px;
+  color: var(--soft);
+  white-space: nowrap;
+}
+main:not(.timeline-hidden) #board {
+  min-height: 204px;
+}
+main:not(.timeline-hidden) .viewport {
+  min-height: 96px;
+}
+main:not(.timeline-hidden) #tools .range {
+  order: 1;
+  margin-left: auto;
+}
+main:not(.timeline-hidden) #toggleTimelineBar {
+  order: 2;
+  margin-left: 0;
+}
+main.timeline-hidden #board {
+  flex: none;
+}
+main.timeline-hidden #tools {
+  background: var(--surface);
+  border-bottom: 0;
+}
+main.timeline-hidden #tools .legend,
+main.timeline-hidden #tools .range {
+  display: none;
+}
+main.timeline-hidden footer {
+  border-top: 1px solid var(--rule);
+}
+main.timeline-hidden .history-hint,
+main.timeline-hidden .explain {
+  display: none;
+}
+@media (max-width: 650px) {
+  main:not(.timeline-hidden) #tools .legend {
+    order: 0;
+    margin-right: 0;
+  }
+  main:not(.timeline-hidden) #toggleTimelineBar {
+    order: 1;
+    margin-left: auto;
+  }
+  main:not(.timeline-hidden) #tools .range {
+    order: 2;
+    margin-left: 0;
+  }
+}
+@media (max-width: 719px) {
+  #overviewBoard:not(.is-collapsed) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    max-height: 46dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--edge) transparent;
+  }
+  main.timeline-hidden #overviewBoard:not(.is-collapsed) {
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+    min-height: 360px;
+    max-height: none;
+    overflow: hidden;
+    align-items: stretch;
+  }
+  .ov-col {
+    flex: none;
+    min-height: 0;
+  }
+  .ov-list {
+    max-height: 156px;
+    padding: 6px;
+    gap: 5px;
+    overflow-y: auto;
+  }
+  main.timeline-hidden .ov-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
+    overflow-y: auto;
+  }
+  .ov-empty {
+    padding: 10px 6px;
+  }
+}
+@media (max-width: 340px) {
+  #overviewBoard.is-collapsed,
+  #tools {
+    padding: 5px 6px;
+    gap: 4px;
+  }
+  #overviewBoard .ov-pill {
+    padding-inline: 5px;
+    font-size: 10.5px;
+  }
+  .ov-toggle-btn {
+    padding: 0 5px;
+    font-size: 10.5px;
   }
 }
 

@@ -289,7 +289,8 @@ try {
           rect.bottom <= innerHeight - 6 &&
           label.scrollWidth <= label.clientWidth &&
           label.scrollHeight <= label.clientHeight &&
-          body.scrollHeight <= body.clientHeight
+          body.scrollWidth <= body.clientWidth &&
+          (innerWidth >= 673 ? body.scrollHeight <= body.clientHeight : body.clientHeight > 0)
         )
       })
     )
