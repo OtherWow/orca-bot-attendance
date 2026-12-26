@@ -99,7 +99,20 @@ export async function checkProbe(page) {
     assert.equal(await page.locator('button:has-text("Excel")').count(), 0)
   }
   await page.click('[data-range="day"]')
-  const bar = page.locator('.target').first()
+  // A busy snapshot can have several .target buttons on the same pixel.
+  // Point at the visible one, not a button obscured by another interval.
+  await page.locator('#viewport').evaluate((v) => {
+    v.scrollTop = 0
+  })
+  await frame()
+  const hit = await page.locator('.target').evaluateAll((targets) =>
+    targets.findIndex((target) => {
+      const rect = target.getBoundingClientRect()
+      return document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === target
+    })
+  )
+  assert.ok(hit >= 0, 'expected a visible segment for mouse and touch probes')
+  const bar = page.locator('.target').nth(hit)
   await bar.hover()
   await page.locator('#tip').waitFor()
   assert.ok(await probe.isVisible())

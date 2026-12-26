@@ -1,3 +1,4 @@
+import { createI18n, english, newerLocale, resolveLocale, type LocaleReport } from './i18n.ts'
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
@@ -5,15 +6,7 @@ import { updater, type UpdateState } from './update.ts'
 import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import {
-  apply,
-  empty,
-  hostName,
-  observe,
-  statusBarSummary,
-  GAP,
-  type Book
-} from './model.ts'
+import { apply, empty, hostName, observe, statusBarSummary, GAP, type Book } from './model.ts'
 import {
   discoverLocal,
   dispatchFile,
@@ -39,7 +32,10 @@ import {
 
 declare module 'orca' {
   interface PluginRequests {
-    'attendance.snapshot': { input: { refresh: boolean; open?: boolean }; output: string }
+    'attendance.snapshot': {
+      input: { refresh: boolean; open?: boolean; locale?: string; localeAt?: number }
+      output: string
+    }
     'attendance.read': { output: Book }
     'attendance.refresh': { output: Book }
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
@@ -50,6 +46,7 @@ declare module 'orca' {
   }
   interface PluginPanelEvents {
     'attendance.update': { at: number }
+    'attendance.locale': LocaleReport
     'attendance.release.changed': UpdateState
   }
 }
@@ -63,8 +60,7 @@ function panelFilters(raw: JsonValue) {
     search: typeof f.search === 'string' ? f.search.slice(0, 200) : '',
     group: typeof f.group === 'string' ? f.group : '',
     host: typeof f.host === 'string' ? f.host : '',
-    state:
-      typeof f.state === 'string' && ['working', 'idle', 'unknown'].includes(f.state) ? f.state : 'all',
+    state: typeof f.state === 'string' && ['working', 'idle', 'unknown'].includes(f.state) ? f.state : 'all',
     sort: typeof f.sort === 'string' && ['today', 'start', 'name'].includes(f.sort) ? f.sort : 'state'
   }
 }
@@ -158,6 +154,9 @@ export function start(
   readDirectory?: typeof botDirectory,
   reopenChat?: typeof reopenLocalBotChat
 ) {
+  // The worker has no locale API. Keep the newest observation in memory only.
+  let latestLocale: LocaleReport | undefined
+  let ui = english
   let book = empty(),
     stopped = false,
     pendingPeer = !!peerRead,
@@ -228,17 +227,18 @@ export function start(
       total,
       offlineCount,
       warning
-    } = statusBarSummary(book, now, { host: selectedHost, failed: !!issue, pending: pendingPeer })
-    const text = '工作面板 · ' + short + (warning && count ? ' !' : '')
-    const tooltip =
-      '打开 Bot 工作面板独立工作区 · ' +
-      (host ? hostName(host, book.hostNames) + ' · ' : '') +
-      total +
-      ' 个 Bot · ' +
-      unverified +
-      ' 个待核实' +
-      (uncertain ? ' · 仅显示已确认的进行中数量' : '') +
-      (offlineCount ? ' · 已忽略 ' + offlineCount + ' 台离线配对主机' : '')
+    } = statusBarSummary(book, now, { host: selectedHost, ui, failed: !!issue, pending: pendingPeer })
+    const text = ui.t('dashboard') + ' · ' + short + (warning && count ? ' !' : '')
+    const tooltip = [
+      ui.t('openBoard'),
+      host && hostName(host, book.hostNames, ui),
+      ui.count('bot', 'bots', total),
+      ui.t('unverifiedCount', { count: unverified }),
+      uncertain && ui.t('lowerBound'),
+      offlineCount && ui.count('offlineOne', 'offline', offlineCount)
+    ]
+      .filter(Boolean)
+      .join(' · ')
     const tone = warning ? 'warning' : count ? 'success' : 'neutral'
     if (lastBar !== text + tooltip + tone) {
       try {
@@ -622,7 +622,10 @@ export function start(
       previous = now
     }, period)
   }
-  const command = orca.commands.register('openBoard', openCommand(board?.getFile, board?.open))
+  const command = orca.commands.register(
+    'openBoard',
+    openCommand(board?.getFile, board?.open, () => ui)
+  )
   const onChange = (next: UpdateState) => {
     if (!stopped) orca.panels.post('attendance.release.changed', next)
   }
@@ -632,6 +635,20 @@ export function start(
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {
     await ready
+    if (typeof options?.locale === 'string' && typeof options.localeAt === 'number') {
+      const report = { locale: resolveLocale(options.locale), localeAt: options.localeAt }
+      if (newerLocale(report, latestLocale)) {
+        latestLocale = report
+        // Even a same-language reopen supersedes older frames. Let them relay
+        // this observation if the worker restarts while they are still mounted.
+        orca.panels.post('attendance.locale', report)
+        await run(async () => {
+          if (latestLocale !== report || ui.locale === report.locale) return
+          ui = createI18n(report.locale)
+          await updateStatusBar(clock())
+        })
+      }
+    }
     if (options?.open) void syncSidebarHost()
     if (options?.refresh) {
       discover()
