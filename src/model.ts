@@ -82,6 +82,7 @@ export type Sample = {
   turns: Turn[]
   warnings: string[]
   complete: boolean
+  liveHosts?: { host: string; bots: string[] }[]
 }
 export type Book = {
   v: 1
@@ -238,6 +239,7 @@ export function apply(book: Book, data: Sample, now: number) {
     .sort((a, b) => b.until - a.until)
     .slice(0, 1800)
   if (book.pauses) book.pauses = book.pauses.filter((h) => h.until > cutoff).slice(-600)
+  for (const live of data.liveHosts ?? []) pruneHostBots(book, live.host, new Set(live.bots))
   book.at = now
   book.warnings = data.warnings.slice()
   if (book.history.length === 1800) book.warnings.push('仅保留最近 1,800 条记录')
@@ -256,6 +258,25 @@ export function counted(s: Span): Interval[] {
   if (through < s.until) ranges.push([through, s.until])
   return ranges
 }
+// Only an authoritative inventory may prune a host. Records from other hosts,
+// or from a host whose inventory could not be read, are left untouched.
+export function pruneHostBots(book: Book, host: string, liveIds: ReadonlySet<string>) {
+  const prefix = host + '/'
+  const deleted = (bot: string) => bot.startsWith(prefix) && !liveIds.has(bot)
+  book.bots = book.bots.filter((b) => b.host !== host || liveIds.has(b.id))
+  book.groups = book.groups.map((g) => {
+    if (g.host !== host) return g
+    const members = g.members.filter((member) => !deleted(member))
+    return members.length === g.members.length ? g : { ...g, members }
+  })
+  book.sessions = book.sessions.filter((s) => !deleted(s.bot))
+  book.history = book.history.filter((h) => !deleted(h.bot))
+  if (book.pauses) book.pauses = book.pauses.filter((p) => !deleted(p.bot))
+  if (book.liveOnly) book.liveOnly = book.liveOnly.filter((s) => !deleted(s.bot))
+  if (book.needsYou) book.needsYou = book.needsYou.filter((n) => !deleted(n.bot))
+  if (book.unreadReplies) book.unreadReplies = book.unreadReplies.filter((r) => !deleted(r.bot))
+}
+
 export function total(spans: Span[], from: number, to: number) {
   let sum = 0,
     through = from

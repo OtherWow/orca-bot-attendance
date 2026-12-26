@@ -14,6 +14,7 @@ import {
   apply,
   empty,
   isWait,
+  pruneHostBots,
   LOCAL_TTL,
   PEER_TTL,
   origin,
@@ -254,8 +255,11 @@ function retainProfiles(previous: Bot[], next: Bot[]) {
 export function syncLocal(b: Book, data: Inputs, now: number) {
   if (now < (b.localAt ?? 0)) return
   b.native = true
+  const authoritative = Array.isArray(data.roster)
+  const liveIds = authoritative ? new Set(data.roster!.map((r) => 'local/' + r.id)) : null
   if (!data.roster || !data.turns) {
     b.localWarnings = ['本机轮次同步中断，等待重试']
+    if (liveIds) pruneHostBots(b, 'local', liveIds)
     finish(b, now)
     return
   }
@@ -267,7 +271,7 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   const names = new Set(sample.bots.map((v) => v.id))
   b.bots = [
     ...sample.bots.map((v) => ({ ...v, ok: true })),
-    ...b.bots.filter((v) => !names.has(v.id)).map((v) => (v.host === 'local' ? { ...v, ok: false } : v))
+    ...b.bots.filter((v) => v.host !== 'local' && !names.has(v.id))
   ]
   if (data.members) b.groups = [...sample.groups, ...b.groups.filter((g) => g.host !== 'local')]
   const links = new Map((data.members ?? []).map((m) => [m.sid, m]))
@@ -335,6 +339,7 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   }
   b.localAt = now
   b.localWarnings = warnings
+  if (liveIds) pruneHostBots(b, 'local', liveIds)
   finish(b, now)
 }
 
