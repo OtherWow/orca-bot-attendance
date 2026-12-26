@@ -1,3 +1,4 @@
+import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleReport } from './i18n.ts'
 import type { PluginPanelEvents } from 'orca'
 import {
   activeNeeds,
@@ -33,8 +34,6 @@ import {
   timeScale,
   description,
   dateBJ,
-  clock,
-  duration,
   rolling,
   timeAt,
   probeTime,
@@ -64,34 +63,41 @@ const search = $<HTMLInputElement>('search'),
 const drawer = document.querySelector('dialog')!
 const upgrade = $<HTMLDialogElement>('upgrade')
 const filterStates = new Set(['all', 'working', 'idle', 'unknown'])
-const labels: Record<string, string> = {
-  all: '全部',
-  working: '进行中',
-  waiting: '等待中',
-  idle: '空闲',
-  unknown: '待核实'
+let ui = createI18n(orca.locale)
+const t: typeof ui.t = (key, values) => ui.t(key, values)
+const clock = (ms: number) => ui.clock(ms)
+const duration = (ms: number) => ui.duration(ms)
+const recordsText = (n: number) => ui.count('record', 'records', n)
+const botsText = (n: number) => ui.count('bot', 'bots', n)
+const segmentsText = (n: number) => ui.count('segment', 'segments', n)
+const labels: Record<string, Key> = {
+  all: 'all',
+  working: 'working',
+  waiting: 'waiting',
+  idle: 'idle',
+  unknown: 'unknown'
 }
-const results: Record<string, string> = {
-  working: '进行中',
-  suspended: '受阻 · 已暂停计时',
-  paused: '受阻 · 不计时',
-  awaiting: '等待 · 不计时',
-  done: '已结束',
-  success: '已完成',
-  waiting: '等待输入',
-  blocked: '等待确认',
-  lost: '结束未确认',
-  failure: '失败',
-  interruption: '已中断',
-  cancellation: '已取消',
-  superseded: '已替换',
-  unconfirmed: '结果待核实'
+const results: Record<string, Key> = {
+  working: 'working',
+  suspended: 'suspended',
+  paused: 'pausedResult',
+  awaiting: 'awaiting',
+  done: 'done',
+  success: 'success',
+  waiting: 'waitInput',
+  blocked: 'waitConfirm',
+  lost: 'lost',
+  failure: 'failure',
+  interruption: 'interruption',
+  cancellation: 'cancellation',
+  superseded: 'superseded',
+  unconfirmed: 'unconfirmed'
 }
 function labelText(key: unknown) {
-  return typeof key === 'string' && Object.hasOwn(labels, key) ? labels[key] : '待核实'
+  return typeof key === 'string' && Object.hasOwn(labels, key) ? t(labels[key]) : t('unknown')
 }
 function resultText(key: unknown, fallback: string) {
-  return typeof key === 'string' && Object.hasOwn(results, key) ? results[key] : fallback
+  return typeof key === 'string' && Object.hasOwn(results, key) ? t(results[key]) : fallback
 }
 type TimelineRange = 'day' | 'work' | '3' | '6'
 let book: Book = empty(),
@@ -102,8 +108,8 @@ let book: Book = empty(),
   failed = false
 let now = Date.now(),
   revision = 0
-const day = (n: number) => dateBJ(n).slice(5).replace('-', '/')
-const displayHost = (h: string) => hostName(h, book.hostNames)
+const day = (n: number) => ui.date(n, false)
+const displayHost = (h: string) => hostName(h, book.hostNames, ui)
 const state = $<HTMLSelectElement>('state')
 const chart = $('chart'),
   viewport = $('viewport')
@@ -117,14 +123,53 @@ let currentScopedNeeds: NeedRecord[] = []
 let currentActiveNeeds: NeedRecord[] = []
 let currentIgnoredActiveNeeds: NeedRecord[] = []
 let currentUnreadReplies: UnreadReply[] = []
+let unreadTargets = new Map<string, number>()
+let unreadVersion = 0
 let byNeedKey = new Map<string, NeedSegment>()
+// Keep controls and scroll containers mounted when a clock or translation changes.
+// A changed action (including its data attributes) must never inherit a keypress.
+function syncChildren(parent: Node, next: Node) {
+  const children = Array.from(next.childNodes)
+  while (parent.childNodes.length > children.length) parent.lastChild!.remove()
+  children.forEach((node, i) => {
+    const old = parent.childNodes[i]
+    if (!old) parent.appendChild(node)
+    else if (!old.isEqualNode(node)) {
+      if (old.nodeType === Node.TEXT_NODE && node.nodeType === Node.TEXT_NODE) old.nodeValue = node.nodeValue
+      else if (old.cloneNode(false).isEqualNode(node.cloneNode(false))) syncChildren(old, node)
+      else old.replaceWith(node)
+    }
+  })
+}
+function updateActions(box: HTMLElement, html: string) {
+  if (box.innerHTML === html) return
+  const next = document.createElement('template')
+  next.innerHTML = html
+  const active = box.querySelector<HTMLElement>('button:focus, [data-record]:focus')
+  const visibleBatch = active?.dataset.dismissAllReplies && centerHit(active)
+  syncChildren(box, next.content)
+  if (active && !active.isConnected) {
+    const attrs = active.cloneNode(false)
+    // A changed batch gets a new button, so a held Space cannot activate it.
+    // Keep keyboard focus there for the next explicit press.
+    const replacement = active.dataset.dismissAllReplies
+      ? box.querySelector<HTMLElement>('[data-dismiss-all-replies]')
+      : Array.from(box.querySelectorAll<HTMLElement>('button, [data-record]')).find((el) =>
+          el.cloneNode(false).isEqualNode(attrs)
+        )
+    if (replacement) {
+      replacement.focus({ preventScroll: true })
+      if (visibleBatch) replacement.scrollIntoView({ block: 'nearest' })
+    } else if (active.dataset.record) drawer.focus({ preventScroll: true })
+  }
+}
 function review() {
   const entries = partialRecords.slice(0, limit)
   const left = partialRecords.length - entries.length
   const html =
-    '<p class="sub">当前范围 ' +
-    partialRecords.length +
-    ' 条 · 仅确认结束的记录不计时</p>' +
+    '<p class="sub">' +
+    t('inRange', { records: recordsText(partialRecords.length) }) +
+    '</p>' +
     entries
       .map(
         ({ row, part }) =>
@@ -136,43 +181,45 @@ function review() {
           event(part.span)
       )
       .join('') +
-    (left > 0 ? '<button id="more">查看更多 · 还有 ' + left + ' 条</button>' : '')
-  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+    (left > 0 ? '<button id="more">' + t('more', { records: recordsText(left) }) + '</button>' : '')
+  updateActions($('detail'), html)
 }
 function openDrawer(title: string) {
   clearProbe()
-  $('drawer-title').textContent = title
-  drawer.setAttribute('aria-label', title)
+  $('toast').hidden = true
+  $('drawerStatus').textContent = ''
+  $('drawer-title').title = $('drawer-title').textContent = title
   drawer.showModal()
   drawer.scrollTop = 0
 }
 $('incomplete').onclick = () => {
   dismiss()
+  reviewedCluster = undefined
   viewingNeeds = false
   reviewing = true
   limit = 60
   review()
-  openDrawer('记录不完整')
+  openDrawer(t('incomplete'))
 }
 function botName(id: string) {
-  return book.bots.find((b) => b.id === id)?.name || '未知 Bot'
+  return book.bots.find((b) => b.id === id)?.name || t('unknownBot')
 }
 function waitAge(ms: number) {
-  const sec = Math.max(0, Math.floor(ms / 1000))
-  if (sec < 60) return '<1m'
-  const min = Math.floor(sec / 60)
-  if (min < 60) return min + 'm'
-  const h = Math.floor(min / 60)
-  const remM = min % 60
-  if (h < 24) return remM ? h + 'h ' + remM + 'm' : h + 'h'
-  const d = Math.floor(h / 24)
-  const remH = h % 24
-  return remH ? d + 'd ' + remH + 'h' : d + 'd'
+  const minutes = Math.max(0, Math.floor(ms / 60000))
+  const hours = Math.floor(minutes / 60)
+  if (!minutes) return t('lessMinute')
+  if (!hours) return t('minutes', { count: minutes })
+  if (hours < 24)
+    return t('hours', { count: hours }) + (minutes % 60 ? ' ' + t('minutes', { count: minutes % 60 }) : '')
+  return (
+    t('days', { count: Math.floor(hours / 24) }) + (hours % 24 ? ' ' + t('hours', { count: hours % 24 }) : '')
+  )
 }
 function jumpAttrsForNeed(n: NeedRecord) {
   const g = n.group && n.group !== '?' ? book.groups.find((x) => x.id === n.group) : undefined
-  if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}"`
-  return `data-jump-kind="chat" data-jump-bot="${esc(n.bot)}" data-jump-chat="${esc(n.chatId)}"`
+  const id = `data-need="${esc(n.uid)}"`
+  if (g?.workspace) return `${id} data-jump-kind="group" data-jump-group="${esc(g.id)}"`
+  return `${id} data-jump-kind="chat" data-jump-bot="${esc(n.bot)}" data-jump-chat="${esc(n.chatId)}"`
 }
 function jumpAttrsForReply(r: UnreadReply) {
   const g = r.group && r.group !== '?' ? book.groups.find((x) => x.id === r.group) : undefined
@@ -183,30 +230,30 @@ function jumpAttrsForReply(r: UnreadReply) {
 function needRowMeta(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
   const waited = mode === 'history' ? duration(Math.max(0, (n.end || now) - n.start)) : waitAge(now - n.start)
   return mode === 'history'
-    ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : '等待中') + ' · ' + waited
-    : '已等 ' + waited + ' · 始于 ' + tipClock(n.start)
+    ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : t('waiting')) + ' · ' + waited
+    : t('waited', { age: waited, time: tipClock(n.start) })
 }
 function needRowStructHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored', metaHtml = '') {
   const groupTag = n.group && n.group !== '?' ? tag(n.group) : ''
   const num = n.number > 0 ? `<span class="pop-num mono">#${n.number}</span>` : ''
-  const statusChip = mode === 'history' ? '<span class="pop-status done">已处理</span>' : ''
+  const statusChip = mode === 'history' ? `<span class="pop-status done">${t('handled')}</span>` : ''
   const titleHtml = n.title ? `<div class="pop-item-title" title="${esc(n.title)}">${esc(n.title)}</div>` : ''
   const actionBtn =
     mode === 'ignored'
-      ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">恢复</button>`
-      : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">忽略</button>`
-  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>跳转</button>${actionBtn}</div></div>`
+      ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">${t('restore')}</button>`
+      : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">${t('ignore')}</button>`
+  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>${t('jump')}</button>${actionBtn}</div></div>`
 }
 function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
   return needRowStructHtml(n, mode, esc(needRowMeta(n, mode)))
 }
 function unreadRowMeta(r: UnreadReply) {
-  return '完成于 ' + tipClock(r.end) + ' · 待看 ' + waitAge(now - r.end)
+  return t('replied', { time: tipClock(r.end), age: waitAge(now - r.end) })
 }
 function unreadRowStructHtml(r: UnreadReply, metaHtml = '') {
   const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
   const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
-  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>跳转</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">已读</button></div></div>`
+  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>${t('jump')}</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">${t('read')}</button></div></div>`
 }
 function unreadRowHtml(r: UnreadReply) {
   return unreadRowStructHtml(r, esc(unreadRowMeta(r)))
@@ -252,8 +299,13 @@ function patchOverviewRows(
       fresh.dataset.ovStruct = item.structHtml
       const metaEl = fresh.querySelector<HTMLElement>('.pop-meta')
       if (metaEl) metaEl.textContent = item.meta
-      if (node) node.replaceWith(fresh)
-      node = fresh
+      if (node) {
+        node.className = fresh.className
+        node.dataset.ovStruct = item.structHtml
+        syncChildren(node, fresh)
+      } else {
+        node = fresh
+      }
     }
     const cur = list.children[i]
     if (cur !== node) list.insertBefore(node, cur ?? null)
@@ -268,9 +320,9 @@ function renderOverviewBoard(
   boardEl.classList.toggle('is-collapsed', !showOverviewBoard)
   const barBtn = $<HTMLButtonElement>('toggleOverviewBar')
   barBtn.setAttribute('aria-expanded', String(showOverviewBoard))
-  barBtn.title = showOverviewBoard ? '收起三栏总览' : '展开三栏总览'
+  barBtn.title = t(showOverviewBoard ? 'collapseOverview' : 'expandOverview')
   const barLabel = barBtn.querySelector<HTMLElement>('.ov-toggle-label')
-  if (barLabel) barLabel.textContent = showOverviewBoard ? '收起' : '展开'
+  if (barLabel) barLabel.textContent = t(showOverviewBoard ? 'collapse' : 'expand')
   if (!showOverviewBoard) return
   const workingRows = items
     .filter((r) => r.active.length > 0)
@@ -279,7 +331,7 @@ function renderOverviewBoard(
       (a, b) =>
         b.active.length - a.active.length ||
         b.elapsed - a.elapsed ||
-        a.bot.name.localeCompare(b.bot.name, 'zh-CN')
+        a.bot.name.localeCompare(b.bot.name, ui.locale)
     )
   const workingListEl = $('ovWorkingList')
   const holdingWorking =
@@ -304,26 +356,26 @@ function renderOverviewBoard(
         (activeGroups.length > 1 ? `<span class="ov-host">+${activeGroups.length - 1}</span>` : '')
       : ''
     const metaParts: string[] = []
-    if (r.timed.length) metaParts.push('已进行 ' + duration(r.elapsed))
-    else if (r.unclocked.length) metaParts.push('进行中 · 起点待核实')
-    if (r.today > 0) metaParts.push('今日 ' + duration(r.today))
-    if (!activeGroups.length && r.active.every((s) => !s.group)) metaParts.push('单独会话')
+    if (r.timed.length) metaParts.push(t('workingElapsed', { time: duration(r.elapsed) }))
+    else if (r.unclocked.length) metaParts.push(t('workingUnclocked'))
+    if (r.today > 0) metaParts.push(t('today') + ' ' + duration(r.today))
+    if (!activeGroups.length && r.active.every((s) => !s.group)) metaParts.push(t('single'))
     const jumpBtn =
       r.bot.host === 'local'
-        ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">跳转</button>`
+        ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">${t('jump')}</button>`
         : ''
     return {
       key: 'w:' + r.bot.id,
       structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${esc(r.bot.name)}</button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
-      meta: metaParts.join(' · ') || '进行中'
+      meta: metaParts.join(' · ') || t('working')
     }
   })
   const workingEmpty =
     !book.at && !failed
-      ? '正在同步 Bot 状态…'
+      ? t('loading')
       : summary.uncertain
-        ? '暂未确认进行中的 Bot'
-        : '当前没有进行中的 Bot'
+        ? t('noActiveConfirmed')
+        : t('noActiveBots')
   patchOverviewRows('ovWorkingList', workingItems, workingEmpty)
 
   const activeNeedList = localScope
@@ -332,15 +384,14 @@ function renderOverviewBoard(
   const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
   const needsDrawerLink =
     localScope && (activeNeedList.length > 0 || ignoredCount > 0 || currentScopedNeeds.length > 0)
-      ? `<button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '详情 ›'}</button>`
+      ? `<button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? t('manage', { count: ignoredCount }) : t('seeDetails')}</button>`
       : ''
-  const needsActionEl = $('ovNeedsAction')
-  if (needsActionEl.innerHTML !== needsDrawerLink) needsActionEl.innerHTML = needsDrawerLink
+  updateActions($('ovNeedsAction'), needsDrawerLink)
   const needsEmpty = !localScope
-    ? '仅统计本机确认事项'
+    ? t('localNeedsOnly')
     : ignoredCount > 0
-      ? '当前无未忽略的等待事项'
-      : '当前没有待你确认的事项'
+      ? t('noPending')
+      : t('noNeeds')
   patchOverviewRows(
     'ovNeedsList',
     activeNeedList.map((n) => ({
@@ -354,11 +405,10 @@ function renderOverviewBoard(
   const unreadList = localScope ? currentUnreadReplies : []
   const unreadAllBtn =
     unreadList.length > 1
-      ? '<button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button>'
+      ? `<button type="button" class="pop-link" data-dismiss-all-replies="${unreadVersion}">${t('readAll')}</button>`
       : ''
-  const unreadActionEl = $('ovUnreadAction')
-  if (unreadActionEl.innerHTML !== unreadAllBtn) unreadActionEl.innerHTML = unreadAllBtn
-  const unreadEmpty = !localScope ? '仅展示本机未读答复' : '暂无已答复待看会话'
+  updateActions($('ovUnreadAction'), unreadAllBtn)
+  const unreadEmpty = !localScope ? t('localUnreadOnly') : t('noUnread')
   patchOverviewRows(
     'ovUnreadList',
     unreadList.map((r) => ({
@@ -372,53 +422,50 @@ function renderOverviewBoard(
 function renderNeedsDrawer() {
   const todayStart = midnightBJ(now)
   const todayTotal = needDuration(currentScopedNeeds, todayStart, now, now)
-  const active = currentActiveNeeds
-    .slice()
-    .sort((a, b) => a.start - b.start || a.number - b.number)
-  const ignored = currentIgnoredActiveNeeds
-    .slice()
-    .sort((a, b) => a.start - b.start || a.number - b.number)
+  const active = currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
+  const ignored = currentIgnoredActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
   const recent = currentScopedNeeds
     .filter((n) => n.end > 0 && n.end >= now - 86400_000)
     .sort((a, b) => b.end - a.end)
     .slice(0, 30)
   const html = `
     <div class="stats">
-      <div><small>当前等我确认</small><time>${active.length} 条</time></div>
-      <div><small>今日等待总计</small><time>${duration(todayTotal)}</time></div>
+      <div><small>${t('currentNeeds')}</small><time>${recordsText(active.length)}</time></div>
+      <div><small>${t('todayWait')}</small><time>${duration(todayTotal)}</time></div>
     </div>
-    <p class="sub">仅统计本机确认事项（去重并发、不计入 Bot 工时）；事项标题仅在本机内存态展示、不写入插件存储。</p>
-    <div class="drawer-section-head"><h3>当前等待中 <small>· ${active.length} 条</small></h3></div>
-    <div class="drawer-list">${active.length ? active.map((n) => needRowHtml(n, 'active')).join('') : '<div class="empty">当前没有待你确认的事项</div>'}</div>
+    <p class="sub">${t('needsNote')}</p>
+    <div class="drawer-section-head"><h3>${t('pending')} <small>· ${recordsText(active.length)}</small></h3></div>
+    <div class="drawer-list">${active.length ? active.map((n) => needRowHtml(n, 'active')).join('') : `<div class="empty">${t('noNeeds')}</div>`}</div>
     ${
       ignored.length
-        ? `<div class="drawer-section-head"><h3>已忽略 <small>· ${ignored.length} 条</small></h3>${
+        ? `<div class="drawer-section-head"><h3>${t('ignored')} <small>· ${recordsText(ignored.length)}</small></h3>${
             ignored.length > 1
-              ? '<button type="button" class="pop-link" data-restore-all-needs="1">全部恢复</button>'
+              ? `<button type="button" class="pop-link" data-restore-all-needs="1">${t('restoreAll')}</button>`
               : ''
           }</div><div class="drawer-list">${ignored.map((n) => needRowHtml(n, 'ignored')).join('')}</div>`
         : ''
     }
     ${
       recent.length
-        ? `<div class="drawer-section-head"><h3>近 24h 已处理 <small>· ${recent.length} 条</small></h3></div><div class="drawer-list">${recent
+        ? `<div class="drawer-section-head"><h3>${t('recent')} <small>· ${recordsText(recent.length)}</small></h3></div><div class="drawer-list">${recent
             .map((n) => needRowHtml(n, 'history'))
             .join('')}</div>`
         : ''
     }`
-  if ($('detail').innerHTML !== html) $('detail').innerHTML = html
+  updateActions($('detail'), html)
 }
 function openNeedsDrawer() {
   dismiss()
+  reviewedCluster = undefined
   reviewing = false
   selected = ''
   viewingNeeds = true
   renderNeedsDrawer()
-  openDrawer('等我确认')
+  openDrawer(t('needs'))
 }
 function source(g: string) {
-  if (!g) return '单独会话'
-  return book.groups.find((x) => x.id === g)?.name || '群组待核实'
+  if (!g) return t('single')
+  return book.groups.find((x) => x.id === g)?.name || t('groupUnknown')
 }
 function tag(g: string) {
   return `<span class="tag ${g ? '' : 'single'}" title="${esc(source(g))}">${esc(source(g))}</span>`
@@ -437,47 +484,58 @@ function identity(r: Row) {
 }
 function status(r: Row) {
   const label =
-    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked') ? '等待确认' : labelText(r.state)
-  return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + r.active.length : ''}</span>`
+    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked')
+      ? t('waitConfirm')
+      : labelText(r.state)
+  return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + ui.number(r.active.length) : ''}</span>`
 }
 function event(s: Span) {
-  const when = (t: number) => (t ? day(t) + ' ' + clock(t) : '未确认')
+  const when = (ms: number) => (ms ? day(ms) + ' ' + clock(ms) : t('unverified'))
   const end =
     s.result === 'suspended'
-      ? '受阻'
+      ? t('blocked')
       : s.result === 'working'
-        ? '进行中'
+        ? t('working')
         : !s.end && ['paused', 'awaiting'].includes(s.result)
-          ? '观测至 ' + when(s.until)
+          ? t('observed', { time: when(s.until) })
           : when(s.end)
   const partial = !s.start || (!s.end && s.result !== 'working' && s.result !== 'suspended')
   const start = s.start || s.resume || 0
   const len = start ? (partial ? '≥ ' : '') + duration(total([s], 0, s.until)) : '—'
-  return `<div class="event"><div class="event-top">${tag(s.group)}${s.worker ? '<small>子会话</small>' : ''}
-    <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${resultText(s.result, '已结束')}</span><span class="mono">${len}</span></div>
-    <time>${when(s.start)} → ${end}</time>${s.resume && !s.start ? '<small>恢复观测于 ' + when(s.resume) + '</small>' : ''}
-    ${!start && s.end ? '<small>仅确认结束 · 未计时</small>' : ''}
-    ${s.gaps?.length ? '<small class="warn">记录不完整 · ' + s.gaps.length + ' 个缺口未计时</small><small>' + s.gaps.map(([a, z]) => clock(a) + '–' + clock(z)).join(' · ') + '</small>' : ''}
-    ${s.retries ? '<small>模型重试 ' + s.retries + ' 次</small>' : ''}
-    ${s.result === 'lost' ? '<small>最后确认于 ' + when(s.until) + '</small>' : ''}</div>`
+  // A session can have multiple turns. Exclude the live clock (until).
+  const record = JSON.stringify([
+    s.bot,
+    s.sid,
+    s.uid,
+    start,
+    s.end,
+    s.result === 'paused' || s.result === 'awaiting'
+  ])
+  return `<div class="event" tabindex="-1" data-record="${esc(record)}"><div class="event-top">${tag(s.group)}${s.worker ? `<small>${t('subchat')}</small>` : ''}
+    <span class="${s.result === 'working' ? 'ok' : partial || ['waiting', 'blocked', 'failure'].includes(s.result) ? 'warn' : 'sub'}">${resultText(s.result, t('done'))}</span><span class="mono">${len}</span></div>
+    <time>${when(s.start)} → ${end}</time>${s.resume && !s.start ? '<small>' + t('resumedAt', { time: when(s.resume) }) + '</small>' : ''}
+    ${!start && s.end ? `<small>${t('endUntimed')}</small>` : ''}
+    ${s.gaps?.length ? '<small class="warn">' + t('incomplete') + ' · ' + ui.count('gap', 'gaps', s.gaps.length) + '</small><small>' + s.gaps.map(([a, z]) => clock(a) + '–' + clock(z)).join(' · ') + '</small>' : ''}
+    ${s.retries ? '<small>' + ui.count('retry', 'retries', s.retries) + '</small>' : ''}
+    ${s.result === 'lost' ? '<small>' + t('lastAt', { time: when(s.until) }) + '</small>' : ''}</div>`
 }
 function detail(r: Row) {
   const g = group.value
   const memberships = book.groups.filter((x) => x.members.includes(r.bot.id))
-  const focus = g ? '仅统计「' + esc(source(g)) + '」内的工作' : '全部来源'
+  const focus = g ? esc(t('inGroup', { group: source(g) })) : t('allSources')
   const notes = r.waiting
     .map(
       (s) =>
         '<p class="warn">' +
         esc(source(s.group)) +
         ' · ' +
-        resultText(s.state, '待核实') +
-        '，自 ' +
-        clock(s.at) +
-        ' 起暂停计时</p>'
+        t('pausedAt', { status: resultText(s.state, t('unknown')), time: clock(s.at) }) +
+        '</p>'
     )
     .join('')
-  const outside = r.elsewhere.map((s) => '<p>其他来源进行中 · ' + esc(source(s.group)) + '</p>').join('')
+  const outside = r.elsewhere
+    .map((s) => '<p>' + t('elsewhere') + ' · ' + esc(source(s.group)) + '</p>')
+    .join('')
   const records = [
     ...r.spans,
     ...r.pauses.map((p) => ({ ...p, result: p.result === 'blocked' ? 'paused' : 'awaiting' }))
@@ -485,18 +543,19 @@ function detail(r: Row) {
   const remaining = records.length - limit
   const jumpBtn =
     r.bot.host === 'local'
-      ? `<button type="button" class="jump-bot-btn" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">打开窗口 ↗</button>`
+      ? `<button type="button" class="jump-bot-btn" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">${t('openWindow')} ↗</button>`
       : ''
-  $('detail').innerHTML = `
+  const html = `
     <div class="summary">${identity(r)}${status(r)}${jumpBtn}</div>
-    <div class="caps"><small>所属群组</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? '无已知群组' : '成员名册未同步') + '</small>'}</div>
-    <div class="stats"><div><small>今日时长</small><time>${duration(r.today)}</time></div><div><small>进行中</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
-    <p class="sub">${focus} · 并发不重复计时</p>${notes}${outside}
-    ${r.unclocked.length ? '<p class="warn">已确认进行中，开始时间待核实，暂未计时。</p>' : ''}
-    ${r.unknown ? '<p class="warn">部分状态待核实，未确认的时段不累计。</p>' : ''}
-    <h3>工作记录 <small>· 近 30 天</small></h3>
-    ${records.slice(0, limit).map(event).join('') || '<div class="empty">暂无工作记录</div>'}
-    ${remaining > 0 ? '<button id="more">查看更多 · 还有 ' + remaining + ' 条</button>' : ''}`
+    <div class="caps"><small>${t('groups')}</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? t('noGroups') : t('membersMissing')) + '</small>'}</div>
+    <div class="stats"><div><small>${t('todayTime')}</small><time>${duration(r.today)}</time></div><div><small>${t('working')}</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
+    <p class="sub">${focus} · ${t('overlap')}</p>${notes}${outside}
+    ${r.unclocked.length ? `<p class="warn">${t('activeUntimed')}</p>` : ''}
+    ${r.unknown ? `<p class="warn">${t('unknownTime')}</p>` : ''}
+    <h3>${t('history')} <small>· ${t('lastMonth')}</small></h3>
+    ${records.slice(0, limit).map(event).join('') || `<div class="empty">${t('noHistory')}</div>`}
+    ${remaining > 0 ? '<button id="more">' + t('more', { records: recordsText(remaining) }) + '</button>' : ''}`
+  updateActions($('detail'), html)
 }
 type FilterPreference = { search: string; group: string; host: string; state: string; sort: string }
 const filterPreference = 'panel.filters'
@@ -554,7 +613,7 @@ function saveFilters() {
       // Ignore reads queued by an earlier write so this edit stays visible.
       filterRevision++
       pendingFilterWrite = null
-      toast('本次已切换，筛选未能保存')
+      toast('filtersFailed')
     } finally {
       writingFilters = false
     }
@@ -566,7 +625,7 @@ function updateFilters(next: FilterPreference) {
   saveFilters()
 }
 function options(el: HTMLSelectElement, list: [string, string][], value = el.value) {
-  const items = [['', '全部'], ...list]
+  const items = [['', t('all')], ...list]
   const html = items.map(([v, n]) => `<option value="${esc(v)}">${esc(n)}</option>`).join('')
   if (el.dataset.items !== html) {
     el.innerHTML = html
@@ -579,6 +638,11 @@ function options(el: HTMLSelectElement, list: [string, string][], value = el.val
   el.parentElement!.classList.toggle('selected', !!el.value)
 }
 function render() {
+  const action = visibleAction()
+  renderPanel()
+  restoreVisibleAction(action)
+}
+function renderPanel() {
   now = Date.now()
   const hosts = [...new Set([...book.bots, ...book.groups].map((b) => b.host))]
   options(
@@ -592,7 +656,9 @@ function render() {
       .filter((g) => !host.value || host.value === g.host)
       .map((g) => [
         g.id,
-        g.name + ' · ' + (g.complete ? g.members.length + ' 个 Bot' : displayHost(g.host) + ' · 名册未同步')
+        g.name +
+          ' · ' +
+          (g.complete ? botsText(g.members.length) : displayHost(g.host) + ' · ' + t('rosterMissing'))
       ]),
     filters.group
   )
@@ -617,7 +683,7 @@ function render() {
   const order = ['working', 'waiting', 'idle', 'unknown']
   const shown = items.filter((r) => state.value === 'all' || r.state === state.value)
   shown.sort((a, b) => {
-    if (sort.value === 'name') return a.bot.name.localeCompare(b.bot.name, 'zh-CN')
+    if (sort.value === 'name') return a.bot.name.localeCompare(b.bot.name, ui.locale)
     if (sort.value === 'start') return (b.spans[0]?.start || 0) - (a.spans[0]?.start || 0)
     return (
       (sort.value === 'state' ? order.indexOf(a.state) - order.indexOf(b.state) : 0) ||
@@ -652,6 +718,15 @@ function render() {
   currentActiveNeeds = activeNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentIgnoredActiveNeeds = ignoredActiveNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentUnreadReplies = scopedUnreadReplies(book, dismissedReplies, currentScopeFilter)
+  // Read all includes replies beyond the preview. Order and age text do not
+  // change its targets, but a newer reply in the same conversation does.
+  if (
+    currentUnreadReplies.length !== unreadTargets.size ||
+    currentUnreadReplies.some((r) => unreadTargets.get(r.key) !== r.end)
+  ) {
+    unreadTargets = new Map(currentUnreadReplies.map((r) => [r.key, r.end]))
+    unreadVersion++
+  }
   const localScope = !origin || origin === 'local'
   const needsPill = $<HTMLButtonElement>('needsPill')
   const activeCount = localScope ? currentActiveNeeds.length : 0
@@ -660,22 +735,26 @@ function render() {
   needsPill.classList.toggle('muted', activeCount === 0 && ignoredCount > 0)
   needsPill.textContent =
     activeCount > 0
-      ? '等我确认 ' + activeCount
+      ? t('needs') + ' ' + ui.number(activeCount)
       : ignoredCount > 0
-        ? '等我确认 0（忽略 ' + ignoredCount + '）'
-        : '等我确认 0'
+        ? t('ignoredAll', { count: ignoredCount })
+        : t('needs') + ' ' + ui.number(0)
   needsPill.title = localScope
-    ? '当前等我确认 ' + activeCount + ' 条' + (ignoredCount ? ' · 已忽略 ' + ignoredCount + ' 条' : '')
-    : '仅统计本机确认事项'
+    ? t('currentNeeds') +
+      ' ' +
+      recordsText(activeCount) +
+      (ignoredCount ? ' · ' + t('ignored') + ' ' + recordsText(ignoredCount) : '')
+    : t('localNeedsOnly')
   const unreadPill = $<HTMLButtonElement>('unreadPill')
   const unreadCount = localScope ? currentUnreadReplies.length : 0
   unreadPill.hidden = false
-  unreadPill.textContent = '已答复待看 ' + unreadCount
-  unreadPill.title = localScope ? '你发消息后 Bot 已完成回复且尚未查阅的会话' : '仅展示本机未读答复'
+  unreadPill.textContent = t('unread') + ' ' + ui.number(unreadCount)
+  unreadPill.title = localScope ? t('unreadHint') : t('localUnreadOnly')
   const toggleNeedsBtn = $<HTMLButtonElement>('toggleNeeds')
   toggleNeedsBtn.hidden = !localScope || !(book.needsYou?.length ?? 0)
   toggleNeedsBtn.setAttribute('aria-checked', String(showNeedsYou))
   const summary = activity(book, items, now, {
+    ui,
     host: origin,
     pending: book.peerPending,
     failed,
@@ -684,16 +763,16 @@ function render() {
   const selectedFilter = !!(q || scope || host.value || state.value !== 'all' || sort.value !== 'state')
   $('filter').classList.toggle('selected', selectedFilter)
   $('clearFilters').hidden = !selectedFilter
-  $('heading').textContent =
-    (scope?.name || (host.value ? displayHost(host.value) : '全部 Bot')) + ' · 今日工作时段'
+  $('heading').textContent = t('heading', {
+    scope: scope?.name || (host.value ? displayHost(host.value) : t('allBots'))
+  })
   $('heading').title = $('heading').textContent || ''
-  $('day').textContent = dateBJ(now)
+  $('day').textContent = ui.date(now)
   $('active').textContent = summary.label
   $('active').classList.toggle('live', !summary.uncertain || summary.active > 0)
   $('active').classList.toggle('unchecked', summary.uncertain && !summary.active)
-  const activeHint = summary.tasks > summary.active ? ' · 共 ' + summary.tasks + ' 个并行会话/子任务' : ''
-  $('active').title =
-    (summary.uncertain ? '仅统计已确认进行中的 Bot。尚有来源待核实。' : '按 Bot 去重') + activeHint
+  const activeHint = summary.tasks > summary.active ? ' · ' + t('parallelHint', { count: summary.tasks }) : ''
+  $('active').title = (summary.uncertain ? t('confirmedHint') : t('countOnce')) + activeHint
   const showPeer = origin
     ? origin !== 'local'
     : book.bots.some((b) => b.host !== 'local') || !!book.remoteWarnings?.length
@@ -707,56 +786,56 @@ function render() {
   $('localSync').hidden = !!origin && origin !== 'local'
   $('peerSync').hidden = !showPeer
   $('updated').textContent = localStamp ? clock(localStamp) : '—'
-  $('peerTime').textContent = book.peerPending ? '同步中' : peerStamp ? clock(peerStamp) : '待核实'
+  $('peerTime').textContent = book.peerPending ? t('syncing') : peerStamp ? clock(peerStamp) : t('unknown')
   $('peerSync').classList.toggle('late', peerOld || failed)
   $('localSync').classList.toggle('late', localOld || failed)
   $('peerSync').title =
-    '上次完整核对配对端状态' + (peerStamp ? ' · ' + day(peerStamp) + ' ' + clock(peerStamp) : '尚未完成')
+    t('peerCheck') + ' · ' + (peerStamp ? day(peerStamp) + ' ' + clock(peerStamp) : t('notYet'))
   $('localSync').title =
-    '上次核对本机轮次' + (localStamp ? ' · ' + day(localStamp) + ' ' + clock(localStamp) : '尚未完成')
+    t('localCheck') + ' · ' + (localStamp ? day(localStamp) + ' ' + clock(localStamp) : t('notYet'))
   for (const b of ranges) b.setAttribute('aria-pressed', String(b.dataset.range === range))
   const incomplete = scope && !scope.complete
   const scopedWarnings = origin === 'local' ? book.localWarnings : book.remoteWarnings
   const otherWarnings = origin === 'local' ? book.remoteWarnings : book.localWarnings
-  const info = book.warnings.filter(
-    (w) => !book.native || !origin || !otherWarnings?.includes(w) || scopedWarnings?.includes(w)
-  )
-  if (book.dispatchIssue && (!origin || origin === 'local')) info.push('本机子会话归属待核实')
-  if (failed) info.push('同步中断，显示上次记录')
+  const info = book.warnings
+    .filter((w) => !book.native || !origin || !otherWarnings?.includes(w) || scopedWarnings?.includes(w))
+    .map(ui.warning)
+  if (book.dispatchIssue && (!origin || origin === 'local')) info.push(t('localOwnership'))
+  if (failed) info.push(t('interrupted'))
   else if (showPeer && peerOld && !book.peerPending && !book.remoteWarnings?.length)
-    info.push('配对端状态待核实')
+    info.push(t('peerUnknown'))
   if (!summary.active && summary.uncertain && summary.unverified && !info.length && !book.peerPending)
-    info.push(summary.unverified + ' 个 Bot 状态待核实')
-  if (incomplete) info.push(scope.name + ' · 群成员名册未同步，无法核实该群的全部成员与工作来源')
+    info.push(t('botStatuses', { bots: botsText(summary.unverified) }))
+  if (incomplete) info.push(scope.name + ' · ' + t('incompleteGroup'))
   $('notice').textContent = info.join(' · ')
   $('count').textContent =
     incomplete && !list.length
-      ? '名册待核实'
-      : (shown.length === list.length ? shown.length : shown.length + ' / ' + list.length) + ' 个 Bot'
+      ? t('rosterUnverified')
+      : (shown.length === list.length ? '' : ui.number(shown.length) + ' / ') + botsText(list.length)
   const mainEl = document.querySelector('main')!
   mainEl.classList.toggle('timeline-hidden', !showTimeline)
   mainEl.classList.toggle('overview-hidden', !showOverviewBoard)
   $('timelineSummary').hidden = showTimeline
   const tlBarBtn = $<HTMLButtonElement>('toggleTimelineBar')
   tlBarBtn.setAttribute('aria-expanded', String(showTimeline))
-  tlBarBtn.title = showTimeline ? '收起工作时间轴' : '展开工作时间轴'
+  tlBarBtn.title = t(showTimeline ? 'collapseTimeline' : 'expandTimeline')
   const tlBarLabel = tlBarBtn.querySelector<HTMLElement>('.ov-toggle-label')
-  if (tlBarLabel) tlBarLabel.textContent = showTimeline ? '收起' : '展开'
+  if (tlBarLabel) tlBarLabel.textContent = t(showTimeline ? 'collapse' : 'expand')
   viewport.hidden = !showTimeline
   renderOverviewBoard(items, localScope, summary)
   $('empty').hidden = !showTimeline || shown.length > 0
   if (showTimeline && !shown.length) {
     $('empty').textContent =
       incomplete && !list.length
-        ? '配对主机没有返回群成员名册。'
+        ? t('peerNoRoster')
         : !book.at && !failed
-          ? '正在同步 Bot 状态…'
+          ? t('loading')
           : book.bots.length
-            ? '没有符合筛选条件的 Bot'
-            : '暂无可用的 Bot 状态'
+            ? t('noMatches')
+            : t('noBots')
     if (incomplete && scope)
       $('empty').append(
-        makeButton('查看该主机全部 Bot', () => {
+        makeButton(t('allOnHost'), () => {
           updateFilters({ ...filters, host: scope.host, group: '', search: '', state: 'all' })
         })
       )
@@ -768,10 +847,10 @@ function render() {
   }
   if (tipCloseTimer === 0) {
     if (interactiveMode === 'needs-pill') {
-      if (!showOverviewBoard) showNeedsPillTip(pinned, true)
+      if (!showOverviewBoard) showNeedsPillTip(pinned, !languageChanged)
       else dismiss()
     } else if (interactiveMode === 'unread-pill') {
-      if (!showOverviewBoard) showUnreadPillTip(pinned, true)
+      if (!showOverviewBoard) showUnreadPillTip(pinned, !languageChanged)
       else dismiss()
     } else if (interactiveMode === 'needs-seg') {
       const btn = showTimeline
@@ -779,7 +858,7 @@ function render() {
             (b) => b.dataset.nyKey === activeNeedSegKey
           )
         : undefined
-      if (btn) showNeedSegmentTip(btn, pinned, true)
+      if (btn) showNeedSegmentTip(btn, pinned, !languageChanged)
       else dismiss()
     }
   }
@@ -827,7 +906,7 @@ function saveRange() {
       // Discard reads queued by earlier writes so the latest choice stays visible.
       rangeRevision++
       pendingRangeWrite = null
-      toast('本次已切换，时间范围未能保存')
+      toast('rangeFailed')
     } finally {
       writingRange = false
     }
@@ -848,9 +927,7 @@ merge.onclick = () => {
   const next = !mergeAdjacent
   preferenceRevision++
   applyMerge(next)
-  writes = writes
-    .then(() => orca.storage.set(preference, next))
-    .catch(() => toast('本次已切换，偏好未能保存'))
+  writes = writes.then(() => orca.storage.set(preference, next)).catch(() => toast('prefsFailed'))
 }
 const showOverviewPreference = 'panel.showOverviewBoard'
 const showTimelinePreference = 'panel.showTimeline'
@@ -906,7 +983,7 @@ function savePopoverWidth(value: number) {
     .then(() => orca.storage.set(popoverWidthPreference, next))
     .catch(() => {
       popoverWidthRevision++
-      toast('卡片宽度未能保存')
+      toast('widthFailed')
     })
 }
 function applyShowOverview(value: boolean) {
@@ -930,7 +1007,7 @@ function setShowOverview(next: boolean) {
     .then(() => orca.storage.set(showOverviewPreference, next))
     .catch(() => {
       showOverviewRevision++
-      toast('本次已切换，偏好未能保存')
+      toast('prefsFailed')
     })
 }
 function setShowTimeline(next: boolean) {
@@ -941,7 +1018,7 @@ function setShowTimeline(next: boolean) {
     .then(() => orca.storage.set(showTimelinePreference, next))
     .catch(() => {
       showTimelineRevision++
-      toast('本次已切换，偏好未能保存')
+      toast('prefsFailed')
     })
 }
 toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
@@ -968,7 +1045,7 @@ toggleNeeds.onclick = () => {
     .then(() => orca.storage.set(showNeedsPreference, next))
     .catch(() => {
       showNeedsRevision++
-      toast('本次已切换，偏好未能保存')
+      toast('prefsFailed')
     })
 }
 toggleDepth.onclick = () => {
@@ -980,7 +1057,7 @@ toggleDepth.onclick = () => {
     .then(() => orca.storage.set(showDepthPreference, next))
     .catch(() => {
       showDepthRevision++
-      toast('本次已切换，偏好未能保存')
+      toast('prefsFailed')
     })
 }
 function normalizeIgnored(raw: unknown): Set<string> {
@@ -1018,7 +1095,7 @@ function saveIgnoredNeeds() {
     .then(() => orca.storage.set(ignoredNeedsPreference, payload))
     .catch(() => {
       ignoredRevision++
-      toast('忽略设置未能保存')
+      toast('ignoreFailed')
     })
 }
 function ignoreNeed(uid: string) {
@@ -1027,7 +1104,7 @@ function ignoreNeed(uid: string) {
   ignoredNeeds.add(uid)
   saveIgnoredNeeds()
   render()
-  toast('已忽略该条，可在「等我确认」抽屉随时恢复')
+  toast('ignoredOne')
 }
 function restoreNeed(uid: string) {
   if (!ignoredNeeds.delete(uid)) return
@@ -1041,7 +1118,7 @@ function restoreAllNeeds() {
   ignoredNeeds.clear()
   saveIgnoredNeeds()
   render()
-  toast('已恢复全部忽略事项')
+  toast('restored')
 }
 function saveDismissedReplies() {
   dismissedReplies = normalizeDismissed(dismissedReplies)
@@ -1051,7 +1128,7 @@ function saveDismissedReplies() {
     .then(() => orca.storage.set(dismissedRepliesPreference, payload))
     .catch(() => {
       dismissedRevision++
-      toast('已读状态未能保存')
+      toast('readFailed')
     })
 }
 function dismissReply(key: string, end: number) {
@@ -1062,10 +1139,10 @@ function dismissReply(key: string, end: number) {
   saveDismissedReplies()
   render()
 }
-function dismissAllReplies() {
-  if (!currentUnreadReplies.length) return
+function dismissAllReplies(version: string) {
+  if (!unreadTargets.size || version !== String(unreadVersion)) return
   dismissedRevision++
-  for (const r of currentUnreadReplies) dismissedReplies[r.key] = Math.max(dismissedReplies[r.key] ?? 0, r.end)
+  for (const [key, end] of unreadTargets) dismissedReplies[key] = Math.max(dismissedReplies[key] ?? 0, end)
   saveDismissedReplies()
   dismiss()
   render()
@@ -1088,15 +1165,15 @@ async function jumpTo(req: {
       dismiss()
       return
     }
-    if (res?.reason === 'permission') toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
-    else if (res?.reason === 'remote') toast('暂仅支持跳转本机窗口')
-    else if (res?.reason === 'failed') toast('窗口跳转失败，请稍后重试')
-    else toast('未找到可打开的对应窗口')
+    if (res?.reason === 'permission') toast('permission')
+    else if (res?.reason === 'remote') toast('remote')
+    else if (res?.reason === 'failed') toast('jumpFailed')
+    else toast('notFound')
   } catch (err) {
     const code = (err as { code?: string })?.code
     if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted')
-      toast('未获得窗口跳转权限，请在 Orca 插件页重新授权')
-    else toast('窗口跳转失败，请稍后重试')
+      toast('permission')
+    else toast('jumpFailed')
   }
 }
 const tip = $('tip'),
@@ -1204,16 +1281,16 @@ function tipPieceRange(part: RecordPart, start: number, end: number) {
   const { span, pause } = part
   const from = tipClock(start) + ' – '
   if (ongoing(part) && end === span.until)
-    return from + (pause || span.result === 'suspended' ? '受阻' : '进行中')
+    return from + (pause || span.result === 'suspended' ? t('blocked') : t('working'))
   return from + (dateBJ(start) === dateBJ(end) ? clock(end) : tipClock(end))
 }
-function pieceLabel({ part }: PieceInfo, label = description(part).label) {
-  return source(part.span.group) + (part.span.worker ? ' · 子会话' : '') + ' · ' + label
+function pieceLabel({ part }: PieceInfo, label = description(part, ui).label) {
+  return source(part.span.group) + (part.span.worker ? ' · ' + t('subchat') : '') + ' · ' + label
 }
 function pieceDuration({ part, start, end }: PieceInfo, elapsed: string) {
   const split = start !== (part.span.start || part.span.resume) || end !== part.span.until
-  const title = part.pause ? '暂停时长 ' : split ? '本段时长 ' : '时长 '
-  return title + (split ? duration(end - start) : elapsed) + (part.pause ? ' · 不计时' : '')
+  const title = part.pause ? t('pauseDuration') : split ? t('partDuration') : t('duration')
+  return title + ' ' + (split ? duration(end - start) : elapsed) + (part.pause ? ' · ' + t('excluded') : '')
 }
 function sortedPieces(cluster: PieceInfo[]) {
   return cluster.slice().sort((a, b) => a.start - b.start || b.end - a.end)
@@ -1229,39 +1306,52 @@ function effectiveWorkMs(sorted: PieceInfo[]) {
   }
   return total
 }
-function showCluster({ name, cluster }: TargetInfo) {
-  if (!cluster) return
+let reviewedCluster: TargetInfo | undefined
+function showCluster(target: TargetInfo) {
   dismiss()
+  viewingNeeds = false
   reviewing = true
+  reviewedCluster = target
+  renderCluster(target)
+  openDrawer(target.name + ' · ' + t('merged'))
+}
+function renderCluster({ cluster }: TargetInfo) {
+  if (!cluster) return
   const list = sortedPieces(cluster)
   $('detail').innerHTML =
-    `<p class="sub">有效 ${duration(effectiveWorkMs(list))} · 共 ${list.length} 段 · 间隔与并发均不重复计时</p>` +
+    `<p class="sub">${t('effective')} ${duration(effectiveWorkMs(list))} · ${segmentsText(list.length)} · ${t('excludeGaps')}</p>` +
     list
       .map(({ part, start, end }) => {
-        const d = description(part)
+        const d = description(part, ui)
         return (
           '<div class="event"><div class="event-top">' +
           tag(part.span.group) +
-          (part.span.worker ? '<small>子会话</small>' : '') +
+          (part.span.worker ? `<small>${t('subchat')}</small>` : '') +
           '<span>' +
           d.label +
           '</span></div><time>' +
           tipPieceRange(part, start, end) +
           '</time><small>' +
-          (part.pause ? '受阻，不计时' : '本段 ' + duration(end - start)) +
+          (part.pause ? t('blockedUntimed') : t('part') + ' ' + duration(end - start)) +
           (d.note ? ' · ' + d.note : '') +
           '</small></div>'
         )
       })
       .join('')
-  openDrawer(name + ' · 合并时段')
 }
 function clearMember() {
   hotMember?.removeAttribute('aria-describedby')
   hotMember = undefined
   tip.classList.remove('member-card')
 }
+let cardTrigger: HTMLButtonElement | undefined
+function enterCard(trigger: HTMLButtonElement) {
+  if (tip.hidden) return
+  cardTrigger = trigger
+  $('tipText').focus({ preventScroll: true })
+}
 function dismiss() {
+  const trigger = cardTrigger
   stopPopoverResize?.(false)
   cancelDismiss()
   clearMember()
@@ -1274,6 +1364,8 @@ function dismiss() {
   tip.classList.remove('interactive', 'pinned', 'resizing')
   tip.hidden = true
   chart.querySelector('.picked')?.classList.remove('picked')
+  if (trigger) (trigger.hidden || !trigger.isConnected ? $('filter') : trigger).focus({ preventScroll: true })
+  cardTrigger = undefined
 }
 function placePopover(rect: DOMRect) {
   tip.style.left = '0px'
@@ -1287,13 +1379,9 @@ function placePopover(rect: DOMRect) {
   tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, top)) + 'px'
 }
 function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
-  const box = $('tipText')
-  if (box.innerHTML !== html) {
-    const prevScroll = box.querySelector('.pop-list')?.scrollTop ?? 0
-    box.innerHTML = html
-    const nextList = box.querySelector('.pop-list')
-    if (nextList && prevScroll > 0) nextList.scrollTop = prevScroll
-  }
+  $('tipText').setAttribute('role', 'group')
+  $('tipText').setAttribute('aria-label', t(interactiveMode === 'unread-pill' ? 'unread' : 'needs'))
+  updateActions($('tipText'), html)
   tip.classList.add('interactive')
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
@@ -1315,18 +1403,24 @@ function showNeedsPillTip(pin = false, fromTick = false) {
     ? currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
     : []
   const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
-  const rows = active.slice(0, 8).map((n) => needRowHtml(n, 'active')).join('')
-  const moreNote = active.length > 8 ? `<div class="pop-sub">其余 ${active.length - 8} 条请打开完整抽屉查看</div>` : ''
+  const rows = active
+    .slice(0, 8)
+    .map((n) => needRowHtml(n, 'active'))
+    .join('')
+  const moreNote =
+    active.length > 8
+      ? `<div class="pop-sub">${t('moreNeeds', { records: recordsText(active.length - 8) })}</div>`
+      : ''
   const emptyCopy = !localScope
-    ? '仅统计本机确认事项'
+    ? t('localNeedsOnly')
     : ignoredCount > 0
-      ? '当前无未忽略的等待事项'
-      : '当前没有待你确认的事项'
+      ? t('noPending')
+      : t('noNeeds')
   const html = `
-    <div class="pop-head"><strong>等我确认 · 当前 ${active.length} 条</strong><span class="pop-num">${ignoredCount ? '已忽略 ' + ignoredCount : ''}</span></div>
-    <div class="pop-list">${rows || '<div class="pop-sub">' + emptyCopy + '</div>'}</div>
+    <div class="pop-head"><strong>${t('needsNow', { records: recordsText(active.length) })}</strong><span class="pop-num">${ignoredCount ? t('ignored') + ' ' + ui.number(ignoredCount) : ''}</span></div>
+    <div class="pop-list">${rows || `<div class="pop-sub">${emptyCopy}</div>`}</div>
     ${moreNote}
-    <div class="pop-foot"><span>忽略后立即从时间轨移除</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '查看详情 ›'}</button></div>`
+    <div class="pop-foot"><span>${t('removeHint')}</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? t('manage', { count: ignoredCount }) : t('seeDetails')}</button></div>`
   setInteractiveHtml(html, fromTick, $('needsPill').getBoundingClientRect())
 }
 function showUnreadPillTip(pin = false, fromTick = false) {
@@ -1342,17 +1436,18 @@ function showUnreadPillTip(pin = false, fromTick = false) {
   allParts.hidden = true
   const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
   const list = localScope ? currentUnreadReplies.slice(0, 10) : []
+  const totalUnread = localScope ? currentUnreadReplies.length : 0
   const rows = list.map((r) => unreadRowHtml(r)).join('')
-  const emptyCopy = localScope ? '暂无已答复待看会话' : '仅展示本机未读答复'
+  const emptyCopy = localScope ? t('noUnread') : t('localUnreadOnly')
   const html = `
-    <div class="pop-head"><strong>已答复待看 · ${localScope ? currentUnreadReplies.length : 0} 条</strong></div>
-    <div class="pop-sub">仅展示你发消息后 Bot 已回复且尚未查阅的会话</div>
-    <div class="pop-list">${rows || '<div class="pop-sub">' + emptyCopy + '</div>'}</div>
+    <div class="pop-head"><strong>${ui.count('reply', 'replies', totalUnread)}</strong></div>
+    <div class="pop-sub">${t('repliesHint')}</div>
+    <div class="pop-list">${rows || `<div class="pop-sub">${emptyCopy}</div>`}</div>
     ${
-      list.length > 1
-        ? '<div class="pop-foot"><span>切入对应窗口后自动清除</span><button type="button" class="pop-link" data-dismiss-all-replies="1">全部标为已读</button></div>'
-        : list.length === 1
-          ? '<div class="pop-foot"><span>点击跳转直达对应窗口并标为已读</span></div>'
+      totalUnread > 1
+        ? `<div class="pop-foot"><span>${t('clearOnOpen')}</span><button type="button" class="pop-link" data-dismiss-all-replies="${unreadVersion}">${t('readAll')}</button></div>`
+        : totalUnread === 1
+          ? `<div class="pop-foot"><span>${t('jumpRead')}</span></div>`
           : ''
     }`
   setInteractiveHtml(html, fromTick, $('unreadPill').getBoundingClientRect())
@@ -1371,7 +1466,8 @@ function showNeedSegmentTip(button: HTMLButtonElement, pin = false, fromTick = f
   pinned = pin
   allParts.hidden = true
   const ongoing = seg.records.some((r) => isNeedActive(r, now)) && seg.b >= now - 1500
-  const rangeStr = tipClock(seg.a) + ' → ' + (ongoing ? '截至 ' : '') + tipClock(seg.b)
+  const rangeStr =
+    tipClock(seg.a) + ' → ' + (ongoing ? t('through', { time: tipClock(seg.b) }) : tipClock(seg.b))
   const durStr = duration(seg.b - seg.a)
   if (fromTick && !tip.hidden) {
     const durEl = tip.querySelector<HTMLElement>('.ny-seg-dur')
@@ -1388,11 +1484,11 @@ function showNeedSegmentTip(button: HTMLButtonElement, pin = false, fromTick = f
     .join('')
   const ignoredCount = currentIgnoredActiveNeeds.length
   const html = `
-    <div class="pop-head"><strong>等我确认时段 · ${seg.records.length} 条</strong><span class="pop-num mono ny-seg-dur" data-seg-key="${esc(key)}">${durStr}</span></div>
+    <div class="pop-head"><strong>${t('needsSegment')} · ${recordsText(seg.records.length)}</strong><span class="pop-num mono ny-seg-dur" data-seg-key="${esc(key)}">${durStr}</span></div>
     <div class="pop-sub mono ny-seg-range">${esc(rangeStr)}</div>
     <div class="pop-list">${rows}</div>
-    ${seg.records.length > 6 ? `<div class="pop-sub">其余 ${seg.records.length - 6} 条请打开详情抽屉查看</div>` : ''}
-    <div class="pop-foot"><span>不计入 Bot 工作时长</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? '管理已忽略 (' + ignoredCount + ') ›' : '查看详情 ›'}</button></div>`
+    ${seg.records.length > 6 ? `<div class="pop-sub">${t('moreSeg', { records: recordsText(seg.records.length - 6) })}</div>` : ''}
+    <div class="pop-foot"><span>${t('notWork')}</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? t('manage', { count: ignoredCount }) : t('seeDetails')}</button></div>`
   setInteractiveHtml(html, fromTick, button.getBoundingClientRect())
 }
 function tipGroup(id: string) {
@@ -1403,21 +1499,21 @@ function tipGroup(id: string) {
 function tipRow({ part, start, end }: PieceInfo, sharedGroup: boolean, current: boolean) {
   const { span, pause } = part
   let tags = sharedGroup ? '' : tipGroup(span.group)
-  if (span.worker) tags += '<span class="tip-badge worker">子任务</span>'
-  if (pause || span.result === 'suspended') tags += '<span class="tip-badge warn">受阻</span>'
-  else if (span.result === 'working') tags += '<span class="tip-badge live">进行中</span>'
+  if (span.worker) tags += `<span class="tip-badge worker">${t('subtask')}</span>`
+  if (pause || span.result === 'suspended') tags += `<span class="tip-badge warn">${t('blocked')}</span>`
+  else if (span.result === 'working') tags += `<span class="tip-badge live">${t('working')}</span>`
   if (!span.start || (!span.end && !ongoing(part)) || part.kind === 'sample')
-    tags += '<span class="tip-badge warn">待核实</span>'
+    tags += `<span class="tip-badge warn">${t('unknown')}</span>`
   return `<div class="tip-part${current ? ' current' : ''}">
     <time class="tip-time">${tipPieceRange(part, start, end)}</time>
     ${tags ? '<span class="tip-tags">' + tags + '</span>' : ''}
-    <span class="tip-len mono${pause ? ' warn' : ''}">${pause ? '不计时' : duration(end - start)}</span></div>`
+    <span class="tip-len mono${pause ? ' warn' : ''}">${pause ? t('excluded') : duration(end - start)}</span></div>`
 }
 function tipNotes(list: PieceInfo[]) {
   const notes = new Set<string>()
   for (const part of new Set(list.map((piece) => piece.part))) {
-    if (!part.span.start && !part.span.resume) notes.add('起点待核实 · 暂未计时')
-    const note = description(part).note.replace(/^记录不完整 · /, '')
+    if (!part.span.start && !part.span.resume) notes.add(t('startUntimed'))
+    const note = description(part, ui, true).note
     for (const item of note.split(' · ')) if (item) notes.add(item)
   }
   return notes.size ? `<div class="tip-note">${esc([...notes].join(' · '))}</div>` : ''
@@ -1430,15 +1526,16 @@ function segmentTip(data: TargetInfo) {
   const count = list.length
   const groupId = list[0].part.span.group
   const sharedGroup = count > 1 && list.every(({ part }) => part.span.group === groupId)
-  const host = data.host.replace(/^配对 · /, '')
+  const host = hostName(data.host, book.hostNames, ui, true)
   let html = `<div class="tip-head"><strong>${esc(data.name)}</strong><span class="tip-host">${esc(host)}</span></div>`
   if (count > 1) {
     const work = effectiveWorkMs(list)
-    const total = work ? `有效 <time class="mono">${duration(work)}</time>` : '全部受阻 · 不计时'
+    const total = work ? `${t('effective')} <time class="mono">${duration(work)}</time>` : t('allBlocked')
     html += `<div class="tip-summary"><span class="tip-total">${total}</span>`
-    if (data.cluster) html += `<span>共 ${count} 段</span>`
-    if (overGap) html += '<span class="tip-badge gap">空档未计时</span>'
-    else if (current.size > 1) html += `<span class="tip-badge concurrent">并发 ${current.size} 路</span>`
+    if (data.cluster) html += `<span>${segmentsText(count)}</span>`
+    if (overGap) html += `<span class="tip-badge gap">${t('gapSkipped')}</span>`
+    else if (current.size > 1)
+      html += `<span class="tip-badge concurrent">${t('concurrent', { count: current.size })}</span>`
     if (sharedGroup) html += tipGroup(groupId)
     html += '</div>'
   }
@@ -1450,25 +1547,26 @@ function segmentTip(data: TargetInfo) {
   html += `<div class="tip-parts">${rows.join('')}</div>` + tipNotes(list)
   if (data.cluster && !pinned) {
     const hidden = count - visible.length
-    const hint = hidden ? `还有 ${hidden} 段 · 点击查看全部` : '点击查看明细'
+    const hint = hidden ? t('moreParts', { count: hidden }) : t('seeMore')
     html += `<div class="tip-foot">${hint}</div>`
   }
   return html
 }
 function memberActivity(r: Row) {
-  if (r.active.length) return '当前：' + [...new Set(r.active.map((s) => source(s.group)))].join(' / ')
+  if (r.active.length)
+    return t('currentWork', { sources: [...new Set(r.active.map((s) => source(s.group)))].join(' / ') })
   const start = midnightBJ(now)
   const today = r.spans.filter((s) => s.until >= start && (s.start || s.resume || s.until) <= now)
   const last = today[0] ?? r.spans[0]
-  if (!last) return '今日暂无工作记录'
-  if (!today.length) return '最近记录 ' + day(last.until) + ' ' + clock(last.until)
+  if (!last) return t('nothingToday')
+  if (!today.length) return t('latest') + ' ' + day(last.until) + ' ' + clock(last.until)
   const from = last.start
     ? tipClock(last.start)
     : last.resume
-      ? '恢复观测 ' + tipClock(last.resume)
-      : '起点待核实'
-  const to = last.end ? tipClock(last.end) : '最后确认 ' + tipClock(last.until)
-  return '今日 ' + today.length + ' 段 · 最近 ' + from + ' → ' + to
+      ? t('resumed', { time: tipClock(last.resume) })
+      : t('startUnknown')
+  const to = last.end ? tipClock(last.end) : t('lastConfirmed', { time: tipClock(last.until) })
+  return t(today.length === 1 ? 'oneActivity' : 'recentActivity', { count: today.length, from, to })
 }
 function memberCard(r: Row) {
   const { bot } = r
@@ -1476,39 +1574,55 @@ function memberCard(r: Row) {
   const environment = [displayHost(bot.host), agentName(bot.agent), model].filter(Boolean).join(' · ')
   const groups = book.groups.filter((g) => g.members.includes(bot.id))
   const chips = groups.slice(0, 4).map((g) => '<span class="tag">' + esc(g.name) + '</span>')
-  if (groups.length > 4) chips.push('<span class="tag">+' + (groups.length - 4) + '</span>')
+  if (groups.length > 4) chips.push('<span class="tag">+' + ui.number(groups.length - 4) + '</span>')
   const notes = [
     memberActivity(r),
-    r.elsewhere.length ? '其他来源进行中' : '',
-    r.unclocked.length ? '起点待核实，暂未计时' : ''
+    r.elsewhere.length ? t('elsewhere') : '',
+    r.unclocked.length ? t('noStart') : ''
   ].filter(Boolean)
-  const count = r.active.length > 1 ? ' ×' + r.active.length : ''
+  const count = r.active.length > 1 ? ' ×' + ui.number(r.active.length) : ''
   const specialty = typeof bot.specialty === 'string' ? bot.specialty.trim() : ''
   const jumpAction =
     bot.host === 'local'
-      ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(bot.id)}">打开窗口 ↗</button>`
+      ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(bot.id)}">${t('openWindow')} ↗</button>`
       : ''
   return `<div class="profile-head">${avatar(bot.agent)}
     <strong>${esc(bot.name)}</strong>
     <div class="profile-badges"><span class="state ${esc(r.state)}"><b class="dot"></b>${esc(labelText(r.state) + count)}</span>
-      ${bot.paused ? '<span class="profile-paused">已暂停</span>' : ''}</div></div>
+      ${bot.paused ? `<span class="profile-paused">${t('paused')}</span>` : ''}</div></div>
     <p class="profile-env">${esc(environment)}</p>
     ${specialty ? '<p class="profile-role">' + esc(specialty) + '</p>' : ''}
-    ${group.value ? '<small>仅统计「' + esc(source(group.value)) + '」</small>' : ''}
+    ${group.value ? '<small>' + esc(t('scopeOnly', { group: source(group.value) })) + '</small>' : ''}
     <div class="stats">
-      <div><small>今日时长</small><time class="profile-today" data-profile-bot="${esc(bot.id)}">${esc(duration(r.today))}</time></div>
-      <div><small>当前进行中</small><time class="profile-elapsed">${r.timed.length ? esc(duration(r.elapsed)) : '—'}</time></div>
+      <div><small>${t('todayTime')}</small><time class="profile-today" data-profile-bot="${esc(bot.id)}">${esc(duration(r.today))}</time></div>
+      <div><small>${t('activeTime')}</small><time class="profile-elapsed">${r.timed.length ? esc(duration(r.elapsed)) : '—'}</time></div>
     </div>
     <p class="profile-activity">${esc(notes.join(' · '))}</p>
     ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
-    <div class="profile-foot"><small class="profile-hint">点击查看近 30 天工作记录</small>${jumpAction}</div>`
+    <div class="profile-foot"><small class="profile-hint">${t('historyPrompt')}</small>${jumpAction}</div>`
+}
+function placeMemberCard(button: HTMLButtonElement) {
+  const rect = button.getBoundingClientRect()
+  const right = rect.right + 8
+  const width = tip.offsetWidth
+  const beside = right + width <= innerWidth - 6
+  // Leave a 6px gap both at the trigger and at the viewport edge.
+  const above = rect.top - 12
+  const below = innerHeight - rect.bottom - 12
+  const space = beside ? innerHeight - 12 : Math.max(above, below)
+  tip.style.setProperty('--card-space', space + 'px')
+  const height = tip.getBoundingClientRect().height
+  const top = beside ? rect.top - 6 : below >= above ? rect.bottom + 6 : rect.top - height - 6
+  tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
+  tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
 }
 function showMemberCard(button: HTMLButtonElement, fromTick = false) {
   const row = visibleRows.find((r) => r.bot.id === button.dataset.bot)
   if (!row || !chart.contains(button) || drawer.open || upgrade.open) return dismiss()
-  if (fromTick && tipCloseTimer !== 0) return
+  if (fromTick && tipCloseTimer !== 0) return placeMemberCard(button)
   if (!fromTick) cancelDismiss()
-  if (hotMember !== button) {
+  const changed = hotMember !== button
+  if (changed) {
     dismiss()
     clearProbe()
     hotMember = button
@@ -1524,30 +1638,20 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
     const stateEl = tip.querySelector<HTMLElement>('.profile-badges .state')
     const nextToday = duration(row.today)
     const nextElapsed = row.timed.length ? duration(row.elapsed) : '—'
-    const nextState = labelText(row.state) + (row.active.length > 1 ? ' ×' + row.active.length : '')
-    if (
-      todayEl?.dataset.profileBot === row.bot.id &&
-      elapsedEl &&
-      stateEl?.textContent === nextState
-    ) {
+    const nextState =
+      labelText(row.state) + (row.active.length > 1 ? ' ×' + ui.number(row.active.length) : '')
+    if (todayEl?.dataset.profileBot === row.bot.id && elapsedEl && stateEl?.textContent === nextState) {
       if (todayEl.textContent !== nextToday) todayEl.textContent = nextToday
       if (elapsedEl.textContent !== nextElapsed) elapsedEl.textContent = nextElapsed
-      return
+      return placeMemberCard(button)
     }
   }
-  const html = memberCard(row)
-  if ($('tipText').innerHTML !== html) $('tipText').innerHTML = html
+  $('tipText').setAttribute('role', 'group')
+  $('tipText').setAttribute('aria-label', row.bot.name)
+  updateActions($('tipText'), memberCard(row))
   tip.hidden = false
-  if (fromTick) return
-  const rect = button.getBoundingClientRect()
-  const { width, height } = tip.getBoundingClientRect()
-  const right = rect.right + 8
-  const beside = right + width <= innerWidth - 6
-  const below = rect.bottom + 6
-  const useBelow = below + height <= innerHeight - 6 || innerHeight - rect.bottom >= rect.top
-  const top = beside ? rect.top - 6 : useBelow ? below : rect.top - height - 6
-  tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
-  tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
+  if (changed) $('tipText').scrollTop = 0
+  placeMemberCard(button)
 }
 function showTip(button: HTMLElement) {
   cancelDismiss()
@@ -1564,9 +1668,11 @@ function showTip(button: HTMLElement) {
   const { cluster } = data
   allParts.hidden = !pinned || !cluster
   if (pinned && cluster) {
-    allParts.textContent = '查看全部 ' + cluster.length + ' 段 ›'
+    allParts.textContent = t('viewAll', { count: cluster.length })
     allParts.onclick = () => showCluster(data)
   }
+  $('tipText').setAttribute('role', 'tooltip')
+  $('tipText').removeAttribute('aria-label')
   $('tipText').innerHTML = segmentTip(data)
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
@@ -1608,7 +1714,7 @@ function updateProbe() {
   const pixel = Math.floor(x * dpr)
   const onNow = needle && pixel >= Math.round(needle.left * dpr) && pixel < Math.round(needle.right * dpr)
   const at = onNow ? now : timeAt(displayPeriod, (x - scale.left) / scale.width)
-  const text = probeTime(at, now)
+  const text = probeTime(at, now, ui)
   if (readout.textContent !== text) readout.textContent = text
   probe.hidden = false
   const width = readout.getBoundingClientRect().width
@@ -1730,7 +1836,11 @@ function draw(rows: Row[]) {
     ? '<time class="marker" style="left:clamp(21px,' + pos + '%,100% - 21px)">' + label(now) + '</time>'
     : ''
   const header =
-    '<div class="track scale"><div class="member">成员<span>（北京时间）</span></div><div class="rail"><div class="ticks">' +
+    '<div class="track scale"><div class="member"><strong>' +
+    t('member') +
+    '</strong><span>' +
+    t('memberZone') +
+    '</span></div><div class="rail"><div class="ticks">' +
     axis +
     '</div>' +
     marker +
@@ -1743,8 +1853,8 @@ function draw(rows: Row[]) {
       .flatMap((row) => incomplete(row, period).map((part) => ({ row, part })))
       .sort((x, y) => y.part.b - x.part.b)
   const reviewButton = $<HTMLButtonElement>('incomplete')
-  reviewButton.textContent = '不完整 ' + partialRecords.length
-  reviewButton.setAttribute('aria-label', '查看 ' + partialRecords.length + ' 条不完整记录')
+  reviewButton.textContent = t('incompleteCount', { count: partialRecords.length })
+  reviewButton.setAttribute('aria-label', ui.count('inspectOne', 'inspect', partialRecords.length))
   reviewButton.disabled = !partialRecords.length
   const barHeight = vw < 450 ? 15 : 16
   const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
@@ -1800,20 +1910,20 @@ function draw(rows: Row[]) {
     const nyTargets = needSegments
       .map((seg) => {
         byNeedKey.set(seg.key, seg)
-        const labelText = `等我确认 · ${seg.records.length} 条 · ${tipClock(seg.a)} → ${tipClock(seg.b)}`
+        const labelText = `${t('needs')} · ${recordsText(seg.records.length)} · ${tipClock(seg.a)} → ${tipClock(seg.b)}`
         return `<button type="button" class="ny-target" data-ny-key="${esc(seg.key)}" style="${nyPos(seg)}" aria-label="${esc(labelText)}"></button>`
       })
       .join('')
     const activeCount = currentActiveNeeds.length
-    const badge = activeCount ? `<em class="ny-badge mono">${activeCount}</em>` : ''
+    const badge = activeCount ? `<em class="ny-badge mono">${ui.number(activeCount)}</em>` : ''
     const rowLabel =
-      '等我确认 · 当前 ' +
-      activeCount +
-      ' 条' +
-      (currentIgnoredActiveNeeds.length ? ' · 已忽略 ' + currentIgnoredActiveNeeds.length + ' 条' : '')
+      t('needsNow', { records: recordsText(activeCount) }) +
+      (currentIgnoredActiveNeeds.length
+        ? ' · ' + t('ignored') + ' ' + recordsText(currentIgnoredActiveNeeds.length)
+        : '')
     needsTrack =
       `<div class="track needs-you-track" data-kind="needs-you" style="height:${height}px">` +
-      `<div class="member ny-member"><button type="button" id="nyRowBtn" class="ny-row-btn${activeCount ? ' has-active' : ''}" aria-label="${esc(rowLabel)}"><b class="ny-dot"></b><span>等我确认</span>${badge}</button></div>` +
+      `<div class="member ny-member"><button type="button" id="nyRowBtn" class="ny-row-btn${activeCount ? ' has-active' : ''}" aria-label="${esc(rowLabel)}"><b class="ny-dot"></b><span>${t('needs')}</span>${badge}</button></div>` +
       `<div class="rail">${grid}${nyBars}${nyTargets}${current}</div></div>`
   }
   const body = rows
@@ -1826,8 +1936,8 @@ function draw(rows: Row[]) {
       )
       const name = esc(r.bot.name),
         host = displayHost(r.bot.host)
-      const outside = r.elsewhere.length ? ' · 其他来源进行中' : ''
-      const concurMeta = r.active.length > 1 ? ' · 并发 ' + r.active.length + ' 路' : ''
+      const outside = r.elsewhere.length ? ' · ' + t('elsewhere') : ''
+      const concurMeta = r.active.length > 1 ? ' · ' + t('concurrent', { count: r.active.length }) : ''
       const meta =
         name +
         ' · ' +
@@ -1835,9 +1945,11 @@ function draw(rows: Row[]) {
         ' · ' +
         labelText(r.state) +
         concurMeta +
-        (r.unclocked.length ? ' · 起点待核实，未计时' : '') +
+        (r.unclocked.length ? ' · ' + t('noStart') : '') +
         outside +
-        ' · 今日 ' +
+        ' · ' +
+        t('today') +
+        ' ' +
         duration(r.today)
       type Box = Pick<(typeof items)[number], 'x' | 'w' | 'startRadius' | 'endRadius'>
       const position = ({ x, w, startRadius, endRadius }: Box) => {
@@ -1944,8 +2056,8 @@ function draw(rows: Row[]) {
           const cluster = shape.entries
           const piece = { part, start: target.start, end: target.end }
           cluster?.push(piece)
-          byKey.set(key, { name: r.bot.name, host, piece, cluster })
-          const d = description(part)
+          byKey.set(key, { name: r.bot.name, host: r.bot.host, piece, cluster })
+          const d = description(part, ui)
           const desc = esc(
             [
               r.bot.name,
@@ -1953,7 +2065,7 @@ function draw(rows: Row[]) {
               tipPieceRange(part, piece.start, piece.end),
               pieceDuration(piece, d.elapsed),
               d.note,
-              cluster ? '已合并显示，间隔不计时，按回车查看全部时段' : ''
+              cluster ? t('mergedHint') : ''
             ]
               .filter(Boolean)
               .join(' · ')
@@ -1973,9 +2085,7 @@ function draw(rows: Row[]) {
         })
         .join('')
       const multi = r.active.length > 1
-      const concurAttr = multi
-        ? ' data-concur="' + (r.active.length > 9 ? '9+' : r.active.length) + '"'
-        : ''
+      const concurAttr = multi ? ' data-concur="' + (r.active.length > 9 ? '9+' : r.active.length) + '"' : ''
       return (
         '<div class="track" style="height:' +
         height +
@@ -1991,7 +2101,7 @@ function draw(rows: Row[]) {
         '"><span>' +
         name +
         '</span>' +
-        (outside ? '<em>群外</em>' : '') +
+        (outside ? `<em>${t('outside')}</em>` : '') +
         '</button><div class="rail">' +
         grid +
         bars +
@@ -2041,7 +2151,7 @@ function draw(rows: Row[]) {
     Array.from(chart.querySelectorAll('button'))
       .find((b) => (b.dataset.key || b.dataset.bot || b.dataset.nyKey) === activeKey)
       ?.focus({ preventScroll: true })
-  if (hotMember) showMemberCard(hotMember, true)
+  if (hotMember) showMemberCard(hotMember, !languageChanged)
   else if (hot) {
     const btn = Array.from(chart.querySelectorAll('button')).find((b) => b.dataset.key === hot)
     if (btn) showTip(btn)
@@ -2117,6 +2227,7 @@ function hover(e: PointerEvent) {
   if (member) {
     cancelDismiss()
     if (hotMember !== member) showMemberCard(member)
+    else if (e.type === 'pointerover') placeMemberCard(member)
     return
   }
   const old = choices,
@@ -2157,10 +2268,13 @@ needsPillEl.addEventListener('pointerenter', (e) => {
 needsPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'needs-pill') scheduleDismiss()
 })
-needsPillEl.onclick = () => {
+needsPillEl.onclick = (e) => {
   if (showOverviewBoard) return
   if (pinned && interactiveMode === 'needs-pill') dismiss()
-  else showNeedsPillTip(true)
+  else {
+    showNeedsPillTip(true)
+    if (!e.detail) enterCard(needsPillEl)
+  }
 }
 unreadPillEl.addEventListener('pointerenter', (e) => {
   if (showOverviewBoard || e.pointerType !== 'mouse' || pinned) return
@@ -2169,16 +2283,46 @@ unreadPillEl.addEventListener('pointerenter', (e) => {
 unreadPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'unread-pill') scheduleDismiss()
 })
-unreadPillEl.onclick = () => {
+unreadPillEl.onclick = (e) => {
   if (showOverviewBoard) return
   if (pinned && interactiveMode === 'unread-pill') dismiss()
-  else showUnreadPillTip(true)
+  else {
+    showUnreadPillTip(true)
+    if (!e.detail) enterCard(unreadPillEl)
+  }
 }
-function handleInteractiveAction(e: Event) {
-  const el = (e.target as Element).closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer]'
+function actionButton(e: Event) {
+  if (!(e.target instanceof Element)) return null
+  return e.target.closest<HTMLElement>(
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot]'
   )
+}
+// Native Space activation spans two events. Neither a replacement button
+// nor a button scrolled out of view may consume the pending key release.
+let spaceAction: HTMLElement | null = null
+document.addEventListener('keydown', (e) => {
+  if (e.key !== ' ' && e.key !== 'Enter') return
+  if (e.key === ' ' && !e.repeat) spaceAction = null
+  const button = actionButton(e)
+  if (!button) return
+  if (e.repeat || !centerHit(button)) {
+    e.preventDefault()
+    return
+  }
+  if (e.key === ' ') spaceAction = button
+})
+document.addEventListener('keyup', (e) => {
+  if (e.key !== ' ') return
+  const button = actionButton(e)
+  if (button && (button !== spaceAction || !centerHit(button))) e.preventDefault()
+  spaceAction = null
+})
+function handleInteractiveAction(e: MouseEvent) {
+  const el = actionButton(e)
   if (!el) return false
+  // Recheck at activation, including assistive clicks without key events.
+  // A real pointer can also hit a visible edge of a partly clipped button.
+  if (!e.detail && !centerHit(el)) return true
   if (el.dataset.openNeedsDrawer) {
     openNeedsDrawer()
     return true
@@ -2196,7 +2340,7 @@ function handleInteractiveAction(e: Event) {
     return true
   }
   if (el.dataset.dismissAllReplies) {
-    dismissAllReplies()
+    dismissAllReplies(el.dataset.dismissAllReplies)
     return true
   }
   if (el.dataset.jumpKind) {
@@ -2204,7 +2348,9 @@ function handleInteractiveAction(e: Event) {
     if (el.dataset.dismissReply && el.dataset.dismissEnd) {
       dismissReply(el.dataset.dismissReply, Number(el.dataset.dismissEnd))
     }
-    const req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = { kind }
+    const req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
+      kind
+    }
     if (el.dataset.jumpBot) req.botId = el.dataset.jumpBot
     if (el.dataset.jumpGroup) req.groupId = el.dataset.jumpGroup
     if (el.dataset.jumpChat) req.chatId = el.dataset.jumpChat
@@ -2219,22 +2365,38 @@ function handleInteractiveAction(e: Event) {
 }
 tip.onclick = (e) => {
   void handleInteractiveAction(e)
+  if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
 }
 $('overviewBoard').onclick = (e) => {
   if (handleInteractiveAction(e)) return
   const botBtn = (e.target as Element).closest<HTMLButtonElement>('[data-open-bot]')
   if (botBtn?.dataset.openBot) {
+    if (!e.detail && !centerHit(botBtn)) return
     dismiss()
     viewingNeeds = false
     reviewing = false
+    reviewedCluster = undefined
     selected = botBtn.dataset.openBot
     limit = 30
     render()
-    openDrawer('Bot 详情')
+    openDrawer(t('details'))
   }
 }
+tip.addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !cardTrigger) return
+  const buttons = $('tipText').querySelectorAll('button')
+  if (
+    e.shiftKey
+      ? e.target === $('tipText') || e.target === buttons[0]
+      : !buttons.length || e.target === buttons[buttons.length - 1]
+  ) {
+    e.preventDefault()
+    dismiss()
+  }
+})
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
+  if (e.target === cardTrigger) return // Returning focus must not reopen the card.
   const ny = needSegment(e)
   if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
   const member = memberButton(e)
@@ -2260,6 +2422,12 @@ document.addEventListener('pointerdown', (e) => {
   if (!hit(e) && !needSegment(e)) dismiss()
 })
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Tab' && !e.shiftKey && hotMember && e.target === hotMember) {
+    e.preventDefault()
+    pinned = true
+    enterCard(hotMember)
+    return
+  }
   const data = e.key === 'Enter' && segment(e) ? byKey.get(segment(e)!.dataset.key!) : undefined
   if (data?.cluster) {
     e.preventDefault()
@@ -2276,7 +2444,10 @@ function showMember(e: MouseEvent) {
   const ny = needSegment(e)
   if (ny) {
     if (pinned && interactiveMode === 'needs-seg' && activeNeedSegKey === ny.dataset.nyKey) dismiss()
-    else showNeedSegmentTip(ny, true)
+    else {
+      showNeedSegmentTip(ny, true)
+      if (!e.detail) enterCard(ny)
+    }
     return
   }
   if ((e.target as Element).closest('#nyRowBtn')) {
@@ -2296,16 +2467,21 @@ function showMember(e: MouseEvent) {
     }
   } else if (btn.dataset.bot) {
     dismiss()
+    reviewing = false
+    reviewedCluster = undefined
     viewingNeeds = false
     selected = btn.dataset.bot
     limit = 30
     render()
-    openDrawer('Bot 详情')
+    openDrawer(t('details'))
   }
 }
 chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
+  if (drawer.open) return
+  $('drawerStatus').textContent = ''
+  reviewedCluster = undefined
   const refreshReview = reviewing || viewingNeeds
   reviewing = false
   viewingNeeds = false
@@ -2323,19 +2499,22 @@ const updateBar = $('updateBar')
 const updateElapsed = $('updateElapsed')
 type ReleaseState = PluginPanelEvents['attendance.release.changed']
 const releaseDefaults = {
-  checking: { progress: 35, step: '正在查询 GitHub 版本标签' },
-  installing: { progress: 25, step: '正在等待 Orca 完成更新' },
-  updated: { progress: 100, step: '更新已完成，等待 Orca 重载面板' }
+  checking: { progress: 35, step: message('queryTags') },
+  installing: { progress: 25, step: message('waitUpdate') },
+  updated: { progress: 100, step: message('finished') }
 }
 let releasePoll = 0
 let releaseTick = 0
 let releaseStartedAt = 0
 let releaseRevision = 0
+let releaseView: ReleaseState | undefined
+let elapsedMs = 0
 
 function formatElapsed(ms: number) {
   const seconds = Math.max(0, Math.floor(ms / 1000))
-  if (seconds < 60) return '已用 ' + seconds + 's'
-  return '已用 ' + Math.floor(seconds / 60) + 'm ' + String(seconds % 60).padStart(2, '0') + 's'
+  return seconds < 60
+    ? t('elapsedSec', { seconds })
+    : t('elapsedMin', { minutes: Math.floor(seconds / 60), seconds: ui.pair(seconds % 60) })
 }
 
 function stopReleaseTimers() {
@@ -2345,7 +2524,8 @@ function stopReleaseTimers() {
 }
 
 function renderElapsed() {
-  updateElapsed.textContent = releaseStartedAt > 0 ? formatElapsed(Date.now() - releaseStartedAt) : ''
+  elapsedMs = Date.now() - releaseStartedAt
+  updateElapsed.textContent = releaseStartedAt > 0 ? formatElapsed(elapsedMs) : ''
 }
 
 function hideReleaseProgress() {
@@ -2364,7 +2544,7 @@ function showReleaseProgress(
     typeof progress === 'number' && Number.isFinite(progress)
       ? Math.max(0, Math.min(100, progress))
       : releaseDefaults[stage].progress
-  const label = step ?? releaseDefaults[stage].step
+  const label = ui.format(step ?? releaseDefaults[stage].step)
   updateProgress.hidden = false
   updateProgress.classList.toggle('busy', !done)
   updateProgress.classList.toggle('done', done)
@@ -2380,14 +2560,18 @@ function showReleaseProgress(
   if (!done && !releaseTick) releaseTick = window.setInterval(renderElapsed, 1000)
 }
 
-function renderRelease(result: ReleaseState) {
-  const { stage } = result
+function translateRelease(result: ReleaseState) {
   $('version').textContent = 'v' + result.current
-  $('currentVersion').textContent = '当前版本 v' + result.current
-  $('updateMessage').textContent = result.message
-  $('releaseNotes').textContent = result.notes
-  applyRelease.hidden = stage !== 'available'
-  if (!applyRelease.hidden) applyRelease.textContent = '更新至 v' + result.version
+  $('currentVersion').textContent = t('currentVersion', { version: result.current })
+  $('updateMessage').textContent = ui.format(result.message)
+  $('releaseNotes').textContent = ui.format(result.notes)
+  applyRelease.hidden = result.stage !== 'available'
+  if (!applyRelease.hidden) applyRelease.textContent = t('applyUpdate', { version: result.version })
+}
+function renderRelease(result: ReleaseState) {
+  releaseView = result
+  translateRelease(result)
+  const { stage } = result
   const busy = stage === 'checking' || stage === 'installing'
   const done = stage === 'updated'
   checkRelease.disabled = applyRelease.disabled = busy
@@ -2411,10 +2595,16 @@ async function releaseAction(action: 'check' | 'install' | 'status') {
   checkRelease.disabled = applyRelease.disabled = true
   if (action !== 'status') {
     releaseStartedAt = Date.now()
-    showReleaseProgress(action === 'check' ? 'checking' : 'installing')
-    applyRelease.hidden = true
-    $('updateMessage').textContent = action === 'check' ? '正在检查更新…' : '正在通过 Orca 安装更新…'
-    $('releaseNotes').textContent = ''
+    const stage = action === 'check' ? 'checking' : 'installing'
+    releaseView = {
+      stage,
+      message: message(stage),
+      current: $('version').textContent!.slice(1),
+      version: '',
+      notes: ''
+    }
+    showReleaseProgress(stage)
+    translateRelease(releaseView)
   }
   try {
     const result = await orca.plugin.request('attendance.release', { action })
@@ -2424,9 +2614,14 @@ async function releaseAction(action: 'check' | 'install' | 'status') {
     if (!upgrade.open || revision !== releaseRevision) return
     stopReleaseTimers()
     hideReleaseProgress()
-    $('updateMessage').textContent = '未连接到工作面板，请稍后重试'
-    $('releaseNotes').textContent = ''
-    applyRelease.hidden = true
+    releaseView = {
+      stage: 'failed',
+      message: message('disconnected'),
+      current: $('version').textContent!.slice(1),
+      version: '',
+      notes: ''
+    }
+    translateRelease(releaseView)
     checkRelease.disabled = applyRelease.disabled = false
   }
 }
@@ -2442,8 +2637,7 @@ $('dismissUpgrade').onclick = () => upgrade.close()
 upgrade.onclick = (e) => {
   if (e.target !== upgrade) return
   const r = upgrade.getBoundingClientRect()
-  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom)
-    upgrade.close()
+  if (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) upgrade.close()
 }
 upgrade.addEventListener('close', () => {
   if (upgrade.open) return
@@ -2453,10 +2647,17 @@ upgrade.addEventListener('close', () => {
 
 $('detail').onclick = (e) => {
   if (handleInteractiveAction(e)) return
-  if ((e.target as HTMLElement).id === 'more') {
+  if (e.target instanceof HTMLButtonElement && e.target.id === 'more') {
+    // A new More button is a different action. Resume reading at the first
+    // appended record, without skipping the new page or adding a tab stop.
+    e.target.blur()
+    const first = limit
     limit += 30
     if (reviewing) review()
     else render()
+    const record = $('detail').querySelectorAll<HTMLElement>('.event')[first]
+    record?.focus({ preventScroll: true })
+    record?.scrollIntoView({ block: 'nearest' })
   }
 }
 function openFilters(open: boolean) {
@@ -2473,7 +2674,7 @@ for (const button of ranges) {
 }
 function formatZoom(value: number) {
   const rounded = Math.round(value * 10) / 10
-  return (Number.isInteger(rounded) ? rounded : rounded.toFixed(1)) + '×'
+  return ui.number(rounded) + '×'
 }
 function zoomTo(value: number, anchorClientX?: number, force = false) {
   const nextZoom = Math.max(1, Math.min(8, value <= 1.005 ? 1 : value))
@@ -2481,7 +2682,9 @@ function zoomTo(value: number, anchorClientX?: number, force = false) {
   const prevScale =
     anchorClientX !== undefined ? chart.querySelector('.scale .rail')?.getBoundingClientRect() : undefined
   const prevMemberRight =
-    anchorClientX !== undefined ? chart.querySelector('.scale .member')?.getBoundingClientRect().right : undefined
+    anchorClientX !== undefined
+      ? chart.querySelector('.scale .member')?.getBoundingClientRect().right
+      : undefined
   const canAnchor =
     anchorClientX !== undefined &&
     prevScale &&
@@ -2494,7 +2697,7 @@ function zoomTo(value: number, anchorClientX?: number, force = false) {
   const viewOffset = canAnchor ? anchorClientX - prevMemberRight : undefined
   zoom = nextZoom
   $('zoom').textContent = formatZoom(zoom)
-  $('zoom').setAttribute('aria-label', zoom >= 4 ? '还原时间轴' : '放大时间轴')
+  $('zoom').setAttribute('aria-label', zoom >= 4 ? t('zoomOut') : t('zoom'))
   dismiss()
   render()
   if (relX !== undefined && viewOffset !== undefined && zoom > 1) {
@@ -2521,8 +2724,7 @@ viewport.addEventListener(
   'wheel',
   (e) => {
     if (drawer.open || upgrade.open) return
-    const rawDelta =
-      e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY
+    const rawDelta = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * 120 : e.deltaY
     const onScaleRail =
       !e.shiftKey &&
       !!(e.target as Element)?.closest('.scale .rail') &&
@@ -2531,8 +2733,7 @@ viewport.addEventListener(
       if (!rawDelta) return
       e.preventDefault()
       const clamped = Math.max(-120, Math.min(120, rawDelta))
-      const sens =
-        (e.ctrlKey || e.metaKey) && e.deltaMode === 0 && Math.abs(rawDelta) < 25 ? 0.01 : 0.0045
+      const sens = (e.ctrlKey || e.metaKey) && e.deltaMode === 0 && Math.abs(rawDelta) < 25 ? 0.01 : 0.0045
       zoomTo(zoom * Math.exp(-clamped * sens), e.clientX)
       return
     }
@@ -2572,11 +2773,36 @@ sort.onchange = () => updateFilters({ ...filters, sort: sort.value })
 $('reset').onclick = () => updateFilters(defaultFilters())
 $('clearFilters').onclick = () => updateFilters(defaultFilters())
 let hide: number
-function toast(s: string) {
-  $('toast').textContent = s
-  $('toast').hidden = false
+let lastToast: Key | undefined
+// Sticky content covers part of the scrollport. Reserve its actual translated
+// height for keyboard navigation and uncover the action that raised the notice.
+const drawerStatus = $('drawerStatus')
+function revealAction() {
+  const button = $('detail').querySelector('button:focus')
+  if (!button || !drawerStatus.textContent) return
+  const r = button.getBoundingClientRect()
+  const notice = drawerStatus.getBoundingClientRect()
+  if (r.top < notice.bottom && r.bottom > notice.top) drawer.scrollTop -= notice.bottom - r.top + 4
+}
+new ResizeObserver(() => {
+  drawer.style.scrollPaddingTop = 45 + drawerStatus.offsetHeight + 'px'
+  revealAction()
+}).observe(drawerStatus)
+drawer.addEventListener('focusin', revealAction)
+function toast(key: Key) {
+  lastToast = key
+  const target = drawer.open ? $('drawerStatus') : $('toast')
+  target.textContent = t(key)
+  target.hidden = false
+  if (drawer.open) {
+    drawer.style.scrollPaddingTop = 45 + drawerStatus.offsetHeight + 'px'
+    revealAction()
+  }
   clearTimeout(hide)
-  hide = window.setTimeout(() => ($('toast').hidden = true), 3000)
+  hide = window.setTimeout(() => {
+    target.textContent = ''
+    $('toast').hidden = true
+  }, 3000)
 }
 const MAX_SNAPSHOT_BYTES = 2_000_000
 async function unpack(value: unknown): Promise<Book> {
@@ -2609,7 +2835,10 @@ async function unpack(value: unknown): Promise<Book> {
 async function sync(manual = false, open = false) {
   const n = ++revision
   try {
-    const next = await unpack(await orca.plugin.request('attendance.snapshot', { refresh: manual, open }))
+    const locale = document.hidden ? {} : latestLocale
+    const next = await unpack(
+      await orca.plugin.request('attendance.snapshot', { refresh: manual, open, ...locale })
+    )
     if (n !== revision) return
     book = next
     failed = false
@@ -2628,10 +2857,10 @@ async function sync(manual = false, open = false) {
 const refresh = $<HTMLButtonElement>('refresh')
 refresh.onclick = async () => {
   refresh.disabled = true
-  refresh.textContent = '同步中'
+  refresh.textContent = t('syncing')
   await sync(true)
   refresh.disabled = false
-  refresh.textContent = '刷新'
+  refresh.textContent = t('refresh')
 }
 let frame = 0
 function scheduleLayout() {
@@ -2773,10 +3002,107 @@ async function readDismissedReplies() {
     /* Keep current dismissed replies if storage is unavailable. */
   }
 }
+function translateFrame() {
+  document.documentElement.lang = ui.locale
+  for (const attr of ['t', 'title', 'aria-label', 'placeholder']) {
+    document.querySelectorAll('[data-' + attr + ']').forEach((node) => {
+      const value = t(node.getAttribute('data-' + attr) as Key)
+      if (attr === 't') node.textContent = value
+      else node.setAttribute(attr, value)
+    })
+  }
+  refresh.textContent = t(refresh.disabled ? 'syncing' : 'refresh')
+  $('zoom').setAttribute('aria-label', t(zoom >= 4 ? 'zoomOut' : 'zoom'))
+  $('zoom').textContent = formatZoom(zoom)
+  if (lastToast && !$('toast').hidden) $('toast').textContent = t(lastToast)
+  if (drawer.open) {
+    if (lastToast && $('drawerStatus').textContent) $('drawerStatus').textContent = t(lastToast)
+    $('drawer-title').title = $('drawer-title').textContent = reviewedCluster
+      ? reviewedCluster.name + ' · ' + t('merged')
+      : t(viewingNeeds ? 'needs' : reviewing ? 'incomplete' : 'details')
+    if (reviewedCluster) renderCluster(reviewedCluster)
+    else if (reviewing) review()
+  }
+  if (upgrade.open && releaseView) {
+    translateRelease(releaseView)
+    const { stage, step } = releaseView
+    if (stage === 'checking' || stage === 'installing' || stage === 'updated') {
+      const label = ui.format(step ?? releaseDefaults[stage].step)
+      $('updateStep').textContent = label
+      updateBar.setAttribute('aria-valuetext', updateBar.getAttribute('aria-valuenow') + '% · ' + label)
+      updateElapsed.textContent = formatElapsed(elapsedMs)
+    }
+  }
+}
+
+// Orca 1.4.320 sends the frame locale in its hello, not as a separate event.
+// Recheck on the existing paint tick as well as hello/theme and visibility changes.
+let languageChanged = false
+// The initial handshake belongs to this navigation, even if its reply is late.
+// performance.timeOrigin + now() compares across frames without using ledger time.
+const frameTime = performance.timeOrigin > 0 ? performance.timeOrigin : Date.now()
+let bridgeReady = false
+let observed: LocaleReport['locale'] | undefined
+let latestLocale: LocaleReport | undefined
+function rememberLocale(report: LocaleReport) {
+  // Shared state is only for the worker. Each frame renders its own Orca locale.
+  if (newerLocale(report, latestLocale)) latestLocale = report
+}
+function centerHit(el: Element, r = el.getBoundingClientRect()) {
+  return el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+}
+function visibleAction() {
+  const active = document.activeElement
+  if (!active?.matches('#detail button, #detail .event, #tipText button, #overviewBoard button')) return
+  const rect = active.getBoundingClientRect()
+  if (centerHit(active, rect)) return { attrs: active.cloneNode(false), rect }
+}
+function restoreVisibleAction(action: ReturnType<typeof visibleAction>) {
+  // Match the action and record attributes, never a row index or translated
+  // label. A user who scrolled away before the update keeps that position.
+  const active = document.activeElement
+  if (!action || !active || !action.attrs.isEqualNode(active.cloneNode(false))) return
+  const rect = active.getBoundingClientRect()
+  if (rect.top !== action.rect.top || rect.bottom !== action.rect.bottom || !centerHit(active, rect))
+    active.scrollIntoView({ block: 'nearest' })
+}
+function refreshLanguage() {
+  const raw = orca.locale
+  const locale = resolveLocale(raw)
+  const changed = bridgeReady && typeof raw === 'string' && !!raw.trim() && observed !== locale
+  if (changed) {
+    const localeAt = observed
+      ? Math.max(Math.round((frameTime + performance.now()) * 1000), (latestLocale?.localeAt ?? 0) + 1)
+      : Math.round(frameTime * 1000)
+    observed = locale
+    rememberLocale({ locale, localeAt })
+  }
+  if (ui.locale === locale) return changed
+  // :lang() can reflow the rows before we even update their text.
+  const action = visibleAction()
+  const atEnd = [
+    drawer,
+    ...Array.from(tip.querySelectorAll('.pop-list')),
+    ...Array.from(document.querySelectorAll('#overviewBoard .ov-list'))
+  ].filter(
+    (el) => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1
+  )
+  ui = createI18n(locale)
+  languageChanged = true
+  translateFrame()
+  renderPanel()
+  for (const el of atEnd) el.scrollTop = el.scrollHeight
+  restoreVisibleAction(action)
+  languageChanged = false
+  return true
+}
 applyPopoverWidth(DEFAULT_POPOVER_WIDTH)
+translateFrame()
 render()
+orca.on?.('theme', () => {
+  if (refreshLanguage()) void sync()
+})
 if (orca.storage) {
-  void readPreference()
   void readRange()
   void readFilters()
   void readShowOverview()
@@ -2799,10 +3125,18 @@ if (orca.storage) {
     if (key === dismissedRepliesPreference) void readDismissedReplies()
   })
 }
+orca.plugin.on('attendance.locale', rememberLocale)
 orca.plugin.on('attendance.update', () => void sync())
-void sync(false, true)
+// The locale getter can be provisional before hello. Reuse the initial bridge
+// round trip, then sample again instead of reporting a browser default.
+void readPreference().then(() => {
+  bridgeReady = true
+  refreshLanguage()
+  void sync(false, true)
+})
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) return
+  refreshLanguage()
   void sync(false, true)
   if (orca.storage) {
     void readPreference()
@@ -2819,6 +3153,6 @@ document.addEventListener('visibilitychange', () => {
 })
 setInterval(() => {
   if (document.hidden) return
-  if (failed || !book.at || Date.now() - book.at > LOCAL_TTL) void sync()
+  if (refreshLanguage() || failed || !book.at || Date.now() - book.at > LOCAL_TTL) void sync()
   else render()
 }, 1000)

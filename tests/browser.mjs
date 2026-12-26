@@ -43,7 +43,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f))
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'i18n.ts', 'locales.ts'].includes(f))
       return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
@@ -55,6 +55,7 @@ try {
   await page.addInitScript(
     (book) => {
       window.orca = {
+        locale: 'zh-Hans',
         plugin: {
           on() {},
           request: async (name, opts) => {
@@ -65,8 +66,8 @@ try {
               if (opts.action !== 'check') {
                 return {
                   stage: 'installing',
-                  current: '1.5.8',
-                  version: '1.5.9',
+                  current: '1.6.0',
+                  version: '1.6.1',
                   message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…',
                   notes: '',
                   phase: 'refresh-catalog',
@@ -77,9 +78,9 @@ try {
               }
               return {
                 stage: 'available',
-                current: '1.5.8',
-                version: '1.5.9',
-                message: '发现新版本 v1.5.9',
+                current: '1.6.0',
+                version: '1.6.1',
+                message: '发现新版本 v1.6.1',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -96,7 +97,7 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.5.8')
+  assert.equal(await page.innerText('#version'), 'v1.6.0')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')
@@ -215,8 +216,13 @@ try {
     assert.match(await page.innerText('#notice'), /未同步/)
     await page.click('#empty button')
     assert.equal(await rows.count(), book.bots.filter((b) => b.host === remote.host).length)
-    await page.click('#reset')
   }
+  // The selected group may have no work today, particularly after midnight.
+  // Restore all rows for the independent probe and gesture checks.
+  if (!(await page.isVisible('#filters'))) await page.click('#filter')
+  await page.click('#reset')
+  await page.click('#filter')
+  await bar.waitFor()
   for (const range of ['3', '6']) await checkRolling(page, range)
   await checkProbe(page)
   assert.deepEqual(await page.evaluate(() => window.releaseCalls), [])

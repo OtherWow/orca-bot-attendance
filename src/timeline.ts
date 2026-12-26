@@ -1,13 +1,7 @@
+import { english } from './i18n.ts'
 import { counted, total, HOUR, midnightBJ, type NeedRecord, type Row, type Span } from './model.ts'
 export const dateBJ = (ms: number) => new Date(ms + 8 * HOUR).toISOString().slice(0, 10)
-export const clock = (ms: number) => new Date(ms + 8 * HOUR).toISOString().slice(11, 19)
-export const stamp = (ms: number) => (ms ? dateBJ(ms) + ' ' + clock(ms) : '未确认')
-export const duration = (ms: number) => {
-  const s = Math.floor(ms / 1000)
-  return [Math.floor(s / 3600), Math.floor(s / 60) % 60, s % 60]
-    .map((n) => String(n).padStart(2, '0'))
-    .join(':')
-}
+export const { clock, duration } = english
 export const rolling = (range: string) => range === '3' || range === '6'
 export function windowFor(range: string, now: number) {
   const zero = midnightBJ(now)
@@ -19,12 +13,12 @@ export type Period = ReturnType<typeof windowFor>
 export function timeAt({ from, to }: Period, fraction: number) {
   return Math.floor(from + (to - from) * Math.max(0, Math.min(1, fraction)))
 }
-export function probeTime(at: number, now: number) {
+export function probeTime(at: number, now: number, ui = english) {
   const day = midnightBJ(at) - midnightBJ(now)
   return (
-    (day < 0 ? '昨日 ' : day > 0 ? '明日 ' : '') +
-    (Math.floor(at / 1000) > Math.floor(now / 1000) ? '未来 ' : '') +
-    clock(at)
+    (day < 0 ? ui.t('yesterday') + ' ' : day > 0 ? ui.t('tomorrow') + ' ' : '') +
+    (Math.floor(at / 1000) > Math.floor(now / 1000) ? ui.t('future') + ' ' : '') +
+    ui.clock(at)
   )
 }
 export function marks({ from, to }: Period, width: number) {
@@ -311,32 +305,42 @@ export function contours(items: Piece[], density: number, gap = 0, origin = 0, l
   }
   return contours
 }
-export function description(item: RecordPart) {
+export function description(item: RecordPart, ui = english, compact = false) {
+  const { t, count, duration } = ui
+  const stamp = (ms: number) => (ms ? ui.date(ms) + ' ' + ui.clock(ms) : t('unverified'))
   const { span: s, pause } = item,
     start = s.start || s.resume || 0
   const ongoing = !s.end && (s.result === 'working' || s.result === 'suspended' || pause)
   const label = pause
     ? s.result === 'blocked'
-      ? '受阻 · 等待确认'
-      : '受阻 · 等待输入'
+      ? t('blockedConfirm')
+      : t('blockedInput')
     : s.result === 'working'
-      ? '进行中'
+      ? t('working')
       : s.result === 'suspended'
-        ? '受阻'
+        ? t('blocked')
         : !start
-          ? '记录不完整 · 仅确认结束'
+          ? t('endOnly')
           : item.kind === 'sample'
-            ? '记录不完整'
-            : '已结束'
-  const from = s.start ? stamp(s.start) : s.resume ? '恢复观测 ' + stamp(s.resume) : '开始未确认'
-  const to = s.end ? stamp(s.end) : ongoing ? '截至 ' + stamp(s.until) : '最后确认 ' + stamp(s.until)
+            ? t('incomplete')
+            : t('done')
+  const from = s.start
+    ? stamp(s.start)
+    : s.resume
+      ? t('resumed', { time: stamp(s.resume) })
+      : t('unknownStart')
+  const to = s.end
+    ? stamp(s.end)
+    : ongoing
+      ? t('through', { time: stamp(s.until) })
+      : t('lastConfirmed', { time: stamp(s.until) })
   const elapsed = start
     ? (s.start && s.result !== 'lost' ? '' : '≥ ') + duration(total([s], 0, s.until))
-    : '未计时'
+    : t('untimed')
   const note = [
-    s.gaps?.length ? '记录不完整 · ' + s.gaps.length + ' 个缺口未计时' : '',
-    s.waits?.length ? '已扣除受阻时间' : '',
-    s.retries ? '模型重试 ' + s.retries + ' 次' : ''
+    s.gaps?.length ? (compact ? '' : t('incomplete') + ' · ') + count('gap', 'gaps', s.gaps.length) : '',
+    s.waits?.length ? t('waitsExcluded') : '',
+    s.retries ? count('retry', 'retries', s.retries) : ''
   ]
     .filter(Boolean)
     .join(' · ')
@@ -389,7 +393,9 @@ export function layoutNeeds(
     const active = clamped
       .filter((c) => c.a <= a && c.b >= b)
       .map((c) => c.record)
-      .sort((x, y) => (x.end === 0 ? 0 : 1) - (y.end === 0 ? 0 : 1) || x.start - y.start || x.number - y.number)
+      .sort(
+        (x, y) => (x.end === 0 ? 0 : 1) - (y.end === 0 ? 0 : 1) || x.start - y.start || x.number - y.number
+      )
     if (!active.length) continue
     const prev = slices.at(-1)
     if (

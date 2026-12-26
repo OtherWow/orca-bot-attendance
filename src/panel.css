@@ -86,6 +86,7 @@ button:hover {
   color: var(--text);
 }
 button:focus-visible,
+.event:focus-visible,
 .search:focus-within,
 .picker:focus-within {
   outline: 1px solid var(--gold);
@@ -280,6 +281,22 @@ dialog {
 dialog::backdrop {
   background: #0007;
 }
+dialog[aria-labelledby='drawer-title'] {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-top: 45px;
+}
+#detail button {
+  scroll-margin-block: 2px;
+}
+#drawerStatus:not(:empty) {
+  position: sticky;
+  top: 45px;
+  z-index: 1;
+  padding: 8px 16px;
+  background: var(--lift);
+  overflow-wrap: anywhere;
+}
 .detail-head {
   height: 45px;
   justify-content: space-between;
@@ -291,9 +308,13 @@ dialog::backdrop {
 }
 .detail-head strong {
   font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 #close,
 #dismissUpgrade {
+  flex: none;
   width: 28px;
   height: 28px;
   border: 1px solid var(--edge);
@@ -301,17 +322,21 @@ dialog::backdrop {
 }
 #detail {
   padding: 16px;
+  overflow-wrap: anywhere;
 }
 #detail > p.sub {
   white-space: normal;
-  overflow-wrap: anywhere;
 }
 .summary {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   margin-bottom: 12px;
+}
+.summary .identity {
+  flex-basis: 100%;
 }
 .summary .name {
   font-size: 16px;
@@ -353,6 +378,7 @@ h3 {
   border-top: 1px solid var(--rule);
 }
 .event-top {
+  flex-wrap: wrap;
   gap: 6px;
   justify-content: space-between;
   margin-bottom: 6px;
@@ -1825,6 +1851,7 @@ button.member.working:hover {
   pointer-events: auto;
   width: 348px;
   max-width: min(360px, calc(100vw - 12px));
+  max-height: var(--card-space, calc(100dvh - 12px));
   background: var(--surface);
   color: var(--text);
   padding: 14px;
@@ -1836,6 +1863,8 @@ button.member.working:hover {
   display: grid;
   gap: 9px;
   grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: max-content;
+  overscroll-behavior: contain;
 }
 .profile-head {
   display: grid;
@@ -1872,10 +1901,6 @@ button.member.working:hover {
   margin-top: -3px;
 }
 .profile-role {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 4;
-  overflow: hidden;
   overflow-wrap: anywhere;
   line-height: 1.65;
 }
@@ -1925,7 +1950,6 @@ button.member.working:hover {
     padding: 6px 10px;
   }
   .profile-role {
-    -webkit-line-clamp: 3;
     font-size: 11.5px;
     line-height: 1.45;
   }
@@ -2709,13 +2733,7 @@ main.timeline-hidden .explain {
     order: 1;
     margin-left: auto;
   }
-  main:not(.timeline-hidden) #board {
-  min-height: 204px;
-}
-main:not(.timeline-hidden) .viewport {
-  min-height: 96px;
-}
-main:not(.timeline-hidden) #tools .range {
+  main:not(.timeline-hidden) #tools .range {
     order: 2;
     margin-left: 0;
   }
@@ -2770,5 +2788,47 @@ main:not(.timeline-hidden) #tools .range {
   .ov-toggle-btn {
     padding: 0 5px;
     font-size: 10.5px;
+  }
+}
+
+/* Allow word lengths to determine the range button widths in narrow sidebars. */
+:lang(en) .scale .member {
+  gap: 3px;
+}
+@media (max-width: 790px) {
+  :lang(en) .range .toggle button {
+    flex: 1 1 auto;
+  }
+}
+@media (max-width: 400px) {
+  :lang(en) .ny-row-btn {
+    font-size: 10.5px;
+    gap: 3px;
+    padding-inline: 6px 3px;
+  }
+  :lang(en) .ny-badge {
+    display: none;
+  }
+  :lang(en) .pop-row {
+    flex-wrap: wrap;
+  }
+  :lang(en) .pop-info {
+    flex-basis: 160px;
+  }
+  :lang(en) .pop-actions {
+    margin-left: auto;
+  }
+}
+@media (max-width: 335px) {
+  :lang(en) .range .toggle button {
+    padding-inline: 2px;
+  }
+  :lang(en) .ny-dot {
+    display: none;
+  }
+  :lang(en) #filters label {
+    font-size: 11px;
+    padding-inline: 5px;
+    gap: 4px;
   }
 }

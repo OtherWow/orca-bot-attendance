@@ -1,3 +1,4 @@
+import { english } from './i18n.ts'
 // All instants are Unix milliseconds. A missing endpoint never becomes the sample time.
 export const GAP = 32_000
 // The original threshold only applies to legacy observations. Native turns survive
@@ -364,7 +365,7 @@ export function activity(
   book: Book,
   rows: Row[],
   now: number,
-  extras: { failed?: boolean; partial?: boolean; pending?: boolean; host?: string } = {}
+  extras: { failed?: boolean; partial?: boolean; pending?: boolean; host?: string; ui?: typeof english } = {}
 ) {
   const active = rows.filter((r) => r.active.length > 0).length
   const tasks = rows.reduce((sum, r) => sum + r.active.length, 0)
@@ -388,17 +389,22 @@ export function activity(
     (!book.native && book.warnings.length)
   )
   const uncertain = partial || pending
-  const state = pending ? '同步中' : '待核实'
-  const suffix = tasks > active ? ' · ' + tasks + ' 并发' : ''
-  const label = active || !uncertain ? '进行中 ' + (uncertain ? '≥' : '') + active + suffix : state
-  const short = active || !uncertain ? (uncertain ? '≥' : '') + active + ' 进行中' + suffix : state
+  const { t, number } = extras.ui ?? english
+  const state = pending ? t('syncing') : t('unknown')
+  const suffix = tasks > active ? ' · ' + t('parallel', { count: tasks }) : ''
+  const count = (uncertain ? '≥' : '') + number(active)
+  const label = active || !uncertain ? t('active', { count }) + suffix : state
+  const short = active || !uncertain ? t('activeShort', { count }) + suffix : state
   return { active, tasks, waiting, unverified, uncertain, label, short }
 }
 
-export function hostName(host: string, names?: Record<string, string>) {
-  if (host === 'local') return '本机'
+export function hostName(host: string, names?: Record<string, string>, ui = english, compact = false) {
+  if (host === 'local') return ui.t('local')
   const label = names?.[host]?.trim()
-  return '配对 · ' + (label ? label.slice(0, 32) : host.replace(/^runtime:/, '').slice(0, 8))
+  return (
+    (compact ? '' : ui.t('paired') + ' · ') +
+    (label ? label.slice(0, 32) : host.replace(/^runtime:/, '').slice(0, 8))
+  )
 }
 const peerStamp = (book: Book, host: string) => book.peerSeenAt?.[host] ?? book.remoteAt ?? 0
 function longOffline(book: Book, host: string, now: number, pending: boolean) {
@@ -417,7 +423,7 @@ function longOffline(book: Book, host: string, now: number, pending: boolean) {
 export function statusBarSummary(
   book: Book,
   now: number,
-  options: { host?: string; pending?: boolean; failed?: boolean } = {}
+  options: { host?: string; pending?: boolean; failed?: boolean; ui?: typeof english } = {}
 ) {
   const { host: selected = '', pending = !!book.peerPending, failed = false } = options
   const peers = new Set([...book.bots, ...book.groups].map((b) => b.host))
@@ -444,7 +450,7 @@ export function statusBarSummary(
     }
   }
   const rows = bots.map((b) => describe(view, b, '', now))
-  const summary = activity(view, rows, now, { host: scope, failed, pending })
+  const summary = activity(view, rows, now, { host: scope, failed, pending, ui: options.ui })
   const warning =
     summary.uncertain || (!scope && book.warnings.some((w) => !offline.size || w !== '配对主机未覆盖'))
   return { ...summary, host, total: rows.length, offlineCount: offline.size, warning }
@@ -456,10 +462,7 @@ export function isNeedActive(record: NeedRecord, now: number) {
   return record.end === 0 && (!record.snoozedUntil || record.snoozedUntil <= now)
 }
 
-export function matchLocalScope(
-  entry: { bot: string; group: string },
-  filter: NeedFilter = {}
-) {
+export function matchLocalScope(entry: { bot: string; group: string }, filter: NeedFilter = {}) {
   if (filter.host && filter.host !== 'local') return false
   if (filter.group && entry.group !== filter.group) return false
   if (filter.botIds && !filter.botIds.has(entry.bot)) return false
@@ -473,10 +476,7 @@ export function scopedNeeds(
   filter: NeedFilter = {}
 ): NeedRecord[] {
   return (book.needsYou ?? []).filter(
-    (n) =>
-      !ignored.has(n.uid) &&
-      matchLocalScope(n, filter) &&
-      (n.end > 0 || isNeedActive(n, now))
+    (n) => !ignored.has(n.uid) && matchLocalScope(n, filter) && (n.end > 0 || isNeedActive(n, now))
   )
 }
 

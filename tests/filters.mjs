@@ -77,7 +77,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f))
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'i18n.ts', 'locales.ts'].includes(f))
       return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
@@ -96,7 +96,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.5.8', version: '1.5.9', notes: '', ...next }
+          return { current: '1.6.0', version: '1.6.1', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -110,6 +110,7 @@ try {
       window.mock = mock
       if (mode === 'read' || mode === 'snapshot' || mode === 'rangeRead') mock.hold(mode)
       window.orca = {
+        locale: 'zh-Hans',
         storage: {
           async get(key) {
             const value = JSON.parse(localStorage.getItem(key))
@@ -289,7 +290,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.5.8')
+  assert.equal(await page.innerText('footer #version'), 'v1.6.0')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -453,14 +454,14 @@ try {
     await page.click('#updates')
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.8')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.0')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
-    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 0s')
+    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 0 秒')
     await push({ stage: 'checking', message: '正在检查更新…' })
     await page.clock.runFor(1000)
-    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 1s')
+    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 1 秒')
     const gitStep = '网络接口受限，正在通过 Git 查询版本标签'
     await push({
       stage: 'checking',
@@ -469,13 +470,13 @@ try {
       progress: 68,
       step: gitStep
     })
-    await checkProgress(68, gitStep, '已用 1s')
-    await push({ stage: 'available', message: '发现新版本 v1.5.9', notes: '通过 Orca 更新' })
+    await checkProgress(68, gitStep, '已用 1 秒')
+    await push({ stage: 'available', message: '发现新版本 v1.6.1', notes: '通过 Orca 更新' })
     await checkHidden()
     await resumeRelease()
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.5.9', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.6.1', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.5.9')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.6.1')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     await checkLayout(false)
@@ -485,25 +486,25 @@ try {
     assert.ok(await page.isHidden('#applyRelease'))
     assert.ok(await page.isDisabled('#getRelease'))
     assert.equal(await page.innerText('#updateMessage'), '正在通过 Orca 安装更新…')
-    await checkProgress(25, '正在等待 Orca 完成更新', '已用 0s')
+    await checkProgress(25, '正在等待 Orca 完成更新', '已用 0 秒')
     await resumeRelease()
-    await checkProgress(25, '正在等待 Orca 完成更新', '已用 0s')
+    await checkProgress(25, '正在等待 Orca 完成更新', '已用 0 秒')
     const startedAt = await page.evaluate(() => Date.now() - 59_000)
     const install = '正在通过 Orca 安装更新…'
     const refresh = '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…'
     const retry = '目录已刷新，正在通过 Orca 安装更新…'
     for (const [phase, progress, step, message, time] of [
-      ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', install, '已用 59s'],
-      ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', install, '已用 59s'],
-      ['refresh-catalog', 60, '阶段 2 · 正在刷新 Orca 社区目录（约 30–60 秒）', refresh, '已用 59s'],
-      ['retry-update', 80, '阶段 3 · 目录已刷新，正在重新安装更新', retry, '已用 1m 00s'],
-      ['install-verify', 92, '阶段 3 · 正在核验更新后的版本', retry, '已用 1m 00s']
+      ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', install, '已用 59 秒'],
+      ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', install, '已用 59 秒'],
+      ['refresh-catalog', 60, '阶段 2 · 正在刷新 Orca 社区目录（约 30–60 秒）', refresh, '已用 59 秒'],
+      ['retry-update', 80, '阶段 3 · 目录已刷新，正在重新安装更新', retry, '已用 1 分 00 秒'],
+      ['install-verify', 92, '阶段 3 · 正在核验更新后的版本', retry, '已用 1 分 00 秒']
     ]) {
       await push({ stage: 'installing', message, phase, progress, step, startedAt })
       await checkProgress(progress, step, time)
       if (phase === 'refresh-catalog') {
         await page.clock.runFor(1000)
-        await checkProgress(progress, step, '已用 1m 00s')
+        await checkProgress(progress, step, '已用 1 分 00 秒')
         await checkLayout(true)
         await page.emulateMedia({ reducedMotion: 'reduce' })
         assert.equal(await shimmer(), 'none')
@@ -512,15 +513,15 @@ try {
     }
     assert.ok(await page.isDisabled('#getRelease'))
     await page.clock.runFor(1000)
-    await push({ stage: 'updated', current: '1.5.9', message: '已更新至 v1.5.9，等待面板重新加载' })
-    await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1m 01s', true)
+    await push({ stage: 'updated', current: '1.6.1', message: '已更新至 v1.6.1，等待面板重新加载' })
+    await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1 分 01 秒', true)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.5.9')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.5.9')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.5.9，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.6.1')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.1')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.6.1，等待面板重新加载')
     await page.clock.runFor(3000)
-    assert.equal(await elapsed(), '已用 1m 01s', 'completion freezes elapsed time')
+    assert.equal(await elapsed(), '已用 1 分 01 秒', 'completion freezes elapsed time')
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
 
     for (const [stage, message, notes] of [
@@ -528,7 +529,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.5.9' })
+      await queue({ stage, message, notes, current: '1.6.1' })
       await page.click('#getRelease')
       await checkHidden()
       assert.equal(await page.innerText('#updateMessage'), message)
@@ -548,7 +549,7 @@ try {
     assert.ok(await page.isVisible('#filters'))
     await queue({ stage: 'checking', message: '正在检查更新…' })
     await page.click('#updates')
-    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 0s')
+    await checkProgress(35, '正在查询 GitHub 版本标签', '已用 0 秒')
     await page.mouse.click(2, 2)
     await dialog.waitFor({ state: 'hidden' })
     const before = await calls()
@@ -561,9 +562,9 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.5.8', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.6.0', 'ignore pushes while closed')
     await page.clock.runFor(3000)
-    assert.equal(await elapsed(), '已用 0s', 'closed dialog must stop the elapsed timer')
+    assert.equal(await elapsed(), '已用 0 秒', 'closed dialog must stop the elapsed timer')
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
     await queue(
       { stage: 'checking', message: '正在检查更新…' },
@@ -1197,14 +1198,14 @@ try {
     localStorage.setItem('panel.dismissedReplies', '{}')
     window.mock.notify({ key: 'panel.dismissedReplies' })
   })
-  await colUnread.locator('[data-dismiss-all-replies="1"]').waitFor()
-  await colUnread.locator('[data-dismiss-all-replies="1"]').click()
+  await colUnread.locator('[data-dismiss-all-replies]').waitFor()
+  await colUnread.locator('[data-dismiss-all-replies]').click()
   assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
     window.mock.notify({ key: 'panel.dismissedReplies' })
   })
-  await colUnread.locator('[data-dismiss-all-replies="1"]').waitFor()
+  await colUnread.locator('[data-dismiss-all-replies]').waitFor()
 
   // Escaping check: HTML payloads in Bot name, remote host, group name, need title and unread title never inject DOM
   const xss = '<img src=x onerror=alert(1)> & "test"'

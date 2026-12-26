@@ -1,0 +1,87 @@
+[简体中文](README.md) · [繁體中文](README.zh-Hant.md) · [English](README.en.md)
+
+# Bot dashboard
+
+See when bots worked, what they are doing and how much time they have logged today on local and paired Orca hosts. Each bot has one row covering its main chat, subchats, group chats and dispatched tasks whose ownership can be verified.
+
+## Interface language
+
+Starting with **v1.6.0**, both the right sidebar and standalone view read Orca’s UI language from `orca.locale`. No separate language selection or download is needed. Simplified Chinese, Traditional Chinese and English use the same data. Explicit `zh-Hans` and `zh-Hant` scripts take precedence over regions. Without a script, Taiwan, Hong Kong and Macao use Traditional Chinese. Other Chinese tags, including `zh`, `zh-CN` and `zh-SG`, use Simplified Chinese. Case variants, underscores and older Chinese tags with an extended language subtag such as `zh-cmn-Hant-TW` are supported. Missing or unsupported locales and missing translations fall back to English. Dates, numbers, duration units and prompts follow the UI language. The timeline always uses Beijing time (UTC+8) and a 24-hour clock. Totals use `HH:MM:SS`. Bot and group names, conversation names, item titles and role descriptions keep their original text.
+
+Orca 1.4.320 supplies the language during the frame’s initial handshake and has no separate language-change event. The panel checks once a second while visible, on theme updates and when shown again. When the host updates the value, the panel switches in place and retains filters, zoom and open details. If you still see the old language, close and reopen the affected sidebar panel or standalone view. Saved preferences return on reopen. Temporary zoom and hover cards may reset.
+
+### Static host labels
+
+The marketplace name and description, sidebar entry, editor title, command and initial status bar labels come from the Chinese manifest. The standalone placeholder filename also remains in Chinese. The worker has no independent locale API. Dynamic status text and open-command feedback start in English and follow the latest language reported by a visible panel, ordered by when the view opened or its host language changed. Routine refreshes from an older view cannot switch it back. If you change Orca’s language with all panels closed, open one again. The plugin does not store a language preference or change Orca settings.
+
+## Install and update
+
+Requires Orca 1.4.311 or later on **macOS** or **Windows**. The plugin uses Node.js’s built-in `node:sqlite` for read-only queries and processes results in memory. No separate `sqlite3` or `jq` installation is needed.
+
+Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install from GitHub.
+
+```sh
+orca plugin install OtherWow/orca-bot-attendance
+```
+
+If Orca requests approval, read [Permissions and privacy](#permissions-and-privacy) and review the prompt.
+
+The current version is in the lower right. The plugin queries GitHub tags only when you choose **Check for updates** or **Check again**. There is no background polling for releases. For community marketplace or Git installations, choose **Update to v…** to let Orca update the plugin. The dialog shows the current step, elapsed time and progress during checks and installation. If the marketplace version still trails GitHub, the plugin refreshes the community catalog (about 30–60 seconds) and retries once. This requires no extra plugin permissions. Review any access changes manually in Orca.
+
+You can also update from the Plugins page or run `orca plugin list` and then `orca plugin update`. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list.
+
+```sh
+orca plugin list
+orca plugin update otherwow.bot-attendance
+```
+
+Marketplace installations track the catalog. Git tag installations track the latest version tag, branch installations track that branch and commit pins stay fixed. For a local development folder, pull the latest code and reload it in Orca. If a check fails, verify your connection, proxy and Git authentication before retrying.
+
+## View work history
+
+Click **Dashboard** in the status bar for a standalone view, or open **Bot 工作面板** in the right sidebar. Orca remembers whether the sidebar is open. Routine refreshes leave that state unchanged. If the standalone view fails to open, the plugin asks Orca to open the sidebar instead.
+
+- **Timeline and concurrency.** Choose 24h, Work hours (08:00–20:00), Last 3h or Last 6h in Beijing time. When several sessions or subtasks run together, the green dot becomes a small count in the same space. The summary shows active bots and concurrent tasks. Three shades indicate 1, 2 or 3+ concurrent tasks. Turn off **Shading** under **Customize** for a single color. Overlaps still count once. Click to cycle 1×/2×/4×. Use **Ctrl/⌘ + wheel**, pinch or scroll over the top ruler for smooth 1×–8× zoom around the pointer. Use **Shift + wheel** to pan. The range and toggles are saved locally and shared by both views.
+- **Needs you** is a pinned local-only row for current and past `needs_you` intervals. Three amber shades show 1, 2 or 3+ simultaneous waits. The row contributes neither bots nor work time. Hide it under **Customize**. Hover or click a segment or the top badge, then move onto the card to see item titles and waiting or resolved status. Titles stay in memory. Drag the right edge to resize. The width is saved locally. Double-click to reset. **Ignore** removes an item from the count and track immediately. **Restore** brings it back from the Needs you drawer.
+- **Unread replies** lists local conversations from the last seven days where you sent a message, a bot replied and you have yet to view it. Direct chats use `admitted_personal` and `personTurns`. Group chats check the timing of your messages. This filters out bot-to-bot traffic, subtasks and standalone scheduled jobs. Conversation names stay in memory. Hover or click the badge for a resizable card. Go to a conversation or mark it read. Opening its window clears the unread marker automatically. Choosing **Go to** on the card marks the reply as read locally before attempting to switch windows. The marker stays cleared even if navigation fails.
+- **Window navigation.** Use **Go to** or **Open window** on a Needs you card, unread card, member profile or bot details to switch to a local bot chat tab or group workspace.
+- **Segment details.** Hover, touch or focus with Tab to see start, end and duration per segment. Concurrent intervals under the pointer are highlighted. Gaps and blocked time are excluded. Click a merged bar and choose **View all** for the full breakdown.
+- **Member profiles.** Hover over a name or focus it with Tab to see the full name, host, model, role description, groups and live duration. Selecting a group limits totals to that group.
+- **History and incomplete records.** Click a name for the last 30 days of work and today’s total. Click **Incomplete** to inspect missing start or end times and gaps.
+- **Customize and filter.** Search, filter by group, host or status, choose a sort order and toggle **Needs you**, **Shading** and **Merge nearby**. Preferences are local and shared across views. A group selection counts only that group’s work. The × next to Customize clears filters and restores the default sort.
+- **Paired hosts** are discovered from saved Orca environments. The panel shows the host name, or the first eight characters of its ID when unnamed. Hosts omitted from the local aggregate are queried separately. Remote terminal subtask heartbeats, queued refreshes on events and brief disconnect handling help reduce gaps.
+- **One-way host sync.** Changing the host scope in Orca’s left Bots sidebar updates this panel and the status bar. The plugin reads the choice from `profile-state.db`. Changes or resets in the right panel leave the left sidebar alone and persist until you change the host on the left again.
+
+Each bot counts once even with multiple tasks. Work from 09:00–09:30 and 09:20–09:40 totals 40 minutes. Time waiting for confirmation or input, unverified intervals and gaps bridged by merged bars are excluded.
+
+## Status bar counts
+
+The status bar follows the saved host selection. Search, group and status filters affect only the panel. With **All** selected and local bots present, the status bar skips offline paired hosts that have gone unverified for over ten minutes without recent activity. Hover to see how many were skipped. They return when reconnected. Selecting an offline host alone still shows **Unverified**.
+
+“≥” is a confirmed lower bound on the active count. Paired hosts are checked using snapshots. Short tasks that start and finish between samples can be missed.
+
+## Permissions and privacy
+
+| Execution, permission or event | Purpose |
+| --- | --- |
+| `trusted-worker` | Runs in a separate Node.js process with the local access of your system account. Approve only code you trust. |
+| `agent:read` | Receives `agent.status.changed` and reads live workspace sessions to update status, timing and exact tab targeting. |
+| `storage:own` | Saves work records, filters, ignored items and display preferences in local plugin storage. |
+| `workspace:write` | Calls `workspace.open` / `terminal.focus` to switch to a local bot or group window only when you click Go to or Open window. |
+
+Each entry in `orca-plugin.json`’s `capabilities` array accepts only `kind`. Orca rejects additional fields, so the table explains their uses.
+
+- Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), `conversationName` (up to 80 characters), view timestamps and task ownership metadata. Item titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. The plugin does not read item descriptions, comments or conversation bodies. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
+- The read-only `orca bot list --json` command supplies the public role description (`specialty`, up to 240 characters). Other fields taken from this command are identifiers, names, hosts, agent types and pause status. The plugin does not read memory files or save chat lists or associations from this command.
+- The plugin does not read, open, change or delete project files, collect message bodies, terminal output or credentials, call models or modify bots or paired hosts.
+- Local plugin storage holds work records, filters including search text, ignored and read markers, card width and display preferences. It retains up to 1,800 records and 600 blocked intervals from the last 30 days. The first standalone launch creates an empty document for Orca in `~/Library/Application Support/Bot 工作面板/` on macOS or `%APPDATA%\Bot 工作面板\` on Windows. The document contains no work records.
+
+## Contribute translations
+
+Edit or add a [local dictionary](src/locales.ts) against the English keys. Preserve placeholders such as `{count}` and `{version}` and singular/plural key pairs. For a new language, register the locale, matching rules and formats in [the localization module](src/i18n.ts). Pass UI messages as keys and arguments. Keep translations out of work records. Update all three READMEs, run the dictionary, documentation and browser checks in the [local test guide](tests/README.md), and inspect narrow and standalone layouts in light and dark themes. Use only synthetic examples in submissions.
+
+## Contributors
+
+[![OtherWow](https://github.com/OtherWow.png?size=64)](https://github.com/OtherWow) [OtherWow](https://github.com/OtherWow) · Author and maintainer
+
+[Local test guide](tests/README.md) · [MIT license](LICENSE)

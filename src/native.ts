@@ -399,7 +399,7 @@ export function computeUnreadReplies(
           ? '?'
           : ''
     const rawConv = typeof t.convName === 'string' ? t.convName.trim().replace(/\s+/g, ' ').slice(0, 80) : ''
-    const title = !isGroup && rawConv ? (rawConv === 'Home' ? '主聊天' : rawConv) : undefined
+    const title = !isGroup && rawConv ? rawConv : undefined
     const key = bot.id + '|' + t.sid
     const prev = byKey.get(key)
     if (!prev || t.end > prev.end) {

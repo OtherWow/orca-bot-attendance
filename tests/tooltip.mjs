@@ -58,7 +58,7 @@ const book = {
 }
 const profile = {
   ...book.bots[0],
-  name: '一踏七 · 跨主机协作与交付助手 <img src=x onerror=alert(1)>',
+  name: '示例 Bot · 跨主机协作与交付助手 <img src=x onerror=alert(1)>',
   model: 'gemini-4-neon <b>test</b>',
   effort: 'xhigh',
   agent: 'antigravity',
@@ -127,7 +127,7 @@ try {
   page.on('pageerror', (error) => errors.push(error.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts'].includes(f)) return route.abort()
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'i18n.ts', 'locales.ts'].includes(f)) return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
       contentType: f.endsWith('.ts') ? 'text/javascript' : f.endsWith('css') ? 'text/css' : 'text/html',
@@ -137,6 +137,7 @@ try {
   await page.addInitScript((snapshot) => {
     window.snapshot = snapshot
     window.orca = {
+      locale: 'zh-Hans',
       plugin: {
         on() {},
         async request(name) {
@@ -288,7 +289,8 @@ try {
           rect.bottom <= innerHeight - 6 &&
           label.scrollWidth <= label.clientWidth &&
           label.scrollHeight <= label.clientHeight &&
-          body.scrollHeight <= body.clientHeight
+          body.scrollWidth <= body.clientWidth &&
+          (innerWidth >= 673 ? body.scrollHeight <= body.clientHeight : body.clientHeight > 0)
         )
       })
     )
