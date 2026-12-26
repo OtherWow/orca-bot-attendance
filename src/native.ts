@@ -244,6 +244,7 @@ function retainProfiles(previous: Bot[], next: Bot[]) {
   for (const bot of next) {
     const old = byId.get(bot.id)
     if (!old || (bot.host !== 'local' && old.name !== bot.name)) continue
+    bot.botId ??= old.botId
     bot.model ??= old.model
     bot.effort ??= old.effort
     bot.paused ??= old.paused
@@ -254,6 +255,7 @@ function retainProfiles(previous: Bot[], next: Bot[]) {
 export function syncLocal(b: Book, data: Inputs, now: number) {
   if (now < (b.localAt ?? 0)) return
   b.native = true
+  if (Array.isArray(data.folders)) b.folders = data.folders
   if (!data.roster || !data.turns) {
     b.localWarnings = ['本机轮次同步中断，等待重试']
     finish(b, now)

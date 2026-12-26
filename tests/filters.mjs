@@ -62,8 +62,8 @@ const book = {
   ]
 }
 const pack = (data) => deflateRawSync(JSON.stringify(data)).toString('base64')
-const defaults = { search: '', group: '', host: '', state: 'all', sort: 'state' }
-const team = { search: 'dev', group: 'team', host: 'peer', state: 'working', sort: 'name' }
+const defaults = { search: '', folder: '', group: '', host: '', state: 'all', sort: 'state' }
+const team = { search: 'dev', folder: '', group: 'team', host: 'peer', state: 'working', sort: 'name' }
 const browser = await chromium.launch({
   executablePath: findChrome(),
   headless: true,
@@ -96,7 +96,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.6.0', version: '1.6.1', notes: '', ...next }
+          return { current: '1.6.1', version: '1.6.2', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -290,7 +290,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.6.0')
+  assert.equal(await page.innerText('footer #version'), 'v1.6.1')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -304,6 +304,215 @@ try {
     await page.click('#refresh')
     await page.locator('#refresh:enabled').waitFor()
   }
+  async function checkFolders() {
+    const member = bot('local', 'Amber')
+    const outside = bot('local', 'Blue')
+    const remote = { ...bot('runtime:env', 'Cyan'), id: 'runtime:env/folder:cyan', botId: 'c' }
+    const review = { id: 'local/review', name: 'Review', host: 'local', members: [member.id], complete: true }
+    const first = {
+      id: 'first',
+      name: 'Delta <QA> & "Ops"',
+      color: '#3b82f6',
+      folded: true,
+      keys: [local.id, review.id]
+    }
+    const second = { id: 'second', name: 'Atlas', color: '#AbC', keys: [member.id, 'runtime:env/c'] }
+    const blank = { id: 'blank', name: 'Empty', keys: [] }
+    const data = {
+      ...empty(),
+      at: now,
+      bots: [local, member, outside, remote],
+      groups: [review],
+      sessions: [session(local, '', 'working', 10)],
+      folders: [first, blank, second],
+      needsYou: [
+        { uid: 'test', number: 1, bot: local.id, group: '', chatId: 'c', start: now - 60000, end: 0 }
+      ],
+      unreadReplies: [{ key: 'reply', bot: local.id, group: '', sid: 'c', end: now - 60000, ackAt: 0 }]
+    }
+    const ids = () => rows.evaluateAll((els) => els.map((b) => b.dataset.bot))
+    const sections = () =>
+      page.locator('.folder-track button').evaluateAll((els) => els.map((b) => b.dataset.folderToggle))
+    const savedGrouping = () => page.evaluate(() => JSON.parse(localStorage.getItem('panel.groupByFolder')))
+    const select = (id) => page.selectOption('#folder', id)
+    const expectHidden = async () => {
+      assert.ok(await page.isVisible('#filters'))
+      assert.ok(await page.isHidden('#folderFilter'))
+      assert.ok(await page.isHidden('#groupByFolder'))
+      assert.equal(await page.locator('.folder-track').count(), 0)
+    }
+    await page.click('#filter')
+    await expectHidden()
+    await refreshSnapshot(pack({ ...data, folders: [] }))
+    await expectHidden()
+    await refreshSnapshot(pack(data))
+    assert.ok(await page.isVisible('#folderFilter'))
+    assert.ok(await page.isVisible('#groupByFolder'))
+    assert.equal(await page.getAttribute('#groupByFolder', 'aria-checked'), 'false')
+    assert.deepEqual(
+      await page.locator('#folder option').evaluateAll((opts) => opts.map((o) => [o.value, o.text])),
+      [
+        ['', '全部'],
+        ['first', first.name + ' · 2 个 Bot'],
+        ['blank', 'Empty · 0 个 Bot'],
+        ['second', 'Atlas · 2 个 Bot'],
+        ['__ungrouped__', '未分组 · 1 个 Bot']
+      ]
+    )
+    await select('first')
+    await check({ ...defaults, folder: 'first' })
+    assert.deepEqual(await ids(), [local.id, member.id])
+    assert.equal(await page.innerText('#heading'), first.name + ' · 今日工作时段')
+    assert.ok(await page.isVisible('#needsPill'))
+    assert.ok(await page.isVisible('#unreadPill'))
+    await page.selectOption('#group', review.id)
+    assert.deepEqual(await ids(), [member.id])
+    assert.equal(await page.innerText('#heading'), 'Review · 今日工作时段')
+    await page.selectOption('#group', '')
+    await page.selectOption('#host', 'local')
+    assert.equal(await page.textContent('#folder option[value="second"]'), 'Atlas · 1 个 Bot')
+    await page.selectOption('#host', remote.host)
+    assert.equal(await page.locator('#folder option[value="__ungrouped__"]').count(), 0)
+    assert.equal(await page.textContent('#folder option[value="first"]'), first.name + ' · 0 个 Bot')
+    assert.deepEqual(await ids(), [])
+    await select('second')
+    assert.deepEqual(await ids(), [remote.id])
+    await page.selectOption('#host', '')
+    await select('__ungrouped__')
+    assert.deepEqual(await ids(), [outside.id])
+    assert.equal(await page.innerText('#heading'), '未分组 · 今日工作时段')
+    await select('blank')
+    assert.deepEqual(await ids(), [])
+    assert.ok(await page.isVisible('#empty'))
+    assert.ok(await page.isHidden('#needsPill'))
+    assert.ok(await page.isHidden('#unreadPill'))
+    assert.equal(await page.locator('.needs-you-track').count(), 0)
+    await page.click('#reset')
+    assert.deepEqual(await saved(), defaults)
+    await page.fill('#search', 'delta')
+    assert.deepEqual(await ids(), [local.id, member.id])
+    await rows.last().click()
+    assert.deepEqual(await page.locator('#detail .folder-tag').allTextContents(), [second.name, first.name])
+    assert.equal(await page.locator('#detail .folder-dot').count(), 2)
+    await page.click('#close')
+    await page.click('#clearFilters')
+    await select('first')
+    await page.click('#groupByFolder')
+    assert.equal(await savedGrouping(), true)
+    assert.deepEqual(await sections(), [], 'a single selected folder stays flat')
+    assert.deepEqual(await saved(), { ...defaults, folder: 'first' })
+    await reload()
+    await refreshSnapshot(pack(data))
+    await page.click('#filter')
+    await check({ ...defaults, folder: 'first' })
+    assert.equal(await page.getAttribute('#groupByFolder', 'aria-checked'), 'true')
+    assert.deepEqual(await ids(), [local.id, member.id])
+    await page.click('#clearFilters')
+    assert.deepEqual(await saved(), defaults)
+    assert.deepEqual(await sections(), ['first', 'second', '__ungrouped__'])
+    assert.deepEqual(await ids(), [local.id, member.id, remote.id, outside.id])
+    const firstButton = page.locator('[data-folder-toggle="first"]')
+    assert.equal(await firstButton.getAttribute('aria-expanded'), 'true')
+    assert.equal(await firstButton.locator('span').innerText(), first.name)
+    assert.equal(
+      await firstButton.locator('.folder-dot').evaluate((e) => e.style.getPropertyValue('--folder-color')),
+      first.color
+    )
+    await firstButton.click()
+    assert.equal(await firstButton.getAttribute('aria-expanded'), 'false')
+    assert.deepEqual(await ids(), [member.id, remote.id, outside.id])
+    await firstButton.press('Enter')
+    assert.equal(await firstButton.getAttribute('aria-expanded'), 'true')
+    await page.locator('[data-folder-toggle="second"]').click()
+    assert.deepEqual(await ids(), [local.id, outside.id])
+    await page.locator('[data-folder-toggle="second"]').click()
+    await page.selectOption('#state', 'working')
+    assert.deepEqual(await sections(), ['first'])
+    await page.selectOption('#state', 'all')
+    await page.fill('#search', 'atlas')
+    assert.deepEqual(await sections(), ['second'])
+    await page.click('#clearFilters')
+
+    const renamed = { ...first, name: 'Long folder '.repeat(8), color: 'red;background:url(test)' }
+    await refreshSnapshot(pack({ ...data, folders: [second, renamed] }))
+    assert.deepEqual(await sections(), ['second', 'first', '__ungrouped__'])
+    assert.equal(await firstButton.locator('.folder-dot').count(), 0)
+    assert.equal(await firstButton.locator('span').textContent(), renamed.name)
+    for (const [locale, light, switchLabel, rest] of [
+      ['en', false, 'Group by folder', 'Ungrouped'],
+      ['zh-Hant', true, '依資料夾分組', '未分組'],
+      ['zh-Hans', false, '按文件夹分组', '未分组']
+    ]) {
+      await page.evaluate(
+        ({ locale, light }) => {
+          window.orca.locale = locale
+          document.documentElement.classList.toggle('light', light)
+          document.dispatchEvent(new Event('visibilitychange'))
+        },
+        { locale, light }
+      )
+      assert.equal(await page.innerText('#groupByFolder'), switchLabel)
+      assert.equal(await page.innerText('[data-folder-toggle="__ungrouped__"] span'), rest)
+      for (const width of [320, 1440]) {
+        await page.setViewportSize({ width, height: 900 })
+        // Let ResizeObserver lay out the ruler and tracks at the new width.
+        await page.evaluate(
+          () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
+        )
+        const problems = await page.evaluate(() => {
+          const selectors =
+            'html, header, #filters, #folderFilter, .switches, #viewport, .folder-member, .folder-row-btn'
+          return [...document.querySelectorAll(selectors)]
+            .filter((el) => el.scrollWidth > el.clientWidth || el.getBoundingClientRect().right > innerWidth)
+            .map((el) => el.id || el.className || el.tagName)
+        })
+        assert.deepEqual(problems, [], locale + ' folder layout at ' + width)
+        const aligned = await page.evaluate(() => {
+          const x = (el) => el.getBoundingClientRect().left
+          const tracks = [...document.querySelectorAll('.folder-track')]
+          const ticks = (track) => [...track.querySelectorAll('.grid')].map(x).join(',')
+          const bot = document.querySelector('button.member').parentElement
+          return tracks.every(
+            (track) =>
+              x(track.querySelector('.needle')) === x(bot.querySelector('.needle')) &&
+              ticks(track) === ticks(bot)
+          )
+        })
+        assert.ok(aligned)
+      }
+    }
+    await page.locator('[data-folder-toggle="__ungrouped__"]').click()
+    await page.locator('.folder-track .rail').last().hover()
+    assert.ok(await page.isVisible('#probe time'))
+    assert.ok(
+      await page.evaluate(() => {
+        const bottom = (s) => document.querySelector(s).getBoundingClientRect().bottom
+        return Math.abs(bottom('#probe') - bottom('#chart .track:last-child')) < 1
+      })
+    )
+    await page.click('#groupByFolder')
+    assert.equal(await savedGrouping(), false)
+    assert.deepEqual(await sections(), [])
+    assert.deepEqual(await ids(), [local.id, member.id, outside.id, remote.id])
+    await change({ ...defaults, folder: 'second' })
+    assert.deepEqual(await ids(), [member.id, remote.id])
+    await change(defaults)
+    await page.evaluate(() => {
+      localStorage.setItem('panel.groupByFolder', 'true')
+      window.mock.notify({ key: 'panel.groupByFolder' })
+    })
+    assert.deepEqual(await sections(), ['second', 'first', '__ungrouped__'])
+    await refreshSnapshot(pack({ ...data, folders: [] }))
+    await expectHidden()
+    assert.equal(await rows.count(), data.bots.length)
+    await page.evaluate(() => localStorage.removeItem('panel.groupByFolder'))
+    await reload()
+    await check(defaults)
+    console.log(
+      'PASS folder scope, empty pills, search, badges, grouping, collapse, persistence, sync and layout'
+    )
+  }
+  await checkFolders()
   const interrupted = '同步中断，显示上次记录'
   const oversized = pack({ ...pending, padding: '大'.repeat(700_000) })
   assert.ok(oversized.length < 10_000)
@@ -331,6 +540,7 @@ try {
   }
   for (const invalid of [
     pack(book) + ' '.repeat(3_000_001),
+    pack({ ...book, folders: {} }),
     pack({ ...book, groups: null }),
     pack({ ...book, sessions: {} }),
     pack({ ...book, warnings: false })
@@ -454,7 +664,7 @@ try {
     await page.click('#updates')
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.0')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.1')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
@@ -471,12 +681,12 @@ try {
       step: gitStep
     })
     await checkProgress(68, gitStep, '已用 1 秒')
-    await push({ stage: 'available', message: '发现新版本 v1.6.1', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.6.2', notes: '通过 Orca 更新' })
     await checkHidden()
     await resumeRelease()
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.6.1', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.6.2', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.6.1')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.6.2')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     await checkLayout(false)
@@ -513,13 +723,13 @@ try {
     }
     assert.ok(await page.isDisabled('#getRelease'))
     await page.clock.runFor(1000)
-    await push({ stage: 'updated', current: '1.6.1', message: '已更新至 v1.6.1，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.6.2', message: '已更新至 v1.6.2，等待面板重新加载' })
     await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1 分 01 秒', true)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.6.1')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.1')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.6.1，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.6.2')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.2')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.6.2，等待面板重新加载')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 1 分 01 秒', 'completion freezes elapsed time')
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
@@ -529,7 +739,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.6.1' })
+      await queue({ stage, message, notes, current: '1.6.2' })
       await page.click('#getRelease')
       await checkHidden()
       assert.equal(await page.innerText('#updateMessage'), message)
@@ -562,7 +772,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.6.0', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.6.1', 'ignore pushes while closed')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 0 秒', 'closed dialog must stop the elapsed timer')
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
@@ -628,7 +838,7 @@ try {
             assert.ok(host.width <= 100, 'host expanded to ' + host.width + 'px at ' + width + 'px')
           }
           if (width === 820) {
-            const centers = await page.locator('#filters > label, #reset').evaluateAll((controls) =>
+            const centers = await page.locator('#filters > label:visible, #reset').evaluateAll((controls) =>
               controls.map((control) => {
                 const { top, height } = control.getBoundingClientRect()
                 return top + height / 2

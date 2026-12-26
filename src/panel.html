@@ -15,12 +15,13 @@
   </div>
   <div id="filters" hidden>
    <label class="search"><i data-i="search"></i><input id="search" type="search" data-placeholder="search" data-aria-label="search"></label>
+   <label id="folderFilter" hidden><span data-t="folder"></span><select id="folder"><option value="" data-t="all"></option></select></label>
    <label><span data-t="group"></span><select id="group"><option value="" data-t="all"></option></select></label>
    <label><span data-t="host"></span><select id="host"><option value="" data-t="all"></option></select></label>
    <label><span data-t="state"></span><select id="state"><option value="all" data-t="all"></option><option value="working" data-t="working"></option><option value="idle" data-t="idle"></option><option value="unknown" data-t="unknown"></option></select></label>
    <label><span data-t="sort"></span><select id="sort"><option value="state" data-t="sortState"></option><option value="today" data-t="todayTime"></option><option value="start" data-t="latestStart"></option><option value="name" data-t="botName"></option></select></label>
    <button id="reset" data-t="reset"></button>
-   <div class="switches"><span class="switch-label" data-t="display"></span><button id="toggleNeeds" role="switch" aria-checked="true" hidden data-title="showNeeds"><i aria-hidden="true"></i><span data-t="needs"></span></button><button id="toggleDepth" role="switch" aria-checked="true" data-title="depthHint"><i aria-hidden="true"></i><span data-t="depth"></span></button><button id="merge" role="switch" aria-checked="true" data-title="mergeHint"><i aria-hidden="true"></i><span data-t="merge"></span></button></div>
+   <div class="switches"><span class="switch-label" data-t="display"></span><button id="toggleNeeds" role="switch" aria-checked="true" hidden data-title="showNeeds"><i aria-hidden="true"></i><span data-t="needs"></span></button><button id="toggleDepth" role="switch" aria-checked="true" data-title="depthHint"><i aria-hidden="true"></i><span data-t="depth"></span></button><button id="merge" role="switch" aria-checked="true" data-title="mergeHint"><i aria-hidden="true"></i><span data-t="merge"></span></button><button id="groupByFolder" role="switch" aria-checked="false" hidden data-title="groupByFolderHint"><i aria-hidden="true"></i><span data-t="groupByFolder"></span></button></div>
   </div>
  </header>
  <div id="notice" role="status"></div>
@@ -33,7 +34,7 @@
   <div id="empty" hidden></div>
   <footer>
    <span id="count"></span><span class="history-hint" data-t="historyHint"></span><span class="explain" data-t="confirmedOnly"></span>
-   <span class="footer-meta"><span id="version" class="mono" data-title="version">v1.6.0</span><button id="updates" aria-haspopup="dialog" data-title="updatesHint" data-t="check"></button></span>
+   <span class="footer-meta"><span id="version" class="mono" data-title="version">v1.6.1</span><button id="updates" aria-haspopup="dialog" data-title="updatesHint" data-t="check"></button></span>
   </footer>
  </section>
 </main>

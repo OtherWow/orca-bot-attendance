@@ -8,8 +8,10 @@ import { childEnv, orcaDataDir, orcaPaths } from './entry.ts'
 import {
   RETENTION,
   UNREAD_WINDOW,
+  isFolderColor,
   validTime,
   type Bot,
+  type BotFolder,
   type Group,
   type Point,
   type Sample,
@@ -224,6 +226,7 @@ export type Page = {
 }
 export type Inputs = {
   directory?: DirectoryEntry[] | null
+  folders?: BotFolder[] | null
   roster: Roster[] | null
   members: Member[] | null
   turns: LocalTurn[] | null
@@ -301,11 +304,13 @@ export function applyDirectory(bots: Bot[], names: Page['hostNames'], entries?: 
     const entry = byKey.get(local ? bot.id : pair(server!, bot.name))
     if (!local && (entry === null || counts.get(pair(bot.host, bot.name)) !== 1)) {
       // A previously unique match may have become ambiguous since the last refresh.
+      delete bot.botId
       delete bot.specialty
       delete bot.paused
       continue
     }
     if (!entry) continue
+    if (!local) bot.botId = entry.id
     if (entry.specialty !== undefined) bot.specialty = entry.specialty
     if (entry.paused !== undefined && (!local || bot.paused === undefined)) bot.paused = entry.paused
     if (!bot.agent && entry.agent) bot.agent = entry.agent
@@ -583,6 +588,71 @@ export async function readSidebarHost(baseRoot = root): Promise<string | null> {
       "SELECT payload->>'$.botsVisibleHostIds' ids FROM profile_state_documents WHERE domain='ui'"
     )
     return rows.length ? sidebarHost(rows[0].ids) : null
+  } catch {
+    return null
+  }
+}
+function normalizeFolderKey(value: unknown): string | null {
+  if (typeof value !== 'string' || value.length > 256 || /[\x00-\x1f\x7f-\x9f]/.test(value)) return null
+  const slash = value.indexOf('/')
+  if (slash < 1 || slash === value.length - 1) return null
+  let host = value.slice(0, slash)
+  if (/^[0-9a-f-]{36}$/i.test(host)) host = 'runtime:' + host
+  if (host !== 'local' && !/^runtime:[^/\s]+$/.test(host)) return null
+  const normalized = host + value.slice(slash)
+  return normalized.length <= 256 ? normalized : null
+}
+// SQL NULL clears the list. Invalid metadata leaves the last good observation intact.
+export function parseBotFolders(raw: unknown): BotFolder[] | null {
+  if (raw === null) return []
+  if (typeof raw === 'string') {
+    try {
+      raw = JSON.parse(raw)
+    } catch {
+      return null
+    }
+  }
+  const list = asObj(raw)?.folders
+  if (!Array.isArray(list)) return null
+  const folders: BotFolder[] = []
+  const seen = new Set<string>()
+  let remaining = 2000
+  for (const item of list) {
+    if (folders.length >= 100) break
+    const f = asObj(item)
+    if (!f) continue
+    const id = cleanText(f.id)
+    const name = cleanText(f.name).replace(/\s+/g, ' ').slice(0, 100).trimEnd()
+    if (!id || id.length > 256 || seen.has(id) || !name) continue
+    seen.add(id)
+    const keys = new Set<string>()
+    if (Array.isArray(f.keys)) {
+      for (const value of f.keys) {
+        if (!remaining) break
+        const key = normalizeFolderKey(value)
+        if (!key || keys.has(key)) continue
+        keys.add(key)
+        remaining--
+      }
+    }
+    folders.push({
+      id,
+      name,
+      ...(isFolderColor(f.color) ? { color: f.color } : {}),
+      ...(typeof f.folded === 'boolean' ? { folded: f.folded } : {}),
+      keys: [...keys]
+    })
+  }
+  return folders
+}
+export async function readBotFolders(baseRoot = root): Promise<BotFolder[] | null> {
+  try {
+    const dbPath = join(baseRoot, await profileStatePath(baseRoot))
+    const rows = await querySqlite<{ folders: string | null }>(
+      dbPath,
+      "SELECT payload->>'$.botSidebarFolders' folders FROM profile_state_documents WHERE domain='ui'"
+    )
+    return rows.length ? parseBotFolders(rows[0].folders) : []
   } catch {
     return null
   }
@@ -1244,9 +1314,10 @@ export function localReader() {
     full = 0
   let names: Roster[] | null = null,
     members: Member[] | null = null
-  return async (force = false): Promise<Inputs> => {
+  return async (force = false, profileChanged = false): Promise<Inputs> => {
     const now = Date.now()
     const refresh = force || !names || !members || now - lastNames >= 60_000 || now < lastNames
+    const folders = refresh || profileChanged ? optional(readBotFolders()) : undefined
     if (refresh) {
       ;[names, members] = await Promise.all([optional(roster()), optional(groups())])
       lastNames = now
@@ -1267,6 +1338,7 @@ export function localReader() {
     return {
       roster: names,
       members,
+      folders: await folders,
       turns: history,
       page: null,
       needsYou,
@@ -1280,9 +1352,10 @@ export function localReader() {
 export async function collect(): Promise<Inputs> {
   const now = Date.now()
   const list = optional(roster())
-  const [bots, members, history, snapshot, needsYou, groupOwnerTurns, sessionAcks] = await Promise.all([
+  const [bots, members, folders, history, snapshot, needsYou, groupOwnerTurns, sessionAcks] = await Promise.all([
     list,
     optional(groups()),
+    optional(readBotFolders()),
     list.then((b) => (b ? optional(turns(b)) : null)),
     optional(page()),
     optional(readNeedsYou(root, now)),
@@ -1292,6 +1365,7 @@ export async function collect(): Promise<Inputs> {
   return {
     roster: bots,
     members,
+    folders,
     turns: history,
     page: snapshot,
     needsYou,
@@ -1478,6 +1552,7 @@ export function assemble(input: Inputs, now: number): Sample {
   return {
     bots,
     groups,
+    ...(Array.isArray(input.folders) ? { folders: input.folders } : {}),
     signals,
     liveOnly,
     turns: history,

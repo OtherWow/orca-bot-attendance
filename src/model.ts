@@ -10,6 +10,7 @@ export const RETENTION = 30 * 86400_000
 export const UNREAD_WINDOW = 7 * 86400_000
 export type Bot = {
   id: string
+  botId?: string
   host: string
   name: string
   workspace: string
@@ -19,6 +20,13 @@ export type Bot = {
   effort?: string
   paused?: boolean
   specialty?: string
+}
+export type BotFolder = {
+  id: string
+  name: string
+  color?: string
+  folded?: boolean
+  keys: string[]
 }
 export type Group = {
   id: string
@@ -77,6 +85,7 @@ export type Turn = Identity & { start: number; end: number; result: string }
 export type Sample = {
   bots: Bot[]
   groups: Group[]
+  folders?: BotFolder[]
   liveOnly?: Identity[]
   signals: Signal[]
   turns: Turn[]
@@ -98,6 +107,7 @@ export type Book = {
   remoteWarnings?: string[]
   bots: Bot[]
   groups: Group[]
+  folders?: BotFolder[]
   sessions: Session[]
   history: Span[]
   pauses?: Span[]
@@ -115,6 +125,38 @@ export const empty = (): Book => ({
   at: 0,
   warnings: []
 })
+export const isFolderColor = (value: unknown): value is string =>
+  typeof value === 'string' && /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(value)
+export function botFolderKey(bot: Pick<Bot, 'id' | 'host' | 'botId'>): string {
+  return bot.host !== 'local' && bot.botId ? bot.host + '/' + bot.botId : bot.id
+}
+export function folderMemberIds(book: Pick<Book, 'bots' | 'groups'>, folder: BotFolder): Set<string> {
+  const keys = new Set(folder.keys)
+  const members = new Set<string>()
+  for (const group of book.groups) {
+    if (keys.has(group.id)) for (const id of group.members) members.add(id)
+  }
+  const ids = new Set<string>()
+  for (const bot of book.bots)
+    if (keys.has(bot.id) || keys.has(botFolderKey(bot)) || members.has(bot.id)) ids.add(bot.id)
+  return ids
+}
+type FolderBook = Pick<Book, 'bots' | 'groups' | 'folders'>
+export function botFoldersFor(book: FolderBook, bot: Bot): BotFolder[] {
+  if (!book.folders?.length) return []
+  const key = botFolderKey(bot)
+  const groups = new Set(book.groups.filter((g) => g.members.includes(bot.id)).map((g) => g.id))
+  const direct: BotFolder[] = []
+  const indirect: BotFolder[] = []
+  for (const folder of book.folders) {
+    if (folder.keys.includes(bot.id) || folder.keys.includes(key)) direct.push(folder)
+    else if (groups.size && folder.keys.some((id) => groups.has(id))) indirect.push(folder)
+  }
+  return [...direct, ...indirect]
+}
+export function primaryFolderId(book: FolderBook, bot: Bot): string {
+  return botFoldersFor(book, bot)[0]?.id ?? ''
+}
 export const same = (a: Identity, b: Identity) => a.bot === b.bot && a.sid === b.sid
 export const isWait = (s: string) => s === 'waiting' || s === 'blocked'
 export const validTime = (n: number, now: number) => Number.isSafeInteger(n) && n > 0 && n <= now
@@ -207,6 +249,7 @@ function reconcile(book: Book, t: Turn, now: number) {
 
 export function apply(book: Book, data: Sample, now: number) {
   if (now < book.at) return
+  if (Array.isArray(data.folders)) book.folders = data.folders
   const missing = book.bots.filter((b) => !data.bots.some((n) => n.id === b.id))
   const keep = (host: string) => !data.complete || !data.bots.some((b) => b.host === host)
   book.bots = [

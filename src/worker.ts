@@ -54,6 +54,7 @@ function panelFilters(raw: JsonValue) {
   const f = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   return {
     search: typeof f.search === 'string' ? f.search.slice(0, 200) : '',
+    folder: typeof f.folder === 'string' ? f.folder : '',
     group: typeof f.group === 'string' ? f.group : '',
     host: typeof f.host === 'string' ? f.host : '',
     state: typeof f.state === 'string' && ['working', 'idle', 'unknown'].includes(f.state) ? f.state : 'all',
@@ -81,6 +82,7 @@ export function restore(value: unknown): Book {
     throw new Error('format')
   delete b.liveOnly
   delete b.unreadHistory
+  if (b.folders !== undefined && !Array.isArray(b.folders)) delete b.folders
   // Keep a recent observation only when the very first fresh sample proves
   // the same state and stateStartedAt. Otherwise fail closed on restart.
   for (const s of b.sessions)
@@ -136,7 +138,7 @@ export function peerDelay(failures: number, active: boolean, recentOpen: boolean
 }
 export function start(
   orca: OrcaWorkerApi,
-  read: (force?: boolean) => Promise<Inputs>,
+  read: (force?: boolean, profileChanged?: boolean) => Promise<Inputs>,
   clock: () => number,
   period: number,
   peerRead?: () => Promise<Inputs['page']>,
@@ -185,8 +187,9 @@ export function start(
       book.sessions
         .filter((s) => s.state !== 'done')
         .map((s) => [s.sid, s.at, s.state, s.lost, s.gaps?.length, s.retries]),
-      book.bots.map((b) => [b.id, b.name, b.ok, b.model, b.effort, b.paused, b.specialty]),
+      book.bots.map((b) => [b.id, b.botId, b.name, b.ok, b.model, b.effort, b.paused, b.specialty]),
       book.groups,
+      book.folders,
       book.hostNames,
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid]),
@@ -320,13 +323,16 @@ export function start(
     })
   }
   let rerun = false
+  let profileDirty = false
   function refresh(force = false): Promise<void> {
     if (stopped) return Promise.resolve()
     if (refreshing) {
       rerun ||= force
       return refreshing
     }
-    refreshing = read(force)
+    const profileChanged = profileDirty
+    profileDirty = false
+    refreshing = read(force, profileChanged)
       .then((data) =>
         run(async () => {
           if (stopped) return
@@ -359,9 +365,10 @@ export function start(
       })
       .finally(() => {
         refreshing = undefined
-        if (rerun) {
+        if (rerun || profileDirty) {
+          const force = rerun
           rerun = false
-          return refresh(true)
+          return refresh(force)
         }
       })
     return refreshing
@@ -558,7 +565,12 @@ export function start(
     sidebarTimer = setTimeout(() => {
       sidebarTimer = undefined
       void ready.then(() => syncSidebarHost())
-      if (peerRead && book.unreadReplies?.length) dirty()
+      // Sidebar changes include folders even when there are no unread replies.
+      // Keep incremental turn reads and the normal directory refresh cadence.
+      void ready.then(() => {
+        profileDirty = true
+        return refresh()
+      })
     }, 150)
   }
   let checkTimer: ReturnType<typeof setTimeout> | undefined

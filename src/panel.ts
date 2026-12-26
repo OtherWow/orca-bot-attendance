@@ -3,19 +3,25 @@ import type { PluginPanelEvents } from 'orca'
 import {
   activeNeeds,
   activity,
+  botFoldersFor,
   describe,
   empty,
+  folderMemberIds,
   hostName,
   ignoredActiveNeeds,
+  isFolderColor,
   isNeedActive,
   LOCAL_TTL,
   midnightBJ,
   needDuration,
+  primaryFolderId,
   scopedNeeds,
   scopedUnreadReplies,
   total,
   UNREAD_WINDOW,
   type Book,
+  type Bot,
+  type BotFolder,
   type NeedFilter,
   type NeedRecord,
   type Row,
@@ -57,12 +63,17 @@ const esc = (s: string) =>
     .replaceAll("'", '&#39;')
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T
 const search = $<HTMLInputElement>('search'),
+  folder = $<HTMLSelectElement>('folder'),
   group = $<HTMLSelectElement>('group'),
   host = $<HTMLSelectElement>('host'),
   sort = $<HTMLSelectElement>('sort')
 const drawer = document.querySelector('dialog')!
 const upgrade = $<HTMLDialogElement>('upgrade')
 const filterStates = new Set(['all', 'working', 'idle', 'unknown'])
+const ungrouped = '__ungrouped__'
+// parseBotFolders trims IDs, so a leading space cannot collide with another real folder.
+const folderKey = (id: string) => (id === ungrouped ? ' ' + id : id)
+const collapsedFolders = new Set<string>()
 let ui = createI18n(orca.locale)
 const t: typeof ui.t = (key, values) => ui.t(key, values)
 const clock = (ms: number) => ui.clock(ms)
@@ -343,9 +354,17 @@ function event(s: Span) {
     ${s.retries ? '<small>' + ui.count('retry', 'retries', s.retries) + '</small>' : ''}
     ${s.result === 'lost' ? '<small>' + t('lastAt', { time: when(s.until) }) + '</small>' : ''}</div>`
 }
+function folderDot(color?: string) {
+  return isFolderColor(color)
+    ? `<i aria-hidden="true" class="folder-dot" style="--folder-color:${color}"></i>`
+    : ''
+}
 function detail(r: Row) {
   const g = group.value
   const memberships = book.groups.filter((x) => x.members.includes(r.bot.id))
+  const folderTags = botFoldersFor(book, r.bot)
+    .map((f) => `<span class="tag folder-tag" title="${esc(f.name)}">${folderDot(f.color)}${esc(f.name)}</span>`)
+    .join('')
   const focus = g ? esc(t('inGroup', { group: source(g) })) : t('allSources')
   const notes = r.waiting
     .map(
@@ -372,6 +391,7 @@ function detail(r: Row) {
   const html = `
     <div class="summary">${identity(r)}${status(r)}${jumpBtn}</div>
     <div class="caps"><small>${t('groups')}</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? t('noGroups') : t('membersMissing')) + '</small>'}</div>
+    ${folderTags ? `<div class="caps"><small>${t('folders')}</small>${folderTags}</div>` : ''}
     <div class="stats"><div><small>${t('todayTime')}</small><time>${duration(r.today)}</time></div><div><small>${t('working')}</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
     <p class="sub">${focus} · ${t('overlap')}</p>${notes}${outside}
     ${r.unclocked.length ? `<p class="warn">${t('activeUntimed')}</p>` : ''}
@@ -381,16 +401,17 @@ function detail(r: Row) {
     ${remaining > 0 ? '<button id="more">' + t('more', { records: recordsText(remaining) }) + '</button>' : ''}`
   updateActions($('detail'), html)
 }
-type FilterPreference = { search: string; group: string; host: string; state: string; sort: string }
+type FilterPreference = { search: string; folder: string; group: string; host: string; state: string; sort: string }
 const filterPreference = 'panel.filters'
 function defaultFilters(): FilterPreference {
-  return { search: '', group: '', host: '', state: 'all', sort: 'state' }
+  return { search: '', folder: '', group: '', host: '', state: 'all', sort: 'state' }
 }
 function normalizeFilters(raw: unknown): FilterPreference {
   const next = defaultFilters()
   if (!raw || typeof raw !== 'object' || Object.getPrototypeOf(raw) !== Object.prototype) return next
   const value = raw as Record<string, unknown>
   if (typeof value.search === 'string') next.search = value.search.slice(0, 200)
+  if (typeof value.folder === 'string') next.folder = value.folder
   if (typeof value.group === 'string') next.group = value.group
   if (typeof value.host === 'string') next.host = value.host
   if (typeof value.state === 'string' && filterStates.has(value.state)) next.state = value.state
@@ -401,6 +422,7 @@ function normalizeFilters(raw: unknown): FilterPreference {
 function sameFilters(a: FilterPreference, b: FilterPreference) {
   return (
     a.search === b.search &&
+    a.folder === b.folder &&
     a.group === b.group &&
     a.host === b.host &&
     a.state === b.state &&
@@ -455,11 +477,39 @@ function options(el: HTMLSelectElement, list: [string, string][], value = el.val
     el.innerHTML = html
     el.dataset.items = html
   }
-  // A saved host or group may be absent until the peer snapshot arrives.
+  // A saved choice may be absent until the profile or peer snapshot arrives.
   const next = items.some(([v]) => v === value) ? value : ''
   if (el.value !== next) el.value = next
   el.title = el.selectedOptions[0]?.text || ''
   el.parentElement!.classList.toggle('selected', !!el.value)
+}
+function folderScope(bots: Bot[]) {
+  const folders = book.folders ?? []
+  $('folderFilter').hidden = toggleFolders.hidden = !folders.length
+  const choices: [string, string][] = []
+  let ids: Set<string> | undefined
+  let label = ''
+  for (const f of folders) {
+    const key = folderKey(f.id)
+    const members = folderMemberIds({ bots, groups: book.groups }, f)
+    choices.push([key, f.name + ' · ' + botsText(members.size)])
+    if (filters.folder === key) {
+      ids = members
+      label = f.name
+    }
+  }
+  if (folders.length) {
+    const rest = bots.filter((b) => !primaryFolderId(book, b))
+    if (rest.length) {
+      choices.push([ungrouped, t('ungrouped') + ' · ' + botsText(rest.length)])
+      if (filters.folder === ungrouped) {
+        ids = new Set(rest.map((b) => b.id))
+        label = t('ungrouped')
+      }
+    }
+  }
+  options(folder, choices, filters.folder)
+  return { ids, label }
 }
 function render() {
   const action = visibleAction()
@@ -487,21 +537,26 @@ function renderPanel() {
     filters.group
   )
   const scope = book.groups.find((g) => g.id === group.value)
-  const list = book.bots.filter(
-    (b) => (!host.value || b.host === host.value) && (!scope || scope.members.includes(b.id))
+  const hostBots = book.bots.filter((b) => !host.value || b.host === host.value)
+  const { ids, label: activeFolderLabel } = folderScope(hostBots)
+  const list = hostBots.filter(
+    (b) => (!ids || ids.has(b.id)) && (!scope || scope.members.includes(b.id))
   )
   const q = search.value.toLowerCase().trim()
   const items = list
-    .filter((b) =>
-      [
-        b.name,
-        b.agent,
-        displayHost(b.host),
-        ...book.groups.filter((g) => g.members.includes(b.id)).map((g) => g.name)
-      ]
-        .join(' ')
-        .toLowerCase()
-        .includes(q)
+    .filter(
+      (b) =>
+        !q ||
+        [
+          b.name,
+          b.agent,
+          displayHost(b.host),
+          ...book.groups.filter((g) => g.members.includes(b.id)).map((g) => g.name),
+          ...botFoldersFor(book, b).map((f) => f.name)
+        ]
+          .join(' ')
+          .toLowerCase()
+          .includes(q)
     )
     .map((b) => describe(book, b, group.value, now))
   const order = ['working', 'waiting', 'idle', 'unknown']
@@ -517,7 +572,9 @@ function renderPanel() {
   })
   // Do not move a member under a pointer, pinned tip, keyboard focus, or
   // a manually panned viewport when another Bot changes state mid-refresh.
-  const scopeKey = JSON.stringify([range, q, group.value, host.value, state.value, sort.value])
+  const scopeKey = JSON.stringify([
+    range, q, folder.value, group.value, host.value, state.value, sort.value, groupByFolder
+  ])
   const browsing =
     chart.matches(':hover') ||
     chart.contains(document.activeElement) ||
@@ -536,7 +593,7 @@ function renderPanel() {
   currentScopeFilter = {
     host: origin || undefined,
     group: group.value || undefined,
-    botIds: q ? new Set(items.map((r) => r.bot.id)) : undefined
+    botIds: q || folder.value ? new Set(items.map((r) => r.bot.id)) : undefined
   }
   currentScopedNeeds = scopedNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentActiveNeeds = activeNeeds(book, ignoredNeeds, now, currentScopeFilter)
@@ -584,11 +641,13 @@ function renderPanel() {
     failed,
     partial: !!(scope && !scope.complete)
   })
-  const selectedFilter = !!(q || scope || host.value || state.value !== 'all' || sort.value !== 'state')
+  const selectedFilter = !!(
+    q || folder.value || scope || host.value || state.value !== 'all' || sort.value !== 'state'
+  )
   $('filter').classList.toggle('selected', selectedFilter)
   $('clearFilters').hidden = !selectedFilter
   $('heading').textContent = t('heading', {
-    scope: scope?.name || (host.value ? displayHost(host.value) : t('allBots'))
+    scope: scope?.name || activeFolderLabel || (host.value ? displayHost(host.value) : t('allBots'))
   })
   $('heading').title = $('heading').textContent || ''
   $('day').textContent = ui.date(now)
@@ -649,7 +708,7 @@ function renderPanel() {
     if (incomplete && scope)
       $('empty').append(
         makeButton(t('allOnHost'), () => {
-          updateFilters({ ...filters, host: scope.host, group: '', search: '', state: 'all' })
+          updateFilters({ ...filters, host: scope.host, folder: '', group: '', search: '', state: 'all' })
         })
       )
   }
@@ -739,6 +798,7 @@ merge.onclick = () => {
 }
 const showNeedsPreference = 'panel.showNeedsYou'
 const showDepthPreference = 'panel.showConcurrencyDepth'
+const groupByFolderPreference = 'panel.groupByFolder'
 const popoverWidthPreference = 'panel.popoverWidth'
 const ignoredNeedsPreference = 'panel.ignoredNeedsYou'
 const dismissedRepliesPreference = 'panel.dismissedReplies'
@@ -747,6 +807,7 @@ const MIN_POPOVER_WIDTH = 300
 const MAX_POPOVER_WIDTH = 760
 let showNeedsYou = true
 let showConcurrencyDepth = true
+let groupByFolder = false
 let popoverWidth = DEFAULT_POPOVER_WIDTH
 let resizingPopover = false
 let stopPopoverResize: ((commit: boolean) => void) | null = null
@@ -754,16 +815,19 @@ let ignoredNeeds = new Set<string>()
 let dismissedReplies: Record<string, number> = {}
 let showNeedsRevision = 0,
   showDepthRevision = 0,
+  groupByFolderRevision = 0,
   popoverWidthRevision = 0,
   ignoredRevision = 0,
   dismissedRevision = 0
 let showNeedsWrites = Promise.resolve(),
   showDepthWrites = Promise.resolve(),
+  groupByFolderWrites = Promise.resolve(),
   popoverWidthWrites = Promise.resolve(),
   ignoredWrites = Promise.resolve(),
   dismissedWrites = Promise.resolve()
 const toggleNeeds = $('toggleNeeds')
 const toggleDepth = $('toggleDepth')
+const toggleFolders = $('groupByFolder')
 function normalizePopoverWidth(raw: unknown): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_POPOVER_WIDTH
   return Math.round(Math.max(MIN_POPOVER_WIDTH, Math.min(MAX_POPOVER_WIDTH, raw)))
@@ -794,6 +858,24 @@ function applyShowDepth(value: boolean) {
   showConcurrencyDepth = value
   toggleDepth.setAttribute('aria-checked', String(value))
   chart.classList.toggle('flat-depth', !value)
+}
+function applyGroupByFolder(value: boolean) {
+  groupByFolder = value
+  toggleFolders.setAttribute('aria-checked', String(value))
+  dismiss()
+  render()
+}
+toggleFolders.onclick = () => {
+  const next = !groupByFolder
+  groupByFolderRevision++
+  applyGroupByFolder(next)
+  if (!orca.storage) return
+  groupByFolderWrites = groupByFolderWrites
+    .then(() => orca.storage.set(groupByFolderPreference, next))
+    .catch(() => {
+      groupByFolderRevision++
+      toast('prefsFailed')
+    })
 }
 toggleNeeds.onclick = () => {
   const next = !showNeedsYou
@@ -1564,6 +1646,36 @@ viewport.addEventListener('scroll', () => {
   view.focus = (viewport.scrollLeft + view.visible / 2) / view.width
   view.applied = viewport.scrollLeft
 })
+type FolderSection = Pick<BotFolder, 'id' | 'name' | 'color'> & { rows: Row[] }
+function timelineTracks(rows: Row[]): (Row | FolderSection)[] {
+  if (!groupByFolder || !book.folders?.length || folder.value) return rows
+  const sections = new Map<string, FolderSection>()
+  for (const { id, name, color } of book.folders)
+    sections.set(id, { id: folderKey(id), name, color, rows: [] })
+  sections.set('', { id: ungrouped, name: t('ungrouped'), rows: [] })
+  for (const row of rows) sections.get(primaryFolderId(book, row.bot))!.rows.push(row)
+  const tracks: (Row | FolderSection)[] = []
+  for (const section of sections.values()) {
+    if (!section.rows.length) continue
+    tracks.push(section)
+    if (!collapsedFolders.has(section.id)) tracks.push(...section.rows)
+  }
+  return tracks
+}
+function folderTrack({ id, name, color, rows }: FolderSection, rail: string) {
+  const active = rows.filter((r) => r.active.length).length
+  const count = active ? ' · ' + t('activeShort', { count: active }) : ''
+  const label = esc(name + ' · ' + botsText(rows.length) + count)
+  return (
+    '<div class="track folder-track" data-kind="folder"><div class="member folder-member">' +
+    `<button type="button" class="folder-row-btn" data-folder-toggle="${esc(id)}" aria-expanded="${!collapsedFolders.has(id)}" aria-label="${label}" title="${label}">` +
+    icon('down') +
+    folderDot(color) +
+    `<span>${esc(name)}</span>` +
+    `<b class="folder-count mono${active ? ' active' : ''}">${ui.number(active || rows.length)}</b></button></div>` +
+    `<div class="rail">${rail}</div></div>`
+  )
+}
 function draw(rows: Row[]) {
   const vw = viewport.clientWidth
   const member = vw < 450 ? Math.max(78, Math.min(108, Math.round(vw * 0.29))) : vw < 850 ? 126 : 155
@@ -1629,13 +1741,14 @@ function draw(rows: Row[]) {
     localScope &&
     (needSegments.length > 0 || currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
   // A fixed track per member, independent of task count, concurrency and zoom.
+  const tracks = timelineTracks(rows)
   const available =
     innerHeight - viewport.getBoundingClientRect().top - document.querySelector('footer')!.offsetHeight - 62
   const height = Math.max(
     25,
     Math.min(
       vw < 450 ? 31 : vw < 850 ? 34 : 36,
-      Math.floor(available / Math.max(1, rows.length + (showNeedsTrack ? 1 : 0)))
+      Math.floor(available / Math.max(1, tracks.length + (showNeedsTrack ? 1 : 0)))
     )
   )
   const center = (height - barHeight) / 2
@@ -1681,8 +1794,9 @@ function draw(rows: Row[]) {
       `<div class="member ny-member"><button type="button" id="nyRowBtn" class="ny-row-btn${activeCount ? ' has-active' : ''}" aria-label="${esc(rowLabel)}"><b class="ny-dot"></b><span>${t('needs')}</span>${badge}</button></div>` +
       `<div class="rail">${grid}${nyBars}${nyTargets}${current}</div></div>`
   }
-  const body = rows
+  const body = tracks
     .map((r) => {
+      if ('rows' in r) return folderTrack(r, grid + current)
       const { items, targets, depths, gridOrigin } = layout(
         r,
         period,
@@ -1866,10 +1980,14 @@ function draw(rows: Row[]) {
       )
     })
     .join('')
-  const focus = document.activeElement as HTMLElement | null
-  const activeKey = chart.contains(focus)
-    ? focus?.dataset.key || focus?.dataset.bot || focus?.dataset.nyKey
-    : ''
+  function focusKey({ dataset }: HTMLElement) {
+    if (dataset.key) return 'k:' + dataset.key
+    if (dataset.bot) return 'b:' + dataset.bot
+    if (dataset.nyKey) return 'n:' + dataset.nyKey
+    return dataset.folderToggle ? 'f:' + dataset.folderToggle : ''
+  }
+  const focus = document.activeElement
+  const activeKey = focus instanceof HTMLElement && chart.contains(focus) ? focusKey(focus) : ''
   // Preserve hit targets and keyboard focus across second-by-second updates.
   const next = document.createElement('template')
   next.innerHTML = header + needsTrack + body
@@ -1884,6 +2002,7 @@ function draw(rows: Row[]) {
         old.getAttribute('data-kind') !== node.getAttribute('data-kind') ||
         old.getAttribute('data-key') !== node.getAttribute('data-key') ||
         old.getAttribute('data-ny-key') !== node.getAttribute('data-ny-key') ||
+        old.getAttribute('data-folder-toggle') !== node.getAttribute('data-folder-toggle') ||
         old.getAttribute('data-bot') !== node.getAttribute('data-bot')
       )
         old.replaceWith(node)
@@ -1904,7 +2023,7 @@ function draw(rows: Row[]) {
   updateProbe()
   if (activeKey && !chart.contains(document.activeElement))
     Array.from(chart.querySelectorAll('button'))
-      .find((b) => (b.dataset.key || b.dataset.bot || b.dataset.nyKey) === activeKey)
+      .find((b) => focusKey(b) === activeKey)
       ?.focus({ preventScroll: true })
   if (hotMember) showMemberCard(hotMember, !languageChanged)
   else if (hot) {
@@ -2179,6 +2298,13 @@ document.addEventListener('keydown', (e) => {
 viewport.addEventListener('scroll', dismiss)
 document.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => (el.innerHTML = icon(el.dataset.i!)))
 function showMember(e: MouseEvent) {
+  const id = (e.target as Element).closest<HTMLButtonElement>('[data-folder-toggle]')?.dataset.folderToggle
+  if (id) {
+    if (!collapsedFolders.delete(id)) collapsedFolders.add(id)
+    dismiss()
+    draw(visibleRows)
+    return
+  }
   const ny = needSegment(e)
   if (ny) {
     if (pinned && interactiveMode === 'needs-seg' && activeNeedSegKey === ny.dataset.nyKey) dismiss()
@@ -2402,7 +2528,7 @@ function openFilters(open: boolean) {
   $('filters').hidden = !open
   $('filter').setAttribute('aria-expanded', String(open))
 }
-$('filter').onclick = () => openFilters($('filters').hidden)
+$('filter').onclick = () => openFilters(Boolean($('filters').hidden))
 for (const button of ranges) {
   button.onclick = () => {
     rangeRevision++
@@ -2500,6 +2626,7 @@ host.onchange = () => {
     !filters.group || book.groups.some((g) => g.id === filters.group && (!nextHost || g.host === nextHost))
   updateFilters({ ...filters, host: nextHost, group: keepGroup ? filters.group : '' })
 }
+folder.onchange = () => updateFilters({ ...filters, folder: folder.value })
 group.onchange = () => {
   const nextGroup = group.value
   const scope = book.groups.find((g) => g.id === nextGroup)
@@ -2561,6 +2688,7 @@ async function unpack(value: unknown): Promise<Book> {
     !data ||
     typeof data !== 'object' ||
     data.v !== 1 ||
+    (data.folders !== undefined && !Array.isArray(data.folders)) ||
     ![data.bots, data.groups, data.history, data.sessions, data.warnings].every(Array.isArray)
   )
     throw Error('invalid snapshot')
@@ -2675,6 +2803,16 @@ async function readShowDepth() {
     if (current === showDepthRevision && showConcurrencyDepth !== enabled) applyShowDepth(enabled)
   } catch {
     /* Keep current depth preference if storage is unavailable. */
+  }
+}
+async function readGroupByFolder() {
+  const current = ++groupByFolderRevision
+  try {
+    await groupByFolderWrites
+    const enabled = (await orca.storage.get(groupByFolderPreference)) === true
+    if (current === groupByFolderRevision && groupByFolder !== enabled) applyGroupByFolder(enabled)
+  } catch {
+    /* Keep the current grouping if storage is unavailable. */
   }
 }
 async function readIgnoredNeeds() {
@@ -2809,6 +2947,7 @@ if (orca.storage) {
   void readFilters()
   void readShowNeeds()
   void readShowDepth()
+  void readGroupByFolder()
   void readPopoverWidth()
   void readIgnoredNeeds()
   void readDismissedReplies()
@@ -2818,6 +2957,7 @@ if (orca.storage) {
     if (key === filterPreference) void readFilters()
     if (key === showNeedsPreference) void readShowNeeds()
     if (key === showDepthPreference) void readShowDepth()
+    if (key === groupByFolderPreference) void readGroupByFolder()
     if (key === popoverWidthPreference) void readPopoverWidth()
     if (key === ignoredNeedsPreference) void readIgnoredNeeds()
     if (key === dismissedRepliesPreference) void readDismissedReplies()
@@ -2842,6 +2982,7 @@ document.addEventListener('visibilitychange', () => {
     void readFilters()
     void readShowNeeds()
     void readShowDepth()
+    void readGroupByFolder()
     void readPopoverWidth()
     void readIgnoredNeeds()
     void readDismissedReplies()

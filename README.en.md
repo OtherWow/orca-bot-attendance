@@ -6,7 +6,7 @@ See when bots worked, what they are doing and how much time they have logged tod
 
 ## Interface language
 
-Starting with **v1.6.0**, both the right sidebar and standalone view read Orca’s UI language from `orca.locale`. No separate language selection or download is needed. Simplified Chinese, Traditional Chinese and English use the same data. Explicit `zh-Hans` and `zh-Hant` scripts take precedence over regions. Without a script, Taiwan, Hong Kong and Macao use Traditional Chinese. Other Chinese tags, including `zh`, `zh-CN` and `zh-SG`, use Simplified Chinese. Case variants, underscores and older Chinese tags with an extended language subtag such as `zh-cmn-Hant-TW` are supported. Missing or unsupported locales and missing translations fall back to English. Dates, numbers, duration units and prompts follow the UI language. The timeline always uses Beijing time (UTC+8) and a 24-hour clock. Totals use `HH:MM:SS`. Bot and group names, conversation names, item titles and role descriptions keep their original text.
+Both the right sidebar and standalone view read Orca’s UI language from `orca.locale`. No separate language selection or download is needed. Simplified Chinese, Traditional Chinese and English use the same data. Explicit `zh-Hans` and `zh-Hant` scripts take precedence over regions. Without a script, Taiwan, Hong Kong and Macao use Traditional Chinese. Other Chinese tags, including `zh`, `zh-CN` and `zh-SG`, use Simplified Chinese. Case variants, underscores and older Chinese tags with an extended language subtag such as `zh-cmn-Hant-TW` are supported. Missing or unsupported locales and missing translations fall back to English. Dates, numbers, duration units and prompts follow the UI language. The timeline always uses Beijing time (UTC+8) and a 24-hour clock. Totals use `HH:MM:SS`. Bot, folder and group names, conversation names, item titles and role descriptions keep their original text.
 
 Orca 1.4.320 supplies the language during the frame’s initial handshake and has no separate language-change event. The panel checks once a second while visible, on theme updates and when shown again. When the host updates the value, the panel switches in place and retains filters, zoom and open details. If you still see the old language, close and reopen the affected sidebar panel or standalone view. Saved preferences return on reopen. Temporary zoom and hover cards may reset.
 
@@ -54,9 +54,15 @@ Click **Dashboard** in the status bar for a standalone view, or open **Bot 工�
 
 Each bot counts once even with multiple tasks. Work from 09:00–09:30 and 09:20–09:40 totals 40 minutes. Time waiting for confirmation or input, unverified intervals and gaps bridged by merged bars are excluded.
 
+### Bot folders
+
+In **v1.6.1**, **Customize → Folder** lists the folders from Orca’s Bots sidebar (Orca 1.4.315+). Counts follow the selected host. A folder includes bots added directly and members of groups in that folder. Paired bots need a unique directory match. Search by folder name or open a bot’s details to see all its folders. The folder controls stay hidden until you create a folder in Orca.
+
+With **Folder** set to **All**, turn on **Group by folder** to see collapsible sections in sidebar order. Each bot appears once, in the first folder that contains it directly or, failing that, through a group. **Ungrouped** appears last. Sections start expanded, and collapsing them leaves the Orca sidebar unchanged. The folder filter and grouping preference sync across dashboard views.
+
 ## Status bar counts
 
-The status bar follows the saved host selection. Search, group and status filters affect only the panel. With **All** selected and local bots present, the status bar skips offline paired hosts that have gone unverified for over ten minutes without recent activity. Hover to see how many were skipped. They return when reconnected. Selecting an offline host alone still shows **Unverified**.
+The status bar follows the saved host selection. Search, folder, group and status filters affect only the panel. With **All** selected and local bots present, the status bar skips offline paired hosts that have gone unverified for over ten minutes without recent activity. Hover to see how many were skipped. They return when reconnected. Selecting an offline host alone still shows **Unverified**.
 
 “≥” is a confirmed lower bound on the active count. Paired hosts are checked using snapshots. Short tasks that start and finish between samples can be missed.
 

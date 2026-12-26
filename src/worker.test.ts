@@ -3,23 +3,37 @@ import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
   activeNeeds,
   apply,
+  botFolderKey,
+  botFoldersFor,
   describe,
   empty,
+  folderMemberIds,
   GAP,
   HOUR,
   ignoredActiveNeeds,
   midnightBJ,
   needDuration,
   observe,
+  primaryFolderId,
   scopedNeeds,
   scopedUnreadReplies,
   total,
   type Book,
+  type BotFolder,
   type NeedRecord,
   type Signal,
   type Span
 } from './model.ts'
-import { assemble, buildNeedIntervals, parseSessionAcks, type Inputs, sessionFromPane, sidebarHost } from './source.ts'
+import {
+  applyDirectory,
+  assemble,
+  buildNeedIntervals,
+  parseBotFolders,
+  parseSessionAcks,
+  type Inputs,
+  sessionFromPane,
+  sidebarHost
+} from './source.ts'
 import { computeUnreadReplies } from './native.ts'
 import { layoutNeeds } from './timeline.ts'
 import { restore, start, fromEvent } from './worker.ts'
@@ -1266,8 +1280,8 @@ test('sidebar host distinguishes all hosts from an unreadable selection', () => 
     assert.equal(sidebarHost(raw), null)
 })
 
-const defaults = { search: '', group: '', host: '', state: 'all', sort: 'state' }
-const scoped = { search: 'dev', group: a.group, host: '', state: 'working', sort: 'name' }
+const defaults = { search: '', folder: '', group: '', host: '', state: 'all', sort: 'state' }
+const scoped = { search: 'dev', folder: 'first', group: a.group, host: '', state: 'working', sort: 'name' }
 async function sidebarWorker(sidebar: () => Promise<string | null>, host = mockHost()) {
   let stop: () => Promise<void>
   let save!: (filters: typeof defaults) => Promise<void>
@@ -1571,6 +1585,161 @@ async function withProfile(
   }
 }
 
+test('sidebar folders distinguish SQL NULL from invalid data and project only safe fields', () => {
+  assert.deepEqual(parseBotFolders(null), [])
+  assert.deepEqual(parseBotFolders('{"folders":[]}'), [])
+  for (const bad of [undefined, '{', 'null', 1, [], {}, { folders: {} }])
+    assert.equal(parseBotFolders(bad), null)
+  const result = parseBotFolders(
+    JSON.stringify({
+      folders: [
+        null,
+        { id: '', name: 'Missing' },
+        { id: 'a', name: '  ' },
+        { id: 'x'.repeat(257), name: 'Long' },
+        {
+          id: 'a',
+          name: '  Test \n  Folder  ',
+          color: '#3b82F6',
+          folded: true,
+          icon: { name: 'Folder' },
+          keys: [
+            a.bot,
+            a.bot,
+            a.group,
+            solo + '/p',
+            remoteHost + '/p',
+            'runtime:env%3A1/path/b',
+            'remote/b',
+            'runtime:/p',
+            'runtime:bad host/p',
+            '/p',
+            'local/',
+            'local',
+            'local/a\u0000b',
+            'local/a\n',
+            'local/' + 'x'.repeat(251),
+            '',
+            7,
+            null
+          ]
+        },
+        { id: 'a', name: 'Duplicate', keys: ['local/other'] },
+        { id: 'b', name: 'Blank', color: 'red;background:url(test)', folded: 'true', keys: 'local/b' },
+        { id: 'c', name: 'x'.repeat(110), color: '#AbC', folded: false }
+      ]
+    })
+  )
+  assert.deepEqual(result, [
+    {
+      id: 'a',
+      name: 'Test Folder',
+      color: '#3b82F6',
+      folded: true,
+      keys: [a.bot, a.group, remoteHost + '/p', 'runtime:env%3A1/path/b']
+    },
+    { id: 'b', name: 'Blank', keys: [] },
+    { id: 'c', name: 'x'.repeat(100), color: '#AbC', folded: false, keys: [] }
+  ])
+})
+
+test('folder limits count distinct keys per folder against a shared budget', () => {
+  const keys = Array.from({ length: 1200 }, (_, i) => 'local/' + i)
+  const folders = Array.from({ length: 105 }, (_, i) => ({
+    id: String(i),
+    name: 'Folder',
+    keys: [keys[0], ...keys]
+  }))
+  const parsed = parseBotFolders({ folders })!
+  assert.equal(parsed.length, 100)
+  assert.deepEqual(parsed[0].keys, keys)
+  assert.deepEqual(parsed[1].keys, keys.slice(0, 800))
+  assert.ok(parsed.slice(2).every((f) => !f.keys.length))
+})
+
+test('folders read only the active UI document and preserve failed reads', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const folders = [{ id: 'work', name: 'Work', keys: [a.bot] }]
+    put.run('other', JSON.stringify({ botSidebarFolders: { folders } }))
+    assert.deepEqual(await source.readBotFolders(), [])
+    put.run('ui', '{}')
+    assert.deepEqual(await source.readBotFolders(), [])
+    put.run('ui', JSON.stringify({ botSidebarFolders: { folders } }))
+    assert.deepEqual(await source.readBotFolders(), folders)
+    const read = source.localReader()
+    assert.deepEqual((await read(true)).folders, folders)
+    put.run('ui', JSON.stringify({ botSidebarFolders: { folders: [] } }))
+    assert.deepEqual((await read(false, true)).folders, [])
+    put.run('ui', JSON.stringify({ botSidebarFolders: { folders: false } }))
+    assert.equal(await source.readBotFolders(), null)
+    put.run('ui', '{')
+    assert.equal(await source.readBotFolders(), null)
+  })
+})
+
+test('folder changes survive turn failures, absent samples and restore, while empty lists clear them', async () => {
+  const book = empty()
+  const folders = [{ id: 'work', name: 'Work', keys: [a.group] }]
+  apply(book, assemble({ ...input(), folders }, t), t)
+  assert.deepEqual(book.folders, folders)
+  apply(book, assemble({ ...input(), folders: null }, t + 1), t + 1)
+  assert.deepEqual(book.folders, folders)
+  apply(book, assemble({ ...input(), folders: [] }, t + 2), t + 2)
+  assert.deepEqual(book.folders, [])
+  syncLocal(book, { ...input(), folders, turns: null }, t + 3)
+  assert.deepEqual(book.folders, folders)
+  syncLocal(book, { ...input(), folders: null }, t + 4)
+  assert.deepEqual(book.folders, folders)
+  syncLocal(book, { ...input(), folders: [] }, t + 5)
+  assert.deepEqual(book.folders, [])
+  const { deflateRawSync } = await import('node:zlib')
+  const encoded = deflateRawSync(JSON.stringify({ ...book, folders: {} })).toString('base64')
+  assert.equal(restore(encoded).folders, undefined)
+})
+
+test('folder-only changes immediately publish and persist even within a single heartbeat', async () => {
+  const host = mockHost()
+  let folders: BotFolder[] = []
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({ ...input(), folders }),
+          () => t,
+          0
+        )
+      },
+      deactivate: () => stop()
+    },
+    { host }
+  )
+  try {
+    await worker.request('attendance.read')
+    const one = { id: 'one', name: 'First', keys: [a.bot] }
+    const two = { id: 'two', name: 'Second', keys: [a.group] }
+    for (const next of [
+      [one, two],
+      [two, one],
+      [two, { ...one, name: 'New' }],
+      [two, { ...one, name: 'New', keys: [] }],
+      []
+    ]) {
+      const before = worker.posts.length
+      folders = next
+      assert.deepEqual((await worker.request('attendance.refresh')).folders, next)
+      assert.equal(worker.posts.length, before + 1)
+      assert.deepEqual(restore(host.data().storage['attendance.v1']).folders, next)
+      await worker.request('attendance.refresh')
+      assert.equal(worker.posts.length, before + 1)
+    }
+  } finally {
+    await worker.deactivate()
+  }
+})
+
 test('sidebar reads only committed UI selections from an isolated SQLite WAL', async () => {
   await withProfile(async (db, file, { source }) => {
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
@@ -1601,10 +1770,21 @@ for (const mode of ['DELETE', 'WAL']) {
       const mounted = await mountWorker(
         {
           default(orca) {
-            stop = worker.start(orca, async () => input(), () => t, 30_000, undefined, undefined, () => {
-              reads++
-              return source.readSidebarHost()
-            })
+            stop = worker.start(
+              orca,
+              async (force, profileChanged) => ({
+                ...input(),
+                folders: force || profileChanged ? await source.readBotFolders() : undefined
+              }),
+              () => t,
+              30_000,
+              undefined,
+              undefined,
+              () => {
+                reads++
+                return source.readSidebarHost()
+              }
+            )
           },
           deactivate: () => stop()
         },
@@ -1615,11 +1795,23 @@ for (const mode of ['DELETE', 'WAL']) {
         await mounted.request('attendance.read')
         assert.deepEqual(filters(), { ...defaults, host: 'local' })
         const before = await stat(file)
-        put.run(JSON.stringify({ botsVisibleHostIds: [remoteHost] }))
+        const original = [{ id: 'first', name: 'Original', keys: [a.bot] }]
+        put.run(JSON.stringify({ botsVisibleHostIds: [remoteHost], botSidebarFolders: { folders: original } }))
         const deadline = Date.now() + 6000
-        while (host.data().storage['panel.sidebarHost'] !== remoteHost && Date.now() < deadline) await delay(50)
-        await mounted.request('attendance.read')
+        while (Date.now() < deadline) {
+          const snapshot = await mounted.request('attendance.read')
+          if (host.data().storage['panel.sidebarHost'] === remoteHost && snapshot.folders?.length) break
+          await delay(50)
+        }
+        assert.deepEqual((await mounted.request('attendance.read')).folders, original)
         assert.deepEqual(filters(), { ...defaults, host: remoteHost })
+        // Folder-only writes must trigger a read even with no unread replies or host change.
+        const folders = [{ id: 'first', name: 'First', keys: [a.bot] }]
+        put.run(JSON.stringify({ botsVisibleHostIds: [remoteHost], botSidebarFolders: { folders } }))
+        const until = Date.now() + 6000
+        while ((await mounted.request('attendance.read')).folders?.[0]?.name !== 'First' && Date.now() < until)
+          await delay(50)
+        assert.deepEqual((await mounted.request('attendance.read')).folders, folders)
         if (mode === 'WAL') assert.equal((await stat(file)).mtimeMs, before.mtimeMs)
       } finally {
         await mounted.deactivate()
@@ -3152,6 +3344,48 @@ test('local profiles use exact local ids and survive partial reads without maski
   assert.equal(book.bots[0].effort, 'low')
 })
 
+test('folder membership expands groups but prioritizes direct matches in sidebar order', () => {
+  const book = run()
+  const [first, second] = book.bots
+  const other = { ...second, id: 'local/other' }
+  book.bots.push(other)
+  assert.equal(primaryFolderId(book, first), '')
+  const group = { id: 'group', name: 'Group', keys: [a.group] }
+  const both = { id: 'both', name: 'Both', keys: [a.bot, a.group] }
+  const direct = { id: 'direct', name: 'Direct', keys: [a.bot] }
+  book.folders = [group, both, direct]
+  assert.equal(botFolderKey({ ...first, botId: 'ignored' }), a.bot)
+  assert.deepEqual([...folderMemberIds(book, group)], [first.id, second.id])
+  assert.deepEqual([...folderMemberIds(book, both)], [first.id, second.id])
+  assert.deepEqual([...folderMemberIds(book, direct)], [first.id])
+  assert.deepEqual(botFoldersFor(book, first), [both, direct, group])
+  assert.deepEqual(botFoldersFor(book, second), [group, both])
+  assert.deepEqual(botFoldersFor(book, other), [])
+  assert.equal(primaryFolderId(book, first), 'both')
+  assert.equal(primaryFolderId(book, second), 'group')
+  assert.equal(primaryFolderId(book, other), '')
+})
+
+test('paired folder keys resolve directory ids only for unique remote matches', () => {
+  const sample = assemble({ ...input(), page: peerPage() }, t)
+  const peer = sample.bots.find((b) => b.host === remoteHost)!
+  const names = { [remoteHost]: 'Lab' }
+  const folder = { id: 'paired', name: 'Paired', keys: [remoteHost + '/p'] }
+  sample.folders = [folder]
+  assert.equal(botFolderKey(peer), peer.id)
+  assert.equal(primaryFolderId(sample, peer), '')
+  applyDirectory(sample.bots, names, profiles)
+  assert.equal(peer.botId, 'p')
+  assert.equal(botFolderKey(peer), remoteHost + '/p')
+  assert.deepEqual([...folderMemberIds(sample, folder)], [peer.id])
+  assert.deepEqual([...folderMemberIds(sample, { ...folder, keys: [peer.id] })], [peer.id])
+  assert.equal(primaryFolderId(sample, peer), folder.id)
+  assert.deepEqual(botFoldersFor(sample, peer), [folder])
+  applyDirectory(sample.bots, names, [...profiles, { ...profiles[2], id: 'duplicate' }])
+  assert.equal(peer.botId, undefined)
+  assert.equal(primaryFolderId(sample, peer), '')
+})
+
 test('paired profiles require unique directory and workspace names on the exact server', () => {
   const page = peerPage()
   const unnamed = assemble({ ...input(), page, directory: profiles }, t)
@@ -3168,16 +3402,18 @@ test('paired profiles require unique directory and workspace names on the exact 
   Object.assign(book.bots[0], { model: 'cached', effort: 'medium' })
   syncPeers(book, peerPage(), t + 1)
   const bot = book.bots[0]
+  assert.equal(bot.botId, 'p')
   assert.deepEqual([bot.specialty, bot.model, bot.effort, bot.paused], ['Writer', 'cached', 'medium', true])
   syncPeers(book, page, t + 2, t + 2, [...profiles, { ...profiles[2], id: 'duplicate' }])
   assert.equal(book.bots[0].specialty, undefined)
+  assert.equal(book.bots[0].botId, undefined)
   assert.equal(book.bots[0].paused, undefined)
   syncPeers(book, page, t + 3, t + 3, profiles)
   assert.equal(book.bots[0].specialty, 'Writer')
   page.rows.push({ ...page.rows[0], id: 'folder:second' })
   syncPeers(book, page, t + 4, t + 4, profiles)
   assert.equal(book.bots.length, 2)
-  assert.ok(book.bots.every((b) => b.specialty === undefined && b.paused === undefined))
+  assert.ok(book.bots.every((b) => b.specialty === undefined && b.paused === undefined && !b.botId))
 })
 
 test('directory reads never delay a local settlement and profile-only changes notify the panel', async () => {
@@ -3488,7 +3724,7 @@ test('the release manifest matches Marketplace searches by name with or without 
 
 test('the fallback version, footer and update dialog agree before the worker responds', () => {
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.6.0')
+  assert.equal(VERSION, '1.6.1')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion"'))
   assert.equal(updater().request('status').current, VERSION)
@@ -3966,14 +4202,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.6.1']) {
+    for (const after of [VERSION, '1.6.2']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.6.1')
+      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.6.2')
       assert.match(zh.format(result.notes), after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -4023,13 +4259,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.6.1' })
+  const partial = releaseFixture({ after: '1.6.2' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.6.1')
+  assert.equal(result.current, '1.6.2')
   assert.equal(result.version, '1.7.0')
-  assert.equal(zh.format(result.message), '已更新至 v1.6.1')
+  assert.equal(zh.format(result.message), '已更新至 v1.6.2')
   assert.match(zh.format(result.notes), /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
