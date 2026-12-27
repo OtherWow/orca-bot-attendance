@@ -15,7 +15,24 @@ const commands = [
 ]
 const contributors = ['OtherWow', 'nlzx01']
 const overviewPR = 'https://github.com/OtherWow/orca-bot-attendance/pull/5'
-const publicLinks = new Set([overviewPR])
+const reopenPR = 'https://github.com/OtherWow/orca-bot-attendance/pull/4'
+const publicLinks = new Set([overviewPR, reopenPR])
+const overviewLink = `[#5](${overviewPR})`
+const reopenLink = `[#4](${reopenPR})`
+const creditsByLanguage = [
+  {
+    OtherWow: '作者与维护者',
+    nlzx01: `三栏总览（${overviewLink}）· 跳转时重开本机历史会话（${reopenLink}）`
+  },
+  {
+    OtherWow: '作者與維護者',
+    nlzx01: `三欄總覽（${overviewLink}）· 前往本機歷史對話時重新開啟分頁（${reopenLink}）`
+  },
+  {
+    OtherWow: 'Author and maintainer',
+    nlzx01: `Three-column overview (${overviewLink}) · Reopening past local chats with Go to (${reopenLink})`
+  }
+]
 for (const account of contributors) {
   publicLinks.add('https://github.com/' + account)
   publicLinks.add('https://github.com/' + account + '.png?size=64')
@@ -97,17 +114,35 @@ for (const [i, file] of files.entries()) {
   assert.equal(anchors(doc).length, anchors(read(files[0])).length)
   assert.equal(doc.match(/^- \*\*/gm).length, 10)
   for (const item of [...expected, ...behavior[i]]) assert.ok(doc.includes(item), file + ' missing ' + item)
-  const credits = doc.split('## Contributors\n')[1].split('\n')
+  const sections = doc.split('## Contributors\n')
+  assert.equal(sections.length, 2, file + ' must have one Contributors section')
+  const credits = sections[1].split('\n')
+  const hrefs = links(doc)
   for (const account of contributors) {
     const home = 'https://github.com/' + account
-    const entries = credits.filter((line) => line.includes('](' + home + ')'))
+    const entries = credits.filter(
+      (line) => line.includes('](' + home + ')') || line.includes('[' + account + ']')
+    )
     assert.equal(entries.length, 1, file + ' must credit ' + account + ' once')
     const profile = `[![${account}](${home}.png?size=64)](${home}) [${account}](${home})`
-    assert.ok(entries[0].includes(profile), file + ' invalid profile for ' + account)
-    if (account === 'nlzx01') assert.ok(entries[0].includes('[#5](' + overviewPR + ')'))
+    assert.equal(
+      entries[0],
+      profile + ' · ' + creditsByLanguage[i][account],
+      file + ' invalid credit for ' + account
+    )
+    // Both the avatar and the account name link to the contributor's profile.
+    assert.equal(hrefs.filter((href) => href === home).length, 2, file + ' invalid profile links for ' + account)
+    assert.equal(
+      hrefs.filter((href) => href === home + '.png?size=64').length,
+      1,
+      file + ' must have one avatar for ' + account
+    )
+  }
+  for (const pr of [overviewPR, reopenPR]) {
+    assert.equal(hrefs.filter((href) => href === pr).length, 1, file + ' must link to ' + pr + ' once')
   }
   assert.deepEqual(destinations(doc), destinations(read(files[0])))
-  for (const href of links(doc)) {
+  for (const href of hrefs) {
     if (href.startsWith('https://')) {
       assert.ok(publicLinks.has(href), file + ' unexpected link ' + href)
       continue
