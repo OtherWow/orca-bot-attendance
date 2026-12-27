@@ -1510,6 +1510,7 @@ try {
       focused: document.activeElement === button,
       hit: button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
       gap: drawer.getBoundingClientRect().top + drawer.clientTop + drawer.clientHeight - r.bottom,
+      height: r.height,
       scroll: drawer.scrollTop,
       notice: status.offsetHeight
     }
@@ -1522,21 +1523,44 @@ try {
     const { gap } = await drawerEdge()
     if (gap < 0 || gap > 26) await page.setViewportSize({ width: 390, height: 606 - Math.round(gap) })
     for (let i = 0; i < 9; i++) await page.keyboard.press('Tab')
-    const before = await drawerEdge()
-    assert.ok(before.focused && before.hit && before.scroll === 0 && before.gap >= 0, JSON.stringify(before))
-    const count = await page.evaluate(() => window.mock.jumpCalls.length)
-    await jumpResult(fallback)
-    await page.keyboard.press('Enter')
-    await page.locator('#drawerStatus:not(:empty)').waitFor()
-    const during = await drawerEdge()
-    assert.ok(during.focused && during.hit && during.gap >= 0 && during.gap < 1, locale + ' ' + JSON.stringify(during))
-    assert.equal(during.scroll, Math.ceil(during.notice - before.gap))
-    await jumpResult({ ok: true })
-    await page.keyboard.press('Enter')
+    const initial = await drawerEdge()
+    assert.ok(initial.focused && initial.hit && initial.scroll === 0 && initial.gap >= 0, JSON.stringify(initial))
+    // Shrink only after Tab. Test adjacent heights at the bottom edge and
+    // both sides of the actual keyboard hit boundary at the button's center.
+    const viewport = page.viewportSize()
+    const bottom = viewport.height - initial.gap
+    const clipped = Math.ceil(bottom) - 1
+    const hidden = Math.floor(bottom - initial.height / 2)
     const expected = { kind: 'chat', botId: local.id, chatId: edgeNeeds[4].chatId }
-    assert.deepEqual(await page.evaluate((n) => window.mock.jumpCalls.slice(n), count), [expected, expected])
-    const after = await drawerEdge()
-    assert.ok(!after.notice && after.focused && after.hit && after.gap >= 0, JSON.stringify(after))
+    for (const height of [viewport.height, clipped + 1, clipped, clipped - 1, hidden + 1]) {
+      await page.setViewportSize({ ...viewport, height })
+      for (const result of [fallback, { ok: false, reason: 'rate_limited' }]) {
+        await fifth.evaluate((button) => { button.closest('dialog').scrollTop = 0 })
+        const before = await drawerEdge()
+        assert.ok(before.focused && before.hit && before.scroll === 0, JSON.stringify(before))
+        if (height === clipped) assert.ok(before.gap < 0 && before.gap >= -1, JSON.stringify(before))
+        const count = await page.evaluate(() => window.mock.jumpCalls.length)
+        await jumpResult(result)
+        await page.keyboard.press('Enter')
+        await page.locator('#drawerStatus:not(:empty)').waitFor()
+        const during = await drawerEdge()
+        assert.ok(during.focused && during.hit && during.gap >= 0 && during.gap < 1, locale + ' ' + JSON.stringify(during))
+        assert.equal(during.scroll, Math.ceil(during.notice - before.gap))
+        await jumpResult({ ok: true })
+        await page.keyboard.press('Enter')
+        assert.deepEqual(await page.evaluate((n) => window.mock.jumpCalls.slice(n), count), [expected, expected])
+        const after = await drawerEdge()
+        assert.ok(!after.notice && after.focused && after.hit && after.gap >= 0, JSON.stringify(after))
+      }
+    }
+    const count = await page.evaluate(() => window.mock.jumpCalls.length)
+    await page.setViewportSize({ ...viewport, height: hidden })
+    await fifth.evaluate((button) => { button.closest('dialog').scrollTop = 0 })
+    const outside = await drawerEdge()
+    assert.ok(outside.focused && !outside.hit, JSON.stringify(outside))
+    await page.keyboard.press('Enter')
+    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), count)
+    await page.setViewportSize(viewport)
 
     // Move focus to the sixth jump and wheel away before the pending reply.
     await page.evaluate(() => window.mock.hold('jumpResult'))
@@ -1551,7 +1575,7 @@ try {
     assert.equal((await drawerEdge()).scroll, 0)
     assert.ok(await page.locator('#detail [data-need="edge-5"]:focus').count())
     await page.keyboard.press('Enter')
-    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), count + 3)
+    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), count + 1)
     await page.click('#close')
   }
   await jumpResult({ ok: true })

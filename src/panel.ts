@@ -3017,7 +3017,7 @@ function syncDrawerStatus(message?: string) {
   // or the user may have scrolled its button out of view.
   const button = message ? $('detail').querySelector('button:focus') : null
   const bottom = drawer.getBoundingClientRect().top + drawer.clientTop + drawer.clientHeight
-  const visible = button && button.getBoundingClientRect().bottom <= bottom && centerHit(button)
+  const visible = button && centerHit(button)
   if (message !== undefined) drawerStatus.textContent = message
   const padding = 45 + drawerStatus.offsetHeight + 'px'
   if (drawer.style.scrollPaddingTop === padding) return
