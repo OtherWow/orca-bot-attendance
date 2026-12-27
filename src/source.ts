@@ -676,15 +676,20 @@ export function projectReopenLocalBotChat(
     }
   }
   if (!botVerified && returnedBotName !== undefined) {
-    const matchesName = !!expected?.botName && returnedBotName === expected.botName
-    const matchesId = !!expected?.botId && returnedBotName.toLowerCase() === expected.botId.toLowerCase()
-    if (matchesName || matchesId) {
-      botVerified = true
-    } else if (expected?.botId) {
-      // Opened by UUID and response returned a display name without botId; verify against latest roster by UUID.
-      needsBotNameVerify = returnedBotName
+    if (expected?.botId) {
+      if (returnedBotName.toLowerCase() === expected.botId.toLowerCase()) {
+        botVerified = true
+      } else {
+        // Opened by UUID and response returned only a display name without botId;
+        // always verify against the latest roster by UUID rather than trusting a stale cached name.
+        needsBotNameVerify = returnedBotName
+      }
     } else if (expected?.botName) {
-      throw new Error('invalid metadata')
+      if (returnedBotName === expected.botName) {
+        botVerified = true
+      } else {
+        throw new Error('invalid metadata')
+      }
     }
   }
   if ((expected?.botId || expected?.botName) && !botVerified && !needsBotNameVerify) {

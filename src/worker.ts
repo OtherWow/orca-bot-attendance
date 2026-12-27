@@ -735,6 +735,9 @@ export function start(
     const isStale = () => stopped || entry.superseded
     const openWorkspace = async (workspaceId: string): Promise<JumpResult> => {
       if (isStale()) return { ok: false, reason: 'superseded' }
+      const access = checkWorkspaceWriteCapability()
+      if (access === 'permission') return { ok: false, reason: 'permission' }
+      if (access === 'unavailable') return { ok: false, reason: 'failed' }
       try {
         await orca.host.call('workspace.open', { workspaceId })
         if (isStale()) return { ok: false, reason: 'superseded' }
@@ -781,28 +784,29 @@ export function start(
             })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
             if (isStale()) return { ok: false, reason: 'superseded' }
             const agents = Array.isArray(listed?.agents) ? listed.agents : null
-            const match = agents?.find(
-              (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
+            const sameSession = (a: { sessionId?: string | null }) =>
+              typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === req.chatId!.toLowerCase()
+            const focusable = agents?.find(
+              (a) => sameSession(a) && typeof a.terminalId === 'string' && a.terminalId
             )
-            if (match?.terminalId) {
+            const online = !!agents?.some(sameSession)
+            if (focusable?.terminalId) {
               const res = (await orca.host.call('terminal.focus', {
-                terminalId: match.terminalId
+                terminalId: focusable.terminalId
               })) as { focused?: boolean }
               if (isStale()) return { ok: false, reason: 'superseded' }
               if (res?.focused === true) return { ok: true }
-              // Online tab matched but did not focus. Avoid forcing CLI reopen until a fresh list confirms it closed.
+              // Online tab matched but did not focus. Avoid forcing CLI reopen until a fresh list confirms the session is gone.
               if (reopenChat && isReopenableLocalBotChatId(req.chatId)) {
                 const recheck = (await orca.host.call('agents.list', {
                   workspaceId: target.workspace
                 })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
                 if (isStale()) return { ok: false, reason: 'superseded' }
                 const recheckAgents = Array.isArray(recheck?.agents) ? recheck.agents : null
-                const stillOpen = recheckAgents?.some(
-                  (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
-                )
-                if (recheckAgents && !stillOpen) confirmedClosed = true
+                const stillOnline = !!recheckAgents?.some(sameSession)
+                if (recheckAgents && !stillOnline) confirmedClosed = true
               }
-            } else if (agents) {
+            } else if (agents && !online) {
               confirmedClosed = true
             }
           } catch (err) {
