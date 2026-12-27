@@ -3012,11 +3012,23 @@ function revealAction() {
   const notice = drawerStatus.getBoundingClientRect()
   if (r.top < notice.bottom && r.bottom > notice.top) drawer.scrollTop -= notice.bottom - r.top + 4
 }
-function syncDrawerStatus() {
-  drawer.style.scrollPaddingTop = 45 + drawerStatus.offsetHeight + 'px'
-  revealAction()
+function syncDrawerStatus(message?: string) {
+  // Sample before inserting the notice. A pending jump may have lost focus,
+  // or the user may have scrolled its button out of view.
+  const button = message ? $('detail').querySelector('button:focus') : null
+  const bottom = drawer.getBoundingClientRect().top + drawer.clientTop + drawer.clientHeight
+  const visible = button && button.getBoundingClientRect().bottom <= bottom && centerHit(button)
+  if (message !== undefined) drawerStatus.textContent = message
+  const padding = 45 + drawerStatus.offsetHeight + 'px'
+  if (drawer.style.scrollPaddingTop === padding) return
+  drawer.style.scrollPaddingTop = padding
+  if (message === undefined) return revealAction()
+  if (!visible || button !== document.activeElement) return
+  const overflow = button.getBoundingClientRect().bottom - bottom
+  if (overflow > 0) drawer.scrollTop += Math.ceil(overflow)
+  else revealAction()
 }
-new ResizeObserver(syncDrawerStatus).observe(drawerStatus)
+new ResizeObserver(() => syncDrawerStatus()).observe(drawerStatus)
 drawer.addEventListener('focusin', revealAction)
 function clearToast() {
   if (!lastToast) return
@@ -3034,9 +3046,9 @@ function toast(key: Key, source?: 'jump') {
     if (lastToast?.timer === timer) clearToast()
   }, 3000)
   lastToast = { key, target, source, timer }
-  target.textContent = t(key)
+  if (target === drawerStatus) syncDrawerStatus(t(key))
+  else target.textContent = t(key)
   target.hidden = false
-  if (target === drawerStatus) syncDrawerStatus()
 }
 const MAX_SNAPSHOT_BYTES = 2_000_000
 async function unpack(value: unknown): Promise<Book> {

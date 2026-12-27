@@ -1495,6 +1495,69 @@ try {
   await colUnread.locator('[data-dismiss-all-replies]').waitFor()
   console.log('PASS latest jump owns its notice across overview columns, language changes and late replies')
 
+  // Tab from Close to the fifth Go to. Locator.press would scroll the button
+  // back into view and mask a jump notice pushing it below the drawer.
+  const edgeNeeds = Array.from({ length: 22 }, (_, i) => ({
+    ...withSignals.needsYou[1], uid: 'edge-' + i, number: i + 1, chatId: 'chat-' + i, title: 'Check ' + i
+  }))
+  await refreshSnapshot(pack({ ...withSignals, needsYou: edgeNeeds }))
+  const fifth = page.locator('#detail [data-need="edge-4"]')
+  const drawerEdge = () => fifth.evaluate((button) => {
+    const drawer = button.closest('dialog')
+    const r = button.getBoundingClientRect()
+    const status = document.getElementById('drawerStatus')
+    return {
+      focused: document.activeElement === button,
+      hit: button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+      gap: drawer.getBoundingClientRect().top + drawer.clientTop + drawer.clientHeight - r.bottom,
+      scroll: drawer.scrollTop,
+      notice: status.offsetHeight
+    }
+  })
+  for (const locale of ['en', 'zh-Hant', 'zh-Hans']) {
+    await page.setViewportSize({ width: 390, height: 600 })
+    await setLocale(locale)
+    await colNeeds.locator('[data-open-needs-drawer]').click()
+    // Allow for different system font metrics while keeping the same edge case.
+    const { gap } = await drawerEdge()
+    if (gap < 0 || gap > 26) await page.setViewportSize({ width: 390, height: 606 - Math.round(gap) })
+    for (let i = 0; i < 9; i++) await page.keyboard.press('Tab')
+    const before = await drawerEdge()
+    assert.ok(before.focused && before.hit && before.scroll === 0 && before.gap >= 0, JSON.stringify(before))
+    const count = await page.evaluate(() => window.mock.jumpCalls.length)
+    await jumpResult(fallback)
+    await page.keyboard.press('Enter')
+    await page.locator('#drawerStatus:not(:empty)').waitFor()
+    const during = await drawerEdge()
+    assert.ok(during.focused && during.hit && during.gap >= 0 && during.gap < 1, locale + ' ' + JSON.stringify(during))
+    assert.equal(during.scroll, Math.ceil(during.notice - before.gap))
+    await jumpResult({ ok: true })
+    await page.keyboard.press('Enter')
+    const expected = { kind: 'chat', botId: local.id, chatId: edgeNeeds[4].chatId }
+    assert.deepEqual(await page.evaluate((n) => window.mock.jumpCalls.slice(n), count), [expected, expected])
+    const after = await drawerEdge()
+    assert.ok(!after.notice && after.focused && after.hit && after.gap >= 0, JSON.stringify(after))
+
+    // Move focus to the sixth jump and wheel away before the pending reply.
+    await page.evaluate(() => window.mock.hold('jumpResult'))
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Tab')
+    await page.mouse.move(150, 300)
+    await page.mouse.wheel(0, -1000)
+    await page.waitForFunction(() => document.querySelector('dialog').scrollTop === 0)
+    await page.evaluate((result) => window.mock.resume(result), { ok: false, reason: 'rate_limited' })
+    await page.locator('#drawerStatus:not(:empty)').waitFor()
+    assert.equal((await drawerEdge()).scroll, 0)
+    assert.ok(await page.locator('#detail [data-need="edge-5"]:focus').count())
+    await page.keyboard.press('Enter')
+    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), count + 3)
+    await page.click('#close')
+  }
+  await jumpResult({ ok: true })
+  await page.setViewportSize({ width: 1080, height: 800 })
+  console.log('PASS drawer notices keep visible keyboard jumps reachable and respect manual scrolling in three languages')
+
   // Escaping check: HTML payloads in Bot name, remote host, group name, need title and unread title never inject DOM
   const xss = '<img src=x onerror=alert(1)> & "test"'
   const xssBook = {
