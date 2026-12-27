@@ -70,12 +70,13 @@ const browser = await chromium.launch({
   args: ['--disable-background-networking', '--disable-component-update']
 })
 try {
-  const page = await browser.newPage()
+  const context = await browser.newContext()
+  const page = await context.newPage()
   await page.clock.setFixedTime(new Date(now))
   page.setDefaultTimeout(3500)
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
-  await page.route('**/*', async (route) => {
+  await context.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
     if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'i18n.ts', 'locales.ts'].includes(f))
       return route.abort()
@@ -85,7 +86,7 @@ try {
       body: f.endsWith('.ts') ? stripTypeScriptTypes(text) : text
     })
   })
-  await page.addInitScript(
+  await context.addInitScript(
     ({ full, pending }) => {
       const mode = sessionStorage.getItem('mode')
       sessionStorage.removeItem('mode')
@@ -108,12 +109,15 @@ try {
         }
       }
       window.mock = mock
-      if (mode === 'read' || mode === 'snapshot' || mode === 'rangeRead') mock.hold(mode)
+      if (['read', 'snapshot', 'rangeRead', 'panel.showOverviewBoard', 'panel.showTimeline'].includes(mode))
+        mock.hold(mode)
       window.orca = {
-        locale: 'zh-Hans',
+        locale: sessionStorage.getItem('initialLocale') ?? 'zh-Hans',
+        document: location.search === '?editor' ? { onDidChange: (listener) => listener() } : undefined,
         storage: {
           async get(key) {
             const value = JSON.parse(localStorage.getItem(key))
+            if (mode === key) await mock[mode]
             if (key === 'panel.filters' && mock.read) await mock.read
             if (key === 'timeline.range' && mock.rangeRead) await mock.rangeRead
             return value
@@ -130,6 +134,7 @@ try {
           },
           onDidChange(listener) {
             mock.notify = listener
+            window.addEventListener('storage', ({ key }) => listener({ key }))
           }
         },
         plugin: {
@@ -160,6 +165,7 @@ try {
           }
         }
       }
+      sessionStorage.removeItem('initialLocale')
     },
     { full: pack(book), pending: pack(pending) }
   )
@@ -2555,6 +2561,100 @@ try {
     }
   }
   console.log('PASS first overview expansion keeps keyboard focus visible without scrolling on mouse clicks')
+
+  // A saved preference can arrive after Tab, either on startup or from the standalone view.
+  const sharedSnapshot = pack({
+    ...denseBook,
+    warnings: [],
+    localWarnings: [],
+    remoteWarnings: [],
+    needsYou: denseBook.needsYou.slice(0, 12),
+    unreadReplies: denseBook.unreadReplies.slice(0, 12)
+  })
+  await page.setViewportSize({ width: 390, height: 600 })
+  await page.mouse.move(1, 1)
+  async function preparePreference(locale, customize, timeline, delayed) {
+    const key = timeline ? 'panel.showTimeline' : 'panel.showOverviewBoard'
+    await page.evaluate(
+      ({ locale, timeline, delayed, key }) => {
+        localStorage.clear()
+        sessionStorage.setItem('initialLocale', locale)
+        if (timeline) localStorage.setItem('panel.showOverviewBoard', 'true')
+        if (delayed) localStorage.setItem(key, JSON.stringify(!timeline))
+      },
+      { locale, timeline, delayed, key }
+    )
+    await reload(delayed ? key : '')
+    await pushSnapshot(sharedSnapshot)
+    await page.waitForFunction(() => document.getElementById('unreadPill').textContent.endsWith(' 12'))
+    assert.equal(await page.getAttribute('html', 'lang'), locale)
+    if (customize) {
+      await tabTo('filter')
+      await page.keyboard.press('Enter')
+    }
+  }
+  for (const delayed of [true, false]) {
+    const editor = delayed ? null : await context.newPage()
+    if (editor) {
+      await editor.clock.setFixedTime(new Date(now))
+      await editor.setViewportSize({ width: 1260, height: 820 })
+      editor.on('pageerror', (e) => errors.push(e.message))
+    }
+    for (const locale of Object.keys(expectedToggleLabels)) {
+      for (const customize of [false, true]) {
+        for (const timeline of [false, true]) {
+          const scenario = [locale, 'customize=' + customize, delayed ? 'startup' : 'sync'].join(' ')
+          const id = timeline ? 'toggleTimelineBar' : 'toggleOverviewBar'
+          await preparePreference(locale, customize, timeline, delayed)
+          if (editor) {
+            await editor.goto('https://attendance.invalid/panel.html?editor')
+            await pushSnapshot(sharedSnapshot, ['unreadPill', '已答复待看 12'], editor)
+            await setLocale(locale, editor)
+          }
+          await tabTo(id)
+          await checkToggleFocus(id, timeline, scenario + ' before')
+          if (editor) await editor.click('#' + id)
+          else await resume()
+          await page.waitForSelector('#' + id + '[aria-expanded="' + !timeline + '"]')
+          await checkToggleFocus(id, !timeline, scenario)
+          assert.equal(await page.isVisible('#filters'), customize, scenario)
+          assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+          assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+        }
+      }
+    }
+    await editor?.close()
+  }
+  // A pending read must not chase pointer focus, a new focus target or a manual scroll.
+  for (const input of ['pointer', 'move', 'scroll']) {
+    const timeline = input === 'scroll'
+    const id = timeline ? 'toggleTimelineBar' : 'toggleOverviewBar'
+    await page.setViewportSize({ width: 390, height: timeline ? 500 : 600 })
+    await preparePreference('en', timeline, timeline, true)
+    if (input === 'pointer') {
+      await overviewToggle.hover()
+      await page.mouse.down()
+      await page.mouse.move(1, 1)
+      await page.mouse.up()
+      assert.ok(await overviewToggle.evaluate((b) => document.activeElement === b && !b.matches(':focus-visible')))
+    } else {
+      await tabTo(id)
+      await checkToggleFocus(id, timeline, input)
+    }
+    await page.evaluate(async (input) => {
+      if (input === 'move') requestAnimationFrame(() => document.getElementById('filter').focus())
+      if (input === 'scroll') {
+        window.scrollTo(0, 0)
+        if (document.activeElement.getBoundingClientRect().top < innerHeight) throw Error('Expected hidden toggle')
+      }
+      window.mock.resume()
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    }, input)
+    assert.equal(await page.getAttribute('#' + id, 'aria-expanded'), String(!timeline), input)
+    assert.equal(await page.evaluate(() => document.activeElement.id), input === 'move' ? 'filter' : id, input)
+    assert.deepEqual(await toggleScroll(), [0, 0], input)
+  }
+  console.log('PASS visible keyboard toggles survive delayed preferences and changes from the standalone view')
 
   // Parent-driven iframe layout can deliver intersection changes before the child's resize event.
   await page.context().setOffline(true)

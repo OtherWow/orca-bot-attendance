@@ -10,7 +10,7 @@ Turn on **Overview** under **Customize** to see **Active**, **Needs you** and **
 
 When you choose **Go to** and the full list of live sessions has no matching direct chat, the plugin can try to reopen the closed local tab if permissions allow. If it opens the bot’s home workspace instead, you’ll see a notice. Window navigation is local only. This release adds no permissions.
 
-Keyboard focus stays in view when you expand or collapse either section or resize the window. Navigation notices no longer cover the focused button in the details drawer. A successful jump clears the previous navigation notice.
+The panel scrolls as needed when you expand or collapse either section with the keyboard. After a resize or when preferences load or sync, a visible toggle may move out of view. If it still has keyboard focus, the panel tries to scroll it back into view. Navigation notices no longer cover the focused button in the details drawer. A successful jump clears the previous navigation notice.
 
 ## Interface language
 

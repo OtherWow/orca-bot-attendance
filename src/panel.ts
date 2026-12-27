@@ -1060,18 +1060,18 @@ function savePopoverWidth(value: number) {
       toast('widthFailed')
     })
 }
-function applyShowOverview(value: boolean) {
+function applyShowOverview(value: boolean, redraw = render) {
   showOverviewBoard = value
   toggleOverview.setAttribute('aria-checked', String(value))
   dismiss()
-  render()
+  redraw()
 }
-function applyShowTimeline(value: boolean) {
+function applyShowTimeline(value: boolean, redraw = render) {
   showTimeline = value
   toggleTimeline.setAttribute('aria-checked', String(value))
   if (!value) clearProbe()
   dismiss()
-  render()
+  redraw()
 }
 function setShowOverview(next: boolean) {
   showOverviewRevision++
@@ -1120,19 +1120,29 @@ const toggleVisibility = new IntersectionObserver((entries) => {
 }, { threshold: 1 })
 toggleVisibility.observe(overviewBar)
 toggleVisibility.observe(timelineBar)
+function toggleClipped(button: Element) {
+  const r = button.getBoundingClientRect()
+  const board = button.closest('#overviewBoard, #board')!.getBoundingClientRect()
+  return (
+    r.top < Math.max(0, board.top) ||
+    r.bottom > Math.min(innerHeight, board.bottom) ||
+    r.left < Math.max(0, board.left) ||
+    r.right > Math.min(innerWidth, board.right)
+  )
+}
+function renderStoredToggle() {
+  const button = document.activeElement
+  if (button !== overviewBar && button !== timelineBar) return render()
+  // Either heading can move. Compare the button itself, since aria-expanded
+  // may change, and sample before layout so a manual scroll is respected.
+  const visible = button.matches(':focus-visible') && !toggleClipped(button)
+  renderPanel()
+  if (visible && toggleClipped(button)) revealKeyboardToggle(button)
+}
 function revealKeyboardToggle(button: Element) {
   requestAnimationFrame(() => {
     if (document.activeElement !== button || !button.matches(':focus-visible')) return
-    const r = button.getBoundingClientRect()
-    const board = button.closest('#overviewBoard, #board')!.getBoundingClientRect()
-    if (
-      r.top < Math.max(0, board.top) ||
-      r.bottom > Math.min(innerHeight, board.bottom) ||
-      r.left < Math.max(0, board.left) ||
-      r.right > Math.min(innerWidth, board.right)
-    ) {
-      button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
-    }
+    if (toggleClipped(button)) button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   })
 }
 overviewBar.onclick = (e) => {
@@ -3178,7 +3188,8 @@ async function readShowOverview() {
   try {
     await showOverviewWrites
     const enabled = (await orca.storage.get(showOverviewPreference)) === true
-    if (current === showOverviewRevision && showOverviewBoard !== enabled) applyShowOverview(enabled)
+    if (current === showOverviewRevision && showOverviewBoard !== enabled)
+      applyShowOverview(enabled, renderStoredToggle)
   } catch {
     /* Keep current overview visibility if storage is unavailable. */
   }
@@ -3188,7 +3199,8 @@ async function readShowTimeline() {
   try {
     await showTimelineWrites
     const enabled = (await orca.storage.get(showTimelinePreference)) !== false
-    if (current === showTimelineRevision && showTimeline !== enabled) applyShowTimeline(enabled)
+    if (current === showTimelineRevision && showTimeline !== enabled)
+      applyShowTimeline(enabled, renderStoredToggle)
   } catch {
     /* Keep current timeline visibility if storage is unavailable. */
   }
