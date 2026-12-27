@@ -698,15 +698,78 @@ export function start(
   })
   type JumpReq = { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string }
   type JumpResult = { ok: boolean; reason?: string; fallback?: 'workspace' }
-  type ActiveJump = { key: string; promise: Promise<JumpResult>; superseded: boolean }
+  type JumpWaiter = {
+    signal?: AbortSignal
+    resolve: (res: JumpResult) => void
+    settled: boolean
+    cleanup?: () => void
+  }
+  type ActiveJump = {
+    key: string
+    req: JumpReq
+    waiters: JumpWaiter[]
+    superseded: boolean
+    reusableSuccess?: JumpResult
+  }
   type PendingJump = {
     key: string
     req: JumpReq
-    promise: Promise<JumpResult>
-    resolve: (res: JumpResult) => void
+    waiters: JumpWaiter[]
   }
+  const AGENTS_LIST_PAGE_LIMIT = 50
+  type AgentsListResponse = {
+    agents?: { sessionId?: string | null; terminalId?: string | null }[]
+    hasMore?: boolean
+    truncated?: boolean
+    partial?: boolean
+    totalCount?: number
+    total?: number
+  }
+  const isAgentsListTruncated = (
+    res: AgentsListResponse | null | undefined,
+    agents: readonly unknown[]
+  ) =>
+    agents.length >= AGENTS_LIST_PAGE_LIMIT ||
+    res?.hasMore === true ||
+    res?.truncated === true ||
+    res?.partial === true ||
+    (typeof res?.totalCount === 'number' && res.totalCount > agents.length) ||
+    (typeof res?.total === 'number' && res.total > agents.length)
   let activeJump: ActiveJump | null = null
   let pendingJump: PendingJump | null = null
+  const settleWaiter = (waiter: JumpWaiter, res: JumpResult) => {
+    if (waiter.settled) return
+    waiter.settled = true
+    waiter.cleanup?.()
+    waiter.resolve(res)
+  }
+  const settleAllWaiters = (waiters: readonly JumpWaiter[], res: JumpResult) => {
+    for (const waiter of waiters) settleWaiter(waiter, res)
+  }
+  const hasLiveWaiter = (waiters: readonly JumpWaiter[]) =>
+    waiters.some((w) => !w.settled && !w.signal?.aborted)
+  const createJumpWaiter = (
+    signal: AbortSignal | undefined,
+    onAbort?: () => void
+  ): { waiter: JumpWaiter; promise: Promise<JumpResult> } => {
+    let resolve!: (res: JumpResult) => void
+    const promise = new Promise<JumpResult>((r) => {
+      resolve = r
+    })
+    const waiter: JumpWaiter = { signal, resolve, settled: false }
+    if (signal) {
+      const handleAbort = () => {
+        if (waiter.settled) return
+        waiter.settled = true
+        waiter.cleanup?.()
+        waiter.resolve({ ok: false, reason: 'cancelled' })
+        onAbort?.()
+      }
+      signal.addEventListener('abort', handleAbort, { once: true })
+      waiter.cleanup = () => signal.removeEventListener('abort', handleAbort)
+    }
+    return { waiter, promise }
+  }
   const classifyHostError = (err: unknown): 'permission' | 'cancelled' | 'rate_limited' | null => {
     const raw = (err as { code?: unknown })?.code
     const code = typeof raw === 'string' ? raw.toLowerCase() : typeof raw === 'number' ? String(raw) : ''
@@ -732,33 +795,45 @@ export function start(
   }
   const validFolder = (ws?: string) => typeof ws === 'string' && /^folder:[a-f0-9-]{36}$/i.test(ws)
   const executeJump = async (req: JumpReq, entry: ActiveJump): Promise<JumpResult> => {
-    const isStale = () => stopped || entry.superseded
-    const openWorkspace = async (workspaceId: string): Promise<JumpResult> => {
-      if (isStale()) return { ok: false, reason: 'superseded' }
+    const stopReason = (): 'superseded' | 'cancelled' | null => {
+      if (stopped || entry.superseded) return 'superseded'
+      if (!hasLiveWaiter(entry.waiters)) return 'cancelled'
+      return null
+    }
+    const openWorkspace = async (workspaceId: string, allowReuse = false): Promise<JumpResult> => {
+      const stop = stopReason()
+      if (stop) return { ok: false, reason: stop }
       const access = checkWorkspaceWriteCapability()
       if (access === 'permission') return { ok: false, reason: 'permission' }
       if (access === 'unavailable') return { ok: false, reason: 'failed' }
       try {
         await orca.host.call('workspace.open', { workspaceId })
-        if (isStale()) return { ok: false, reason: 'superseded' }
+        if (allowReuse) entry.reusableSuccess = { ok: true }
+        const after = stopReason()
+        if (after) return { ok: false, reason: after }
         return { ok: true }
       } catch (err) {
-        if (isStale()) return { ok: false, reason: 'superseded' }
+        const after = stopReason()
+        if (after) return { ok: false, reason: after }
         const classified = classifyHostError(err)
         if (classified) return { ok: false, reason: classified }
         return { ok: false, reason: 'failed' }
       }
     }
+    const beforeReady = stopReason()
+    if (beforeReady) return { ok: false, reason: beforeReady }
     await ready
-    if (isStale()) return { ok: false, reason: 'superseded' }
+    const afterReady = stopReason()
+    if (afterReady) return { ok: false, reason: afterReady }
     await queue
-    if (isStale()) return { ok: false, reason: 'superseded' }
+    const afterQueue = stopReason()
+    if (afterQueue) return { ok: false, reason: afterQueue }
     if (req.kind === 'group') {
       const target = book.groups.find((g) => g.id === req.groupId)
       if (!target) return { ok: false, reason: 'not_found' }
       if (target.host !== 'local') return { ok: false, reason: 'remote' }
       if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
-      return openWorkspace(target.workspace!)
+      return openWorkspace(target.workspace!, true)
     }
     if (req.kind === 'bot' || req.kind === 'chat') {
       const target = book.bots.find((b) => b.id === req.botId)
@@ -778,11 +853,14 @@ export function start(
           orca.host.has?.('agents.list') !== false &&
           orca.host.has?.('terminal.focus') !== false
         ) {
+          const beforeList = stopReason()
+          if (beforeList) return { ok: false, reason: beforeList }
           try {
             const listed = (await orca.host.call('agents.list', {
               workspaceId: target.workspace
-            })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
-            if (isStale()) return { ok: false, reason: 'superseded' }
+            })) as AgentsListResponse
+            const afterList = stopReason()
+            if (afterList) return { ok: false, reason: afterList }
             const agents = Array.isArray(listed?.agents) ? listed.agents : null
             const sameSession = (a: { sessionId?: string | null }) =>
               typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === req.chatId!.toLowerCase()
@@ -794,29 +872,40 @@ export function start(
               const res = (await orca.host.call('terminal.focus', {
                 terminalId: focusable.terminalId
               })) as { focused?: boolean }
-              if (isStale()) return { ok: false, reason: 'superseded' }
-              if (res?.focused === true) return { ok: true }
-              // Online tab matched but did not focus. Avoid forcing CLI reopen until a fresh list confirms the session is gone.
+              if (res?.focused === true) {
+                entry.reusableSuccess = { ok: true }
+                const afterFocus = stopReason()
+                if (afterFocus) return { ok: false, reason: afterFocus }
+                return { ok: true }
+              }
+              const afterFocus = stopReason()
+              if (afterFocus) return { ok: false, reason: afterFocus }
+              // Online tab matched but did not focus. Avoid forcing CLI reopen unless a non-truncated fresh list confirms the session is gone.
               if (reopenChat && isReopenableLocalBotChatId(req.chatId)) {
                 const recheck = (await orca.host.call('agents.list', {
                   workspaceId: target.workspace
-                })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
-                if (isStale()) return { ok: false, reason: 'superseded' }
+                })) as AgentsListResponse
+                const afterRecheck = stopReason()
+                if (afterRecheck) return { ok: false, reason: afterRecheck }
                 const recheckAgents = Array.isArray(recheck?.agents) ? recheck.agents : null
                 const stillOnline = !!recheckAgents?.some(sameSession)
-                if (recheckAgents && !stillOnline) confirmedClosed = true
+                if (recheckAgents && !stillOnline && !isAgentsListTruncated(recheck, recheckAgents)) {
+                  confirmedClosed = true
+                }
               }
-            } else if (agents && !online) {
+            } else if (agents && !online && !isAgentsListTruncated(listed, agents)) {
               confirmedClosed = true
             }
           } catch (err) {
-            if (isStale()) return { ok: false, reason: 'superseded' }
+            const afterErr = stopReason()
+            if (afterErr) return { ok: false, reason: afterErr }
             const classified = classifyHostError(err)
             if (classified) return { ok: false, reason: classified }
             // Fall back cleanly to opening the Bot's home workspace without forcing CLI reopen.
           }
         }
-        if (isStale()) return { ok: false, reason: 'superseded' }
+        const beforeReopen = stopReason()
+        if (beforeReopen) return { ok: false, reason: beforeReopen }
         if (confirmedClosed && reopenChat && isReopenableLocalBotChatId(req.chatId)) {
           const access = checkWorkspaceWriteCapability()
           if (access === 'permission') return { ok: false, reason: 'permission' }
@@ -833,57 +922,74 @@ export function start(
                 ok: false as const,
                 reason: 'failed' as const
               }))
-              if (isStale()) return { ok: false, reason: 'superseded' }
-              if (reopened?.ok && reopened.focused === true) return { ok: true }
+              if (reopened?.ok && reopened.focused === true) {
+                entry.reusableSuccess = { ok: true }
+                const afterReopen = stopReason()
+                if (afterReopen) return { ok: false, reason: afterReopen }
+                return { ok: true }
+              }
+              const afterReopen = stopReason()
+              if (afterReopen) return { ok: false, reason: afterReopen }
             }
           }
         }
-        if (isStale()) return { ok: false, reason: 'superseded' }
-        const opened = await openWorkspace(target.workspace)
+        const beforeFallback = stopReason()
+        if (beforeFallback) return { ok: false, reason: beforeFallback }
+        const opened = await openWorkspace(target.workspace, !hasChatId)
         return opened.ok && hasChatId ? { ok: true, fallback: 'workspace' as const } : opened
       }
-      return openWorkspace(target.workspace)
+      return openWorkspace(target.workspace, true)
     }
     return { ok: false, reason: 'invalid' }
   }
-  const startJump = (
-    key: string,
-    req: JumpReq,
-    onDone?: (res: JumpResult) => void
-  ): Promise<JumpResult> => {
+  const startJump = (key: string, req: JumpReq, waiters: JumpWaiter[]): void => {
     const entry: ActiveJump = {
       key,
-      promise: Promise.resolve({ ok: false, reason: 'failed' }),
+      req,
+      waiters,
       superseded: false
     }
-    const promise = executeJump(req, entry)
+    activeJump = entry
+    void executeJump(req, entry)
       .catch(() => ({ ok: false as const, reason: 'failed' as const }))
       .then((res) => {
         if (activeJump === entry) activeJump = null
+        let dropPending: PendingJump | null = null
+        let cancelPending: PendingJump | null = null
+        let reuseWaiters: JumpWaiter[] | null = null
+        let reuseResult: JumpResult | null = null
+        let nextToStart: PendingJump | null = null
         if (stopped) {
           if (pendingJump) {
-            const dropped = pendingJump
+            dropPending = pendingJump
             pendingJump = null
-            dropped.resolve({ ok: false, reason: 'superseded' })
           }
         } else if (pendingJump) {
           const next = pendingJump
           pendingJump = null
-          void startJump(next.key, next.req, next.resolve)
+          if (!hasLiveWaiter(next.waiters)) {
+            cancelPending = next
+          } else if (next.key === entry.key && entry.reusableSuccess?.ok) {
+            reuseWaiters = next.waiters
+            reuseResult = entry.reusableSuccess
+          } else {
+            nextToStart = next
+          }
         }
-        onDone?.(res)
-        return res
+        if (nextToStart) startJump(nextToStart.key, nextToStart.req, nextToStart.waiters)
+        settleAllWaiters(entry.waiters, res)
+        if (dropPending) settleAllWaiters(dropPending.waiters, { ok: false, reason: 'superseded' })
+        if (cancelPending) settleAllWaiters(cancelPending.waiters, { ok: false, reason: 'cancelled' })
+        if (reuseWaiters && reuseResult) settleAllWaiters(reuseWaiters, reuseResult)
       })
-    entry.promise = promise
-    activeJump = entry
-    return promise
   }
-  const jump = orca.panels.handle('attendance.jump', async (req) => {
+  const jump = orca.panels.handle('attendance.jump', async (req, ctx) => {
     if (!req || typeof req !== 'object') return { ok: false, reason: 'invalid' }
     if (req.kind !== 'bot' && req.kind !== 'group' && req.kind !== 'chat') {
       return { ok: false, reason: 'invalid' }
     }
     if (stopped) return { ok: false, reason: 'superseded' }
+    if (ctx?.signal?.aborted) return { ok: false, reason: 'cancelled' }
     const targetKey = JSON.stringify([
       req.kind,
       typeof req.botId === 'string' ? req.botId : '',
@@ -891,31 +997,40 @@ export function start(
       typeof req.chatId === 'string' ? req.chatId : ''
     ])
     if (!activeJump) {
-      return startJump(targetKey, req)
+      const { waiter, promise } = createJumpWaiter(ctx?.signal)
+      startJump(targetKey, req, [waiter])
+      return promise
     }
-    if (!pendingJump && activeJump.key === targetKey) {
-      return activeJump.promise
+    if (!pendingJump && !activeJump.superseded && activeJump.key === targetKey) {
+      const { waiter, promise } = createJumpWaiter(ctx?.signal)
+      activeJump.waiters.push(waiter)
+      return promise
     }
     activeJump.superseded = true
     if (pendingJump) {
       if (pendingJump.key === targetKey) {
-        return pendingJump.promise
+        const queued = pendingJump
+        const { waiter, promise } = createJumpWaiter(ctx?.signal, () => {
+          if (pendingJump === queued && !hasLiveWaiter(queued.waiters)) {
+            pendingJump = null
+          }
+        })
+        queued.waiters.push(waiter)
+        return promise
       }
       const supersededPending = pendingJump
       pendingJump = null
-      supersededPending.resolve({ ok: false, reason: 'superseded' })
+      settleAllWaiters(supersededPending.waiters, { ok: false, reason: 'superseded' })
     }
-    let resolvePending!: (res: JumpResult) => void
-    const pendingPromise = new Promise<JumpResult>((resolve) => {
-      resolvePending = resolve
+    const queued: PendingJump = { key: targetKey, req, waiters: [] }
+    const { waiter, promise } = createJumpWaiter(ctx?.signal, () => {
+      if (pendingJump === queued && !hasLiveWaiter(queued.waiters)) {
+        pendingJump = null
+      }
     })
-    pendingJump = {
-      key: targetKey,
-      req,
-      promise: pendingPromise,
-      resolve: resolvePending
-    }
-    return pendingPromise
+    queued.waiters.push(waiter)
+    pendingJump = queued
+    return promise
   })
   const subscription = orca.events.on('agent.status.changed', async (e) => {
     const sid = sessionFromPane(e.paneKey)
@@ -989,7 +1104,7 @@ export function start(
     if (pendingJump) {
       const dropped = pendingJump
       pendingJump = null
-      dropped.resolve({ ok: false, reason: 'superseded' })
+      settleAllWaiters(dropped.waiters, { ok: false, reason: 'superseded' })
     }
     if (timer) clearInterval(timer)
     if (peerRead && period > 0) for (const file of files) unwatchFile(file, dirty)

@@ -6737,3 +6737,670 @@ test('reopenLocalBotChat always verifies display-name-only UUID responses agains
     await worker.deactivate()
   }
 })
+
+test('attendance.jump skips aborted queued targets and preserves remaining waiters when only one waiter aborts', async () => {
+  const stableBotId = testId(3)
+  const botWs = 'folder:' + testId(1)
+  const closedA = testId(4)
+  const onlineB = testId(5)
+  const closedB = testId(6)
+  const focusCalls: string[] = []
+  const openCalls: unknown[] = []
+  const cliChats: string[] = []
+  let pauseNextCli = false
+  let cliPaused!: () => void
+  let cliPausedReady = new Promise<void>((resolve) => {
+    cliPaused = resolve
+  })
+  let releaseCli!: () => void
+  let pauseNextList = false
+  let listPaused!: () => void
+  let listPausedReady = new Promise<void>((resolve) => {
+    listPaused = resolve
+  })
+  let releaseList!: () => void
+
+  const cliStub = async <T>(args: string[], project: (raw: unknown) => T): Promise<T> => {
+    const chatArg = args[3]
+    cliChats.push(chatArg)
+    if (pauseNextCli) {
+      pauseNextCli = false
+      const gate = new Promise<void>((resolve) => {
+        releaseCli = resolve
+      })
+      cliPaused()
+      await gate
+    }
+    return project({
+      ok: true,
+      result: { botId: stableBotId, bot: 'Alpha', chatId: chatArg, sessionId: chatArg, focused: true }
+    })
+  }
+
+  const host = mockHost({
+    results: {
+      'agents.list': () => ({
+        agents: [
+          {
+            terminalId: 'term-online-B',
+            title: null,
+            agent: 'codex',
+            state: 'done',
+            stateStartedAt: t,
+            sessionId: onlineB
+          }
+        ]
+      }),
+      'terminal.focus': (params: unknown) => {
+        focusCalls.push((params as { terminalId: string }).terminalId)
+        return { focused: true }
+      },
+      'workspace.open': (params: unknown) => {
+        openCalls.push(params)
+        return { opened: true }
+      }
+    }
+  })
+
+  type JumpHandler = (
+    req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string },
+    ctx: { panel: { id: string; surface: 'panel'; contributionId: string }; signal: AbortSignal }
+  ) => Promise<{ ok: boolean; reason?: string; fallback?: 'workspace' }>
+  let jumpHandler!: JumpHandler
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        const wrappedOrca = {
+          ...orca,
+          host: {
+            ...orca.host,
+            call: (async (method: string, ...args: unknown[]) => {
+              if (method === 'agents.list' && pauseNextList) {
+                pauseNextList = false
+                const gate = new Promise<void>((resolve) => {
+                  releaseList = resolve
+                })
+                listPaused()
+                await gate
+              }
+              return (orca.host.call as (...a: unknown[]) => Promise<unknown>)(method, ...args)
+            }) as typeof orca.host.call
+          },
+          panels: {
+            ...orca.panels,
+            handle: ((name: string, handler: unknown) => {
+              if (name === 'attendance.jump') jumpHandler = handler as JumpHandler
+              return (orca.panels.handle as (n: string, h: unknown) => { dispose(): void })(name, handler)
+            }) as typeof orca.panels.handle
+          }
+        }
+        stop = start(
+          wrappedOrca,
+          async () => ({
+            roster: [{ id: stableBotId, name: 'Alpha', workspace: botWs, home: onlineB, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local'],
+              omitted: [],
+              partial: false,
+              rows: [{ host: 'local', id: botWs, bot: 'Alpha', home: true, group: '', agents: [] }]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (bot, chatId) => reopenLocalBotChat(bot, chatId, cliStub)
+        )
+      }
+    },
+    { host }
+  )
+
+  const makeCtx = (signal: AbortSignal) => ({
+    panel: { id: 'panel-1', surface: 'panel' as const, contributionId: 'attendance-board' },
+    signal
+  })
+  const withTimeout = <T>(label: string, p: Promise<T>, ms = 1500): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('timeout at: ' + label)), ms).unref?.()
+      )
+    ])
+
+  try {
+    // (i) Queued online B aborted before A finishes -> 0 terminal.focus, 0 workspace.open
+    pauseNextCli = true
+    const ctrlA1 = new AbortController()
+    const ctrlOnlineB = new AbortController()
+    const jumpA1 = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: closedA },
+      makeCtx(ctrlA1.signal)
+    )
+    await withTimeout('abort-i-paused', cliPausedReady)
+    const jumpOnlineB = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: onlineB },
+      makeCtx(ctrlOnlineB.signal)
+    )
+    ctrlOnlineB.abort()
+    assert.deepEqual(await withTimeout('abort-i-B', jumpOnlineB), { ok: false, reason: 'cancelled' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('abort-i-A', jumpA1), { ok: false, reason: 'superseded' })
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(cliChats, [closedA])
+    assert.deepEqual(openCalls, [])
+
+    // (ii) Queued offline B aborted before A finishes -> 0 CLI calls for B, 0 workspace.open
+    cliChats.length = 0
+    cliPausedReady = new Promise<void>((resolve) => {
+      cliPaused = resolve
+    })
+    pauseNextCli = true
+    const ctrlA2 = new AbortController()
+    const ctrlOfflineB = new AbortController()
+    const jumpA2 = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: closedA },
+      makeCtx(ctrlA2.signal)
+    )
+    await withTimeout('abort-ii-paused', cliPausedReady)
+    const jumpOfflineB = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: closedB },
+      makeCtx(ctrlOfflineB.signal)
+    )
+    ctrlOfflineB.abort()
+    assert.deepEqual(await withTimeout('abort-ii-B', jumpOfflineB), { ok: false, reason: 'cancelled' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('abort-ii-A', jumpA2), { ok: false, reason: 'superseded' })
+    assert.deepEqual(cliChats, [closedA])
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(openCalls, [])
+
+    // (iii) 2 waiters on queued B, abort 1 -> still runs ONCE for remaining active waiter
+    cliChats.length = 0
+    cliPausedReady = new Promise<void>((resolve) => {
+      cliPaused = resolve
+    })
+    pauseNextCli = true
+    const ctrlA3 = new AbortController()
+    const ctrlB1 = new AbortController()
+    const ctrlB2 = new AbortController()
+    const jumpA3 = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: closedA },
+      makeCtx(ctrlA3.signal)
+    )
+    await withTimeout('abort-iii-paused', cliPausedReady)
+    const jumpB1 = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: onlineB },
+      makeCtx(ctrlB1.signal)
+    )
+    const jumpB2 = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: onlineB },
+      makeCtx(ctrlB2.signal)
+    )
+    ctrlB1.abort()
+    assert.deepEqual(await withTimeout('abort-iii-B1', jumpB1), { ok: false, reason: 'cancelled' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('abort-iii-A', jumpA3), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('abort-iii-B2', jumpB2), { ok: true })
+    assert.deepEqual(focusCalls, ['term-online-B'])
+    assert.deepEqual(cliChats, [closedA])
+    assert.deepEqual(openCalls, [])
+
+    // (iv) In-flight target aborted while awaiting agents.list -> stops before terminal.focus / CLI / workspace.open
+    focusCalls.length = 0
+    cliChats.length = 0
+    pauseNextList = true
+    const ctrlSolo = new AbortController()
+    const jumpAbortedInFlight = jumpHandler(
+      { kind: 'chat', botId: 'local/' + stableBotId, chatId: onlineB },
+      makeCtx(ctrlSolo.signal)
+    )
+    await withTimeout('abort-iv-list-paused', listPausedReady)
+    ctrlSolo.abort()
+    assert.deepEqual(await withTimeout('abort-iv-res', jumpAbortedInFlight), {
+      ok: false,
+      reason: 'cancelled'
+    })
+    releaseList()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(cliChats, [])
+    assert.deepEqual(openCalls, [])
+
+    // (v) Already-aborted signal returns cancelled immediately without invoking host or CLI
+    const preAborted = new AbortController()
+    preAborted.abort()
+    assert.deepEqual(
+      await jumpHandler(
+        { kind: 'chat', botId: 'local/' + stableBotId, chatId: onlineB },
+        makeCtx(preAborted.signal)
+      ),
+      { ok: false, reason: 'cancelled' }
+    )
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(cliChats, [])
+    assert.deepEqual(openCalls, [])
+  } finally {
+    releaseCli?.()
+    releaseList?.()
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('attendance.jump reuses first A focus success on rapid A -> B -> A without rerunning A, B, or workspace fallback', async () => {
+  const stableBotId = testId(3)
+  const botWs = 'folder:' + testId(1)
+  const closedA = testId(4)
+  const onlineB = testId(5)
+  const cliChats: string[] = []
+  const focusCalls: string[] = []
+  const openCalls: unknown[] = []
+  let showNullTerminalA = false
+  let failNextCli = false
+  let pauseNextCli = false
+  let cliPaused!: () => void
+  let cliPausedReady = new Promise<void>((resolve) => {
+    cliPaused = resolve
+  })
+  let releaseCli!: () => void
+
+  const cliStub = async <T>(args: string[], project: (raw: unknown) => T): Promise<T> => {
+    const chatArg = args[3]
+    cliChats.push(chatArg)
+    if (pauseNextCli) {
+      pauseNextCli = false
+      const gate = new Promise<void>((resolve) => {
+        releaseCli = resolve
+      })
+      cliPaused()
+      await gate
+    }
+    if (failNextCli) {
+      failNextCli = false
+      return project({ ok: false })
+    }
+    return project({
+      ok: true,
+      result: { botId: stableBotId, bot: 'Alpha', chatId: chatArg, sessionId: chatArg, focused: true }
+    })
+  }
+
+  const host = mockHost({
+    results: {
+      'agents.list': () => ({
+        agents: [
+          {
+            terminalId: 'term-online-B',
+            title: null,
+            agent: 'codex',
+            state: 'done',
+            stateStartedAt: t,
+            sessionId: onlineB
+          },
+          ...(showNullTerminalA
+            ? [
+                {
+                  terminalId: null,
+                  title: null,
+                  agent: 'codex',
+                  state: 'working',
+                  stateStartedAt: t,
+                  sessionId: closedA
+                }
+              ]
+            : [])
+        ]
+      }),
+      'terminal.focus': (params: unknown) => {
+        focusCalls.push((params as { terminalId: string }).terminalId)
+        return { focused: true }
+      },
+      'workspace.open': (params: unknown) => {
+        openCalls.push(params)
+        return { opened: true }
+      }
+    }
+  })
+
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: stableBotId, name: 'Alpha', workspace: botWs, home: onlineB, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local'],
+              omitted: [],
+              partial: false,
+              rows: [{ host: 'local', id: botWs, bot: 'Alpha', home: true, group: '', agents: [] }]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (bot, chatId) => reopenLocalBotChat(bot, chatId, cliStub)
+        )
+      }
+    },
+    { host }
+  )
+
+  const withTimeout = <T>(label: string, p: Promise<T>, ms = 1500): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('timeout at: ' + label)), ms).unref?.()
+      )
+    ])
+
+  try {
+    // 1. List unrefreshed: A (pauses on --focus) -> B -> A -> A succeeds -> A runs ONCE, B 0 times, 0 workspace.open
+    showNullTerminalA = false
+    pauseNextCli = true
+    const firstA1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    await withTimeout('aba1-paused', cliPausedReady)
+    const midB1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: onlineB
+    })
+    const secondA1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    const thirdA1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    assert.deepEqual(await withTimeout('aba1-B', midB1), { ok: false, reason: 'superseded' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('aba1-firstA', firstA1), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('aba1-reused', Promise.all([secondA1, thirdA1])), [
+      { ok: true },
+      { ok: true }
+    ])
+    assert.deepEqual(cliChats, [closedA])
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(openCalls, [])
+
+    // 2. List refreshed showing A with terminalId: null -> A -> B -> A still reuses first A success, 0 workspace.open fallback
+    cliChats.length = 0
+    cliPausedReady = new Promise<void>((resolve) => {
+      cliPaused = resolve
+    })
+    pauseNextCli = true
+    const firstA2 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    await withTimeout('aba2-paused', cliPausedReady)
+    showNullTerminalA = true
+    const midB2 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: onlineB
+    })
+    const secondA2 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    assert.deepEqual(await withTimeout('aba2-B', midB2), { ok: false, reason: 'superseded' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('aba2-firstA', firstA2), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('aba2-secondA', secondA2), { ok: true })
+    assert.deepEqual(cliChats, [closedA])
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(openCalls, [])
+
+    // 3. When first A fails on A -> B -> A, queued A proceeds normally and succeeds
+    showNullTerminalA = false
+    cliChats.length = 0
+    cliPausedReady = new Promise<void>((resolve) => {
+      cliPaused = resolve
+    })
+    pauseNextCli = true
+    failNextCli = true
+    const firstA3 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    await withTimeout('aba3-paused', cliPausedReady)
+    const midB3 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: onlineB
+    })
+    const secondA3 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    assert.deepEqual(await withTimeout('aba3-B', midB3), { ok: false, reason: 'superseded' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('aba3-firstA', firstA3), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('aba3-secondA', secondA3), { ok: true })
+    assert.deepEqual(cliChats, [closedA, closedA])
+    assert.deepEqual(focusCalls, [])
+    assert.deepEqual(openCalls, [])
+  } finally {
+    releaseCli?.()
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('attendance.jump refuses to force CLI reopen when agents.list returns a truncated 50-item page missing target', async () => {
+  const stableBotId = testId(3)
+  const botWs = 'folder:' + testId(1)
+  const fiftyOtherAgents = Array.from({ length: 50 }, (_, i) => ({
+    terminalId: 'term-other-' + i,
+    title: null,
+    agent: 'codex',
+    state: 'done' as const,
+    stateStartedAt: t,
+    sessionId: `00000000-1111-2222-3333-${String(i + 100).padStart(12, '0')}`
+  }))
+  let mode: 'recheck-full-page' | 'initial-full-page' | 'recheck-49-items' = 'recheck-full-page'
+  let listCount = 0
+  const reopenCalls: string[] = []
+  const openCalls: unknown[] = []
+  const host = mockHost({
+    results: {
+      'agents.list': () => {
+        listCount++
+        if (mode === 'recheck-full-page') {
+          if (listCount === 1) {
+            return {
+              agents: [
+                {
+                  terminalId: 'term-A',
+                  title: null,
+                  agent: 'codex',
+                  state: 'done',
+                  stateStartedAt: t,
+                  sessionId: solo
+                }
+              ]
+            }
+          }
+          return { agents: fiftyOtherAgents }
+        }
+        if (mode === 'initial-full-page') {
+          return { agents: fiftyOtherAgents }
+        }
+        if (listCount === 1) {
+          return {
+            agents: [
+              {
+                terminalId: 'term-A',
+                title: null,
+                agent: 'codex',
+                state: 'done',
+                stateStartedAt: t,
+                sessionId: solo
+              }
+            ]
+          }
+        }
+        return { agents: fiftyOtherAgents.slice(0, 49) }
+      },
+      'terminal.focus': () => ({ focused: false }),
+      'workspace.open': (params: unknown) => {
+        openCalls.push(params)
+        return { opened: true }
+      }
+    }
+  })
+
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: stableBotId, name: 'Alpha', workspace: botWs, home: solo, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local'],
+              omitted: [],
+              partial: false,
+              rows: [{ host: 'local', id: botWs, bot: 'Alpha', home: true, group: '', agents: [] }]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          async (_bot, chatId) => {
+            reopenCalls.push(chatId)
+            return { ok: true, focused: true }
+          }
+        )
+      }
+    },
+    { host }
+  )
+
+  try {
+    // 1. First list matches A -> focus returns false -> recheck returns full 50-item page of others -> CLI calls === 0
+    mode = 'recheck-full-page'
+    listCount = 0
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(listCount, 2)
+    assert.deepEqual(reopenCalls, [])
+    assert.deepEqual(openCalls, [{ workspaceId: botWs }])
+
+    // 2. Initial list returns full 50-item page of others -> cannot confirm closed -> CLI calls === 0
+    mode = 'initial-full-page'
+    listCount = 0
+    openCalls.length = 0
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(listCount, 1)
+    assert.deepEqual(reopenCalls, [])
+    assert.deepEqual(openCalls, [{ workspaceId: botWs }])
+
+    // 3. Non-truncated 49-item recheck missing A proves closed -> reopens cleanly
+    mode = 'recheck-49-items'
+    listCount = 0
+    openCalls.length = 0
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true }
+    )
+    assert.equal(listCount, 2)
+    assert.deepEqual(reopenCalls, [solo])
+    assert.deepEqual(openCalls, [])
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('reopenLocalBotChat verifies display-name-only UUID responses against latest roster even when the display name equals the target UUID', async () => {
+  const stableBotId = testId(3)
+  let rawResponse: unknown = { ok: true, result: { bot: stableBotId, chatId: solo, focused: true } }
+  let rosterReads = 0
+  let latestRoster: { id: string; name: string }[] | null = []
+  const execCli = async <T>(_args: string[], project: (raw: unknown) => T): Promise<T> => project(rawResponse)
+  const readRoster = async () => {
+    rosterReads++
+    return latestRoster
+  }
+
+  // Missing in latest roster -> MUST check roster and fail closed (never shortcut-accept display name === UUID)
+  latestRoster = []
+  rosterReads = 0
+  assert.deepEqual(
+    await reopenLocalBotChat({ botId: stableBotId, botName: 'Alpha' }, solo, execCli, readRoster),
+    { ok: false, reason: 'failed' }
+  )
+  assert.equal(rosterReads, 1)
+
+  // Present in latest roster with a different display name -> MUST check roster and fail closed
+  latestRoster = [{ id: stableBotId, name: 'Alpha' }]
+  rosterReads = 0
+  assert.deepEqual(
+    await reopenLocalBotChat({ botId: stableBotId, botName: 'Alpha' }, solo, execCli, readRoster),
+    { ok: false, reason: 'failed' }
+  )
+  assert.equal(rosterReads, 1)
+
+  // Present in latest roster literally named with that UUID -> verified via latest roster and accepted
+  latestRoster = [{ id: stableBotId, name: stableBotId }]
+  rosterReads = 0
+  assert.deepEqual(
+    await reopenLocalBotChat({ botId: stableBotId, botName: 'Alpha' }, solo, execCli, readRoster),
+    { ok: true, focused: true }
+  )
+  assert.equal(rosterReads, 1)
+})

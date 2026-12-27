@@ -677,13 +677,9 @@ export function projectReopenLocalBotChat(
   }
   if (!botVerified && returnedBotName !== undefined) {
     if (expected?.botId) {
-      if (returnedBotName.toLowerCase() === expected.botId.toLowerCase()) {
-        botVerified = true
-      } else {
-        // Opened by UUID and response returned only a display name without botId;
-        // always verify against the latest roster by UUID rather than trusting a stale cached name.
-        needsBotNameVerify = returnedBotName
-      }
+      // Opened by UUID and response returned only a display name without botId;
+      // always verify against the latest roster by UUID (even if the display name equals the UUID string).
+      needsBotNameVerify = returnedBotName
     } else if (expected?.botName) {
       if (returnedBotName === expected.botName) {
         botVerified = true
