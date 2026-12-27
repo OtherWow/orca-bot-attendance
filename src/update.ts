@@ -5,7 +5,7 @@ import { posix, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { childEnv, envGet, orcaPaths, pickPluginKey, pluginRoot, type InstalledPlugin } from './entry.ts'
 
-export const VERSION = '1.6.0'
+export const VERSION = '1.6.1'
 const repository = 'https://github.com/OtherWow/orca-bot-attendance'
 const tagPattern = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/
 
