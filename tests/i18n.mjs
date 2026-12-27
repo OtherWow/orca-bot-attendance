@@ -220,7 +220,7 @@ try {
         await check(id, [
           'html',
           'header',
-          '.signal',
+          '#overviewBoard',
           '#filters',
           '.switches',
           '#tools',
@@ -279,7 +279,7 @@ try {
   await page.click('.pop-btn.jump')
   await change('zh-Hant')
   assert.equal(await text('#toast'), dictionaries['zh-Hant'].permission)
-  assert.ok(await page.isHidden('#unreadPill'))
+  assert.equal(await text('#unreadPill'), dictionaries['zh-Hant'].unread + ' 0')
   assert.ok(await page.evaluate(() => window.mock.writes.includes('panel.dismissedReplies')))
   await page.click('button.member')
   await change('en')
@@ -942,7 +942,7 @@ async function checkDrawers(page, change) {
       }
       const values = { ...before.values, ...Object.fromEntries(replies.map((r) => [r.key, r.end])) }
       assert.deepEqual(await read(), { values, writes: before.writes + 1 }, locale + ' ' + scenario)
-      assert.ok(await page.isHidden('#unreadPill'))
+      assert.equal(await page.textContent('#unreadPill'), dictionaries[locale].unread + ' 0')
     }
   }
 

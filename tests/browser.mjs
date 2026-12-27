@@ -128,8 +128,9 @@ try {
       return gap === 9 || gap === 16
     })
     const bad = await page.evaluate(() =>
-      ['header', '.actions', '.signal', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
+      ['header', '.actions', '#overviewBoard', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
         const el = document.querySelector(s)
+        if (!el) throw new Error('Missing layout element ' + s)
         return el.scrollWidth > el.clientWidth + 1
       })
     )

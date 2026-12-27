@@ -238,13 +238,14 @@ function jumpAttrsForReply(r: UnreadReply) {
   if (g?.workspace) return `data-jump-kind="group" data-jump-group="${esc(g.id)}" ${dismissAttrs}`
   return `data-jump-kind="chat" data-jump-bot="${esc(r.bot)}" data-jump-chat="${esc(r.sid)}" ${dismissAttrs}`
 }
-function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
-  const groupTag = n.group && n.group !== '?' ? tag(n.group) : ''
+function needRowMeta(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
   const waited = mode === 'history' ? duration(Math.max(0, (n.end || now) - n.start)) : waitAge(now - n.start)
-  const meta =
-    mode === 'history'
-      ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : t('waiting')) + ' · ' + waited
-      : t('waited', { age: waited, time: tipClock(n.start) })
+  return mode === 'history'
+    ? tipClock(n.start) + ' → ' + (n.end ? tipClock(n.end) : t('waiting')) + ' · ' + waited
+    : t('waited', { age: waited, time: tipClock(n.start) })
+}
+function needRowStructHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored', metaHtml = '') {
+  const groupTag = n.group && n.group !== '?' ? tag(n.group) : ''
   const num = n.number > 0 ? `<span class="pop-num mono">#${n.number}</span>` : ''
   const statusChip = mode === 'history' ? `<span class="pop-status done">${t('handled')}</span>` : ''
   const titleHtml = n.title ? `<div class="pop-item-title" title="${esc(n.title)}">${esc(n.title)}</div>` : ''
@@ -252,7 +253,184 @@ function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
     mode === 'ignored'
       ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">${t('restore')}</button>`
       : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">${t('ignore')}</button>`
-  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>${t('jump')}</button>${actionBtn}</div></div>`
+  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>${t('jump')}</button>${actionBtn}</div></div>`
+}
+function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
+  return needRowStructHtml(n, mode, esc(needRowMeta(n, mode)))
+}
+function unreadRowMeta(r: UnreadReply) {
+  return t('replied', { time: tipClock(r.end), age: waitAge(now - r.end) })
+}
+function unreadRowStructHtml(r: UnreadReply, metaHtml = '') {
+  const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
+  const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
+  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>${t('jump')}</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">${t('read')}</button></div></div>`
+}
+function unreadRowHtml(r: UnreadReply) {
+  return unreadRowStructHtml(r, esc(unreadRowMeta(r)))
+}
+type OverviewItem = { key: string; structHtml: string; meta: string }
+let previousWorkingOrder: string[] = []
+function patchOverviewRows(
+  id: 'ovWorkingList' | 'ovNeedsList' | 'ovUnreadList',
+  items: OverviewItem[],
+  emptyText: string
+) {
+  const list = $(id)
+  if (!items.length) {
+    const first = list.firstElementChild as HTMLElement | null
+    if (list.childElementCount === 1 && first?.classList.contains('ov-empty')) {
+      if (first.textContent !== emptyText) first.textContent = emptyText
+      return
+    }
+    const emptyEl = document.createElement('div')
+    emptyEl.className = 'ov-empty'
+    emptyEl.textContent = emptyText
+    list.replaceChildren(emptyEl)
+    return
+  }
+  const existing = new Map<string, HTMLElement>()
+  const wanted = new Set(items.map((item) => item.key))
+  for (const child of Array.from(list.children) as HTMLElement[]) {
+    const key = child.dataset.ovKey
+    if (key && wanted.has(key) && !existing.has(key)) existing.set(key, child)
+    else child.remove()
+  }
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    let node = existing.get(item.key)
+    if (node && node.dataset.ovStruct === item.structHtml) {
+      const metaEl = node.querySelector<HTMLElement>('.pop-meta')
+      if (metaEl && metaEl.textContent !== item.meta) metaEl.textContent = item.meta
+    } else {
+      const tpl = document.createElement('template')
+      tpl.innerHTML = item.structHtml
+      const fresh = tpl.content.firstElementChild as HTMLElement
+      fresh.dataset.ovKey = item.key
+      fresh.dataset.ovStruct = item.structHtml
+      const metaEl = fresh.querySelector<HTMLElement>('.pop-meta')
+      if (metaEl) metaEl.textContent = item.meta
+      if (node) {
+        node.className = fresh.className
+        node.dataset.ovStruct = item.structHtml
+        syncChildren(node, fresh)
+      } else {
+        node = fresh
+      }
+    }
+    const cur = list.children[i]
+    if (cur !== node) list.insertBefore(node, cur ?? null)
+  }
+}
+function renderOverviewBoard(
+  items: Row[],
+  localScope: boolean,
+  summary: ReturnType<typeof activity>
+) {
+  const boardEl = $('overviewBoard')
+  boardEl.classList.toggle('is-collapsed', !showOverviewBoard)
+  const barBtn = $<HTMLButtonElement>('toggleOverviewBar')
+  barBtn.setAttribute('aria-expanded', String(showOverviewBoard))
+  const ovLabel = t(showOverviewBoard ? 'collapseOverview' : 'expandOverview')
+  barBtn.title = ovLabel
+  barBtn.setAttribute('aria-label', ovLabel)
+  const barLabel = barBtn.querySelector<HTMLElement>('.ov-toggle-label')
+  if (barLabel) barLabel.textContent = t(showOverviewBoard ? 'collapse' : 'expand')
+  if (!showOverviewBoard) return
+  const workingRows = items
+    .filter((r) => r.active.length > 0)
+    .slice()
+    .sort(
+      (a, b) =>
+        b.active.length - a.active.length ||
+        b.elapsed - a.elapsed ||
+        a.bot.name.localeCompare(b.bot.name, ui.locale)
+    )
+  const workingListEl = $('ovWorkingList')
+  const holdingWorking =
+    workingListEl.matches(':hover') ||
+    workingListEl.contains(document.activeElement) ||
+    workingListEl.scrollTop > 0
+  if (holdingWorking && previousWorkingOrder.length) {
+    const prior = new Map(previousWorkingOrder.map((id, i) => [id, i]))
+    workingRows.sort((a, b) => (prior.get(a.bot.id) ?? Infinity) - (prior.get(b.bot.id) ?? Infinity))
+  }
+  previousWorkingOrder = workingRows.map((r) => r.bot.id)
+  const workingItems: OverviewItem[] = workingRows.map((r) => {
+    const remoteHost =
+      r.bot.host !== 'local'
+        ? `<span class="ov-host" title="${esc(displayHost(r.bot.host))}">${esc(displayHost(r.bot.host))}</span>`
+        : ''
+    const concurBadge =
+      r.active.length > 1 ? `<span class="ov-concur mono">×${r.active.length}</span>` : ''
+    const activeGroups = [...new Set(r.active.map((s) => s.group).filter((g) => g && g !== '?'))]
+    const groupBadge = activeGroups.length
+      ? tag(activeGroups[0]) +
+        (activeGroups.length > 1 ? `<span class="ov-host">+${activeGroups.length - 1}</span>` : '')
+      : ''
+    const metaParts: string[] = []
+    if (r.timed.length) metaParts.push(t('workingElapsed', { time: duration(r.elapsed) }))
+    else if (r.unclocked.length) metaParts.push(t('workingUnclocked'))
+    if (r.today > 0) metaParts.push(t('today') + ' ' + duration(r.today))
+    if (!activeGroups.length && r.active.every((s) => !s.group)) metaParts.push(t('single'))
+    const jumpBtn =
+      r.bot.host === 'local'
+        ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">${t('jump')}</button>`
+        : ''
+    return {
+      key: 'w:' + r.bot.id,
+      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${esc(r.bot.name)}</button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
+      meta: metaParts.join(' · ') || t('working')
+    }
+  })
+  const workingEmpty =
+    !book.at && !failed
+      ? t('loading')
+      : summary.uncertain
+        ? t('noActiveConfirmed')
+        : t('noActiveBots')
+  patchOverviewRows('ovWorkingList', workingItems, workingEmpty)
+
+  const activeNeedList = localScope
+    ? currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
+    : []
+  const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
+  const needsDrawerLink =
+    localScope && (activeNeedList.length > 0 || ignoredCount > 0 || currentScopedNeeds.length > 0)
+      ? `<button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? t('manage', { count: ignoredCount }) : t('seeDetails')}</button>`
+      : ''
+  updateActions($('ovNeedsAction'), needsDrawerLink)
+  const needsEmpty = !localScope
+    ? t('localNeedsOnly')
+    : ignoredCount > 0
+      ? t('noPending')
+      : t('noNeeds')
+  patchOverviewRows(
+    'ovNeedsList',
+    activeNeedList.map((n) => ({
+      key: 'n:' + n.uid,
+      structHtml: needRowStructHtml(n, 'active'),
+      meta: needRowMeta(n, 'active')
+    })),
+    needsEmpty
+  )
+
+  const unreadList = localScope ? currentUnreadReplies : []
+  const unreadAllBtn =
+    unreadList.length > 1
+      ? `<button type="button" class="pop-link" data-dismiss-all-replies="${unreadVersion}">${t('readAll')}</button>`
+      : ''
+  updateActions($('ovUnreadAction'), unreadAllBtn)
+  const unreadEmpty = !localScope ? t('localUnreadOnly') : t('noUnread')
+  patchOverviewRows(
+    'ovUnreadList',
+    unreadList.map((r) => ({
+      key: 'u:' + r.key,
+      structHtml: unreadRowStructHtml(r),
+      meta: unreadRowMeta(r)
+    })),
+    unreadEmpty
+  )
 }
 function renderNeedsDrawer() {
   const todayStart = midnightBJ(now)
@@ -610,27 +788,33 @@ function renderPanel() {
   }
   const localScope = !origin || origin === 'local'
   const needsPill = $<HTMLButtonElement>('needsPill')
-  const showNeedsPill = localScope && (currentActiveNeeds.length > 0 || currentIgnoredActiveNeeds.length > 0)
-  needsPill.hidden = !showNeedsPill
-  if (showNeedsPill) {
-    const activeCount = currentActiveNeeds.length
-    const ignoredCount = currentIgnoredActiveNeeds.length
-    needsPill.classList.toggle('muted', activeCount === 0)
-    needsPill.textContent =
-      activeCount > 0 ? t('needs') + ' ' + ui.number(activeCount) : t('ignoredAll', { count: ignoredCount })
-    needsPill.title =
-      t('currentNeeds') +
+  const activeCount = localScope ? currentActiveNeeds.length : 0
+  const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
+  needsPill.hidden = false
+  needsPill.tabIndex = showOverviewBoard ? -1 : 0
+  if (showOverviewBoard) needsPill.setAttribute('aria-disabled', 'true')
+  else needsPill.removeAttribute('aria-disabled')
+  needsPill.classList.toggle('muted', activeCount === 0 && ignoredCount > 0)
+  needsPill.textContent =
+    activeCount > 0
+      ? t('needs') + ' ' + ui.number(activeCount)
+      : ignoredCount > 0
+        ? t('ignoredAll', { count: ignoredCount })
+        : t('needs') + ' ' + ui.number(0)
+  needsPill.title = localScope
+    ? t('currentNeeds') +
       ' ' +
       recordsText(activeCount) +
       (ignoredCount ? ' · ' + t('ignored') + ' ' + recordsText(ignoredCount) : '')
-  }
+    : t('localNeedsOnly')
   const unreadPill = $<HTMLButtonElement>('unreadPill')
-  const showUnreadPill = localScope && currentUnreadReplies.length > 0
-  unreadPill.hidden = !showUnreadPill
-  if (showUnreadPill) {
-    unreadPill.textContent = t('unread') + ' ' + ui.number(currentUnreadReplies.length)
-    unreadPill.title = t('unreadHint')
-  }
+  const unreadCount = localScope ? currentUnreadReplies.length : 0
+  unreadPill.hidden = false
+  unreadPill.tabIndex = showOverviewBoard ? -1 : 0
+  if (showOverviewBoard) unreadPill.setAttribute('aria-disabled', 'true')
+  else unreadPill.removeAttribute('aria-disabled')
+  unreadPill.textContent = t('unread') + ' ' + ui.number(unreadCount)
+  unreadPill.title = localScope ? t('unreadHint') : t('localUnreadOnly')
   const toggleNeedsBtn = $<HTMLButtonElement>('toggleNeeds')
   toggleNeedsBtn.hidden = !localScope || !(book.needsYou?.length ?? 0)
   toggleNeedsBtn.setAttribute('aria-checked', String(showNeedsYou))
@@ -695,8 +879,21 @@ function renderPanel() {
     incomplete && !list.length
       ? t('rosterUnverified')
       : (shown.length === list.length ? '' : ui.number(shown.length) + ' / ') + botsText(list.length)
-  $('empty').hidden = shown.length > 0
-  if (!shown.length) {
+  const mainEl = document.querySelector('main')!
+  mainEl.classList.toggle('timeline-hidden', !showTimeline)
+  mainEl.classList.toggle('overview-hidden', !showOverviewBoard)
+  $('timelineSummary').hidden = showTimeline
+  const tlBarBtn = $<HTMLButtonElement>('toggleTimelineBar')
+  tlBarBtn.setAttribute('aria-expanded', String(showTimeline))
+  const tlLabel = t(showTimeline ? 'collapseTimeline' : 'expandTimeline')
+  tlBarBtn.title = tlLabel
+  tlBarBtn.setAttribute('aria-label', tlLabel)
+  const tlBarLabel = tlBarBtn.querySelector<HTMLElement>('.ov-toggle-label')
+  if (tlBarLabel) tlBarLabel.textContent = t(showTimeline ? 'collapse' : 'expand')
+  viewport.hidden = !showTimeline
+  renderOverviewBoard(items, localScope, summary)
+  $('empty').hidden = !showTimeline || shown.length > 0
+  if (showTimeline && !shown.length) {
     $('empty').textContent =
       incomplete && !list.length
         ? t('peerNoRoster')
@@ -712,19 +909,24 @@ function renderPanel() {
         })
       )
   }
-  draw(shown)
+  if (showTimeline) draw(shown)
+  else {
+    clearProbe()
+    if (interactiveMode !== 'needs-pill' && interactiveMode !== 'unread-pill') dismiss()
+  }
   if (tipCloseTimer === 0) {
     if (interactiveMode === 'needs-pill') {
-      if (currentActiveNeeds.length || currentIgnoredActiveNeeds.length)
-        showNeedsPillTip(pinned, !languageChanged)
+      if (!showOverviewBoard) showNeedsPillTip(pinned, !languageChanged)
       else dismiss()
     } else if (interactiveMode === 'unread-pill') {
-      if (currentUnreadReplies.length) showUnreadPillTip(pinned, !languageChanged)
+      if (!showOverviewBoard) showUnreadPillTip(pinned, !languageChanged)
       else dismiss()
     } else if (interactiveMode === 'needs-seg') {
-      const btn = Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
-        (b) => b.dataset.nyKey === activeNeedSegKey
-      )
+      const btn = showTimeline
+        ? Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
+            (b) => b.dataset.nyKey === activeNeedSegKey
+          )
+        : undefined
       if (btn) showNeedSegmentTip(btn, pinned, !languageChanged)
       else dismiss()
     }
@@ -786,7 +988,7 @@ function applyMerge(value: boolean) {
   mergeAdjacent = value
   merge.setAttribute('aria-checked', String(value))
   dismiss()
-  draw(visibleRows)
+  if (showTimeline) draw(visibleRows)
 }
 let writes = Promise.resolve()
 let preferenceRevision = 0
@@ -796,6 +998,8 @@ merge.onclick = () => {
   applyMerge(next)
   writes = writes.then(() => orca.storage.set(preference, next)).catch(() => toast('prefsFailed'))
 }
+const showOverviewPreference = 'panel.showOverviewBoard'
+const showTimelinePreference = 'panel.showTimeline'
 const showNeedsPreference = 'panel.showNeedsYou'
 const showDepthPreference = 'panel.showConcurrencyDepth'
 const groupByFolderPreference = 'panel.groupByFolder'
@@ -805,6 +1009,8 @@ const dismissedRepliesPreference = 'panel.dismissedReplies'
 const DEFAULT_POPOVER_WIDTH = 440
 const MIN_POPOVER_WIDTH = 300
 const MAX_POPOVER_WIDTH = 760
+let showOverviewBoard = false
+let showTimeline = true
 let showNeedsYou = true
 let showConcurrencyDepth = true
 let groupByFolder = false
@@ -813,18 +1019,24 @@ let resizingPopover = false
 let stopPopoverResize: ((commit: boolean) => void) | null = null
 let ignoredNeeds = new Set<string>()
 let dismissedReplies: Record<string, number> = {}
-let showNeedsRevision = 0,
+let showOverviewRevision = 0,
+  showTimelineRevision = 0,
+  showNeedsRevision = 0,
   showDepthRevision = 0,
   groupByFolderRevision = 0,
   popoverWidthRevision = 0,
   ignoredRevision = 0,
   dismissedRevision = 0
-let showNeedsWrites = Promise.resolve(),
+let showOverviewWrites = Promise.resolve(),
+  showTimelineWrites = Promise.resolve(),
+  showNeedsWrites = Promise.resolve(),
   showDepthWrites = Promise.resolve(),
   groupByFolderWrites = Promise.resolve(),
   popoverWidthWrites = Promise.resolve(),
   ignoredWrites = Promise.resolve(),
   dismissedWrites = Promise.resolve()
+const toggleOverview = $('toggleOverview')
+const toggleTimeline = $('toggleTimeline')
 const toggleNeeds = $('toggleNeeds')
 const toggleDepth = $('toggleDepth')
 const toggleFolders = $('groupByFolder')
@@ -847,6 +1059,89 @@ function savePopoverWidth(value: number) {
       popoverWidthRevision++
       toast('widthFailed')
     })
+}
+function applyShowOverview(value: boolean) {
+  showOverviewBoard = value
+  toggleOverview.setAttribute('aria-checked', String(value))
+  dismiss()
+  render()
+}
+function applyShowTimeline(value: boolean) {
+  showTimeline = value
+  toggleTimeline.setAttribute('aria-checked', String(value))
+  if (!value) clearProbe()
+  dismiss()
+  render()
+}
+function setShowOverview(next: boolean) {
+  showOverviewRevision++
+  applyShowOverview(next)
+  if (!orca.storage) return
+  showOverviewWrites = showOverviewWrites
+    .then(() => orca.storage.set(showOverviewPreference, next))
+    .catch(() => {
+      showOverviewRevision++
+      toast('prefsFailed')
+    })
+}
+function setShowTimeline(next: boolean) {
+  showTimelineRevision++
+  applyShowTimeline(next)
+  if (!orca.storage) return
+  showTimelineWrites = showTimelineWrites
+    .then(() => orca.storage.set(showTimelinePreference, next))
+    .catch(() => {
+      showTimelineRevision++
+      toast('prefsFailed')
+    })
+}
+toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
+toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
+const overviewBar = $('toggleOverviewBar')
+const timelineBar = $('toggleTimelineBar')
+// The frame's resize event can arrive after its new intersections. Observe
+// the root during layout too, and use the previous visibility once per size.
+const visibleToggles = new Set<Element>()
+let lastViewportWidth = innerWidth,
+  lastViewportHeight = innerHeight
+function checkToggleResize() {
+  if (innerWidth === lastViewportWidth && innerHeight === lastViewportHeight) return
+  lastViewportWidth = innerWidth
+  lastViewportHeight = innerHeight
+  const active = document.activeElement
+  if (active && visibleToggles.has(active) && active.matches(':focus-visible')) revealKeyboardToggle(active)
+}
+new ResizeObserver(checkToggleResize).observe(document.documentElement)
+const toggleVisibility = new IntersectionObserver((entries) => {
+  for (const { target, intersectionRatio } of entries) {
+    if (intersectionRatio === 1) visibleToggles.add(target)
+    else visibleToggles.delete(target)
+  }
+}, { threshold: 1 })
+toggleVisibility.observe(overviewBar)
+toggleVisibility.observe(timelineBar)
+function revealKeyboardToggle(button: Element) {
+  requestAnimationFrame(() => {
+    if (document.activeElement !== button || !button.matches(':focus-visible')) return
+    const r = button.getBoundingClientRect()
+    const board = button.closest('#overviewBoard, #board')!.getBoundingClientRect()
+    if (
+      r.top < Math.max(0, board.top) ||
+      r.bottom > Math.min(innerHeight, board.bottom) ||
+      r.left < Math.max(0, board.left) ||
+      r.right > Math.min(innerWidth, board.right)
+    ) {
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  })
+}
+overviewBar.onclick = (e) => {
+  setShowOverview(!showOverviewBoard)
+  if (e.detail === 0) revealKeyboardToggle(overviewBar)
+}
+timelineBar.onclick = (e) => {
+  setShowTimeline(!showTimeline)
+  if (e.detail === 0) revealKeyboardToggle(timelineBar)
 }
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
@@ -1077,10 +1372,14 @@ tipResize.addEventListener('pointerdown', (e) => {
     latest = Math.round(Math.max(MIN_POPOVER_WIDTH, Math.min(maxAllowed, startWidth + (ev.clientX - startX))))
     applyPopoverWidth(latest)
     const width = tip.offsetWidth
-    const height = tip.offsetHeight
     tip.style.left = Math.max(6, Math.min(innerWidth - width - 6, startLeft)) + 'px'
-    const curTop = parseFloat(tip.style.top) || startRect.top
-    tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, curTop)) + 'px'
+    const anchor = interactiveAnchor()
+    if (anchor) placePopover(anchor, true)
+    else {
+      const height = tip.offsetHeight
+      const curTop = parseFloat(tip.style.top) || startRect.top
+      tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, curTop)) + 'px'
+    }
   }
   const stop = (commit: boolean) => {
     window.removeEventListener('pointermove', onMove)
@@ -1109,9 +1408,13 @@ tipResize.addEventListener('dblclick', (e) => {
   e.preventDefault()
   e.stopPropagation()
   savePopoverWidth(DEFAULT_POPOVER_WIDTH)
-  const rect = tip.getBoundingClientRect()
-  tip.style.left = Math.max(6, Math.min(innerWidth - tip.offsetWidth - 6, rect.left)) + 'px'
-  tip.style.top = Math.max(6, Math.min(innerHeight - tip.offsetHeight - 6, rect.top)) + 'px'
+  const anchor = interactiveAnchor()
+  if (anchor) placePopover(anchor, true)
+  else {
+    const rect = tip.getBoundingClientRect()
+    tip.style.left = Math.max(6, Math.min(innerWidth - tip.offsetWidth - 6, rect.left)) + 'px'
+    tip.style.top = Math.max(6, Math.min(innerHeight - tip.offsetHeight - 6, rect.top)) + 'px'
+  }
 })
 type PieceInfo = { part: RecordPart; start: number; end: number }
 type TargetInfo = { name: string; host: string; piece: PieceInfo; cluster?: PieceInfo[] }
@@ -1209,21 +1512,49 @@ function dismiss() {
   hot = ''
   pinned = false
   tip.classList.remove('interactive', 'pinned', 'resizing')
+  tip.style.removeProperty('--pop-space')
+  tip.style.removeProperty('--card-space')
   tip.hidden = true
   chart.querySelector('.picked')?.classList.remove('picked')
   if (trigger) (trigger.hidden || !trigger.isConnected ? $('filter') : trigger).focus({ preventScroll: true })
   cardTrigger = undefined
 }
-function placePopover(rect: DOMRect) {
-  tip.style.left = '0px'
-  tip.style.top = '0px'
-  const width = tip.offsetWidth,
-    height = tip.offsetHeight
-  const left = Math.max(6, Math.min(innerWidth - width - 6, rect.left + rect.width / 2 - width / 2))
-  const fitsBelow = rect.bottom + height + 10 <= innerHeight
-  const top = fitsBelow ? rect.bottom + 6 : Math.max(6, rect.top - height - 6)
+function interactiveAnchor(): DOMRect | undefined {
+  if (interactiveMode === 'needs-pill') return needsPillEl.getBoundingClientRect()
+  if (interactiveMode === 'unread-pill') return unreadPillEl.getBoundingClientRect()
+  if (interactiveMode === 'needs-seg') {
+    const btn = Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
+      (b) => b.dataset.nyKey === activeNeedSegKey
+    )
+    return btn?.getBoundingClientRect()
+  }
+  return undefined
+}
+function placePopover(rect: DOMRect, keepLeft = false) {
+  const margin = 6
+  const gap = 6
+  const above = Math.max(0, Math.floor(rect.top - margin - gap))
+  const below = Math.max(0, Math.floor(innerHeight - rect.bottom - margin - gap))
+  const tipText = $('tipText')
+  const popList = tipText.querySelector<HTMLElement>('.pop-list')
+  const currentHeight = tip.getBoundingClientRect().height
+  const extraText = Math.max(0, tipText.scrollHeight - tipText.clientHeight)
+  const extraList = popList ? Math.max(0, popList.scrollHeight - popList.clientHeight) : 0
+  const naturalHeight = Math.ceil(currentHeight + extraText + extraList)
+  const placeBelow = naturalHeight <= below || (naturalHeight > above && below >= above)
+  const space = placeBelow ? below : above
+  tip.style.setProperty('--pop-space', space + 'px')
+  const width = tip.offsetWidth
+  const height = tip.getBoundingClientRect().height
+  const currentLeft = parseFloat(tip.style.left)
+  const desiredLeft =
+    keepLeft && Number.isFinite(currentLeft) ? currentLeft : rect.left + rect.width / 2 - width / 2
+  const left = Math.max(margin, Math.min(innerWidth - width - margin, desiredLeft))
+  const top = placeBelow
+    ? Math.min(innerHeight - height - margin, rect.bottom + gap)
+    : Math.max(margin, rect.top - height - gap)
   tip.style.left = left + 'px'
-  tip.style.top = Math.max(6, Math.min(innerHeight - height - 6, top)) + 'px'
+  tip.style.top = top + 'px'
 }
 function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
   $('tipText').setAttribute('role', 'group')
@@ -1232,7 +1563,7 @@ function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
   tip.classList.add('interactive')
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
-  if (!fromTick && anchor) placePopover(anchor)
+  if (!resizingPopover && anchor) placePopover(anchor, fromTick)
 }
 function showNeedsPillTip(pin = false, fromTick = false) {
   if (drawer.open || upgrade.open) return dismiss()
@@ -1245,8 +1576,11 @@ function showNeedsPillTip(pin = false, fromTick = false) {
   interactiveMode = 'needs-pill'
   pinned = pin
   allParts.hidden = true
-  const active = currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
-  const ignoredCount = currentIgnoredActiveNeeds.length
+  const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
+  const active = localScope
+    ? currentActiveNeeds.slice().sort((a, b) => a.start - b.start || a.number - b.number)
+    : []
+  const ignoredCount = localScope ? currentIgnoredActiveNeeds.length : 0
   const rows = active
     .slice(0, 8)
     .map((n) => needRowHtml(n, 'active'))
@@ -1255,9 +1589,14 @@ function showNeedsPillTip(pin = false, fromTick = false) {
     active.length > 8
       ? `<div class="pop-sub">${t('moreNeeds', { records: recordsText(active.length - 8) })}</div>`
       : ''
+  const emptyCopy = !localScope
+    ? t('localNeedsOnly')
+    : ignoredCount > 0
+      ? t('noPending')
+      : t('noNeeds')
   const html = `
     <div class="pop-head"><strong>${t('needsNow', { records: recordsText(active.length) })}</strong><span class="pop-num">${ignoredCount ? t('ignored') + ' ' + ui.number(ignoredCount) : ''}</span></div>
-    <div class="pop-list">${rows || `<div class="pop-sub">${t('noPending')}</div>`}</div>
+    <div class="pop-list">${rows || `<div class="pop-sub">${emptyCopy}</div>`}</div>
     ${moreNote}
     <div class="pop-foot"><span>${t('removeHint')}</span><button type="button" class="pop-link" data-open-needs-drawer="1">${ignoredCount ? t('manage', { count: ignoredCount }) : t('seeDetails')}</button></div>`
   setInteractiveHtml(html, fromTick, $('needsPill').getBoundingClientRect())
@@ -1273,25 +1612,21 @@ function showUnreadPillTip(pin = false, fromTick = false) {
   interactiveMode = 'unread-pill'
   pinned = pin
   allParts.hidden = true
-  const list = currentUnreadReplies.slice(0, 10)
-  const rows = list
-    .map((r) => {
-      const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
-      const titleHtml = r.title
-        ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>`
-        : ''
-      const meta = t('replied', { time: tipClock(r.end), age: waitAge(now - r.end) })
-      return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${esc(meta)}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>${t('jump')}</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">${t('read')}</button></div></div>`
-    })
-    .join('')
+  const localScope = !currentScopeFilter.host || currentScopeFilter.host === 'local'
+  const list = localScope ? currentUnreadReplies.slice(0, 10) : []
+  const totalUnread = localScope ? currentUnreadReplies.length : 0
+  const rows = list.map((r) => unreadRowHtml(r)).join('')
+  const emptyCopy = localScope ? t('noUnread') : t('localUnreadOnly')
   const html = `
-    <div class="pop-head"><strong>${ui.count('reply', 'replies', currentUnreadReplies.length)}</strong></div>
+    <div class="pop-head"><strong>${ui.count('reply', 'replies', totalUnread)}</strong></div>
     <div class="pop-sub">${t('repliesHint')}</div>
-    <div class="pop-list">${rows}</div>
+    <div class="pop-list">${rows || `<div class="pop-sub">${emptyCopy}</div>`}</div>
     ${
-      currentUnreadReplies.length > 1
+      totalUnread > 1
         ? `<div class="pop-foot"><span>${t('clearOnOpen')}</span><button type="button" class="pop-link" data-dismiss-all-replies="${unreadVersion}">${t('readAll')}</button></div>`
-        : `<div class="pop-foot"><span>${t('jumpRead')}</span></div>`
+        : totalUnread === 1
+          ? `<div class="pop-foot"><span>${t('jumpRead')}</span></div>`
+          : ''
     }`
   setInteractiveHtml(html, fromTick, $('unreadPill').getBoundingClientRect())
 }
@@ -2142,13 +2477,14 @@ tip.addEventListener('pointerleave', () => {
 const needsPillEl = $<HTMLButtonElement>('needsPill')
 const unreadPillEl = $<HTMLButtonElement>('unreadPill')
 needsPillEl.addEventListener('pointerenter', (e) => {
-  if (e.pointerType !== 'mouse' || pinned) return
+  if (showOverviewBoard || e.pointerType !== 'mouse' || pinned) return
   showNeedsPillTip(false)
 })
 needsPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'needs-pill') scheduleDismiss()
 })
 needsPillEl.onclick = (e) => {
+  if (showOverviewBoard) return
   if (pinned && interactiveMode === 'needs-pill') dismiss()
   else {
     showNeedsPillTip(true)
@@ -2156,13 +2492,14 @@ needsPillEl.onclick = (e) => {
   }
 }
 unreadPillEl.addEventListener('pointerenter', (e) => {
-  if (e.pointerType !== 'mouse' || pinned) return
+  if (showOverviewBoard || e.pointerType !== 'mouse' || pinned) return
   showUnreadPillTip(false)
 })
 unreadPillEl.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode === 'unread-pill') scheduleDismiss()
 })
 unreadPillEl.onclick = (e) => {
+  if (showOverviewBoard) return
   if (pinned && interactiveMode === 'unread-pill') dismiss()
   else {
     showUnreadPillTip(true)
@@ -2172,7 +2509,7 @@ unreadPillEl.onclick = (e) => {
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer]'
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot]'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
@@ -2244,6 +2581,21 @@ function handleInteractiveAction(e: MouseEvent) {
 tip.onclick = (e) => {
   void handleInteractiveAction(e)
   if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
+}
+$('overviewBoard').onclick = (e) => {
+  if (handleInteractiveAction(e)) return
+  const botBtn = (e.target as Element).closest<HTMLButtonElement>('[data-open-bot]')
+  if (botBtn?.dataset.openBot) {
+    if (!e.detail && !centerHit(botBtn)) return
+    dismiss()
+    viewingNeeds = false
+    reviewing = false
+    reviewedCluster = undefined
+    selected = botBtn.dataset.openBot
+    limit = 30
+    render()
+    openDrawer(t('details'))
+  }
 }
 tip.addEventListener('keydown', (e) => {
   if (e.key !== 'Tab' || !cardTrigger) return
@@ -2735,7 +3087,9 @@ refresh.onclick = async () => {
 let frame = 0
 function scheduleLayout() {
   cancelAnimationFrame(frame)
-  frame = requestAnimationFrame(() => draw(visibleRows))
+  frame = requestAnimationFrame(() => {
+    if (showTimeline && viewport.clientWidth) draw(visibleRows)
+  })
 }
 // The dedicated blank editor is only a host for this live view. No document
 // content is consumed or modified. Relayout when Orca attaches the editor.
@@ -2743,9 +3097,27 @@ orca.document?.onDidChange(scheduleLayout)
 // A resize observer fires before paint. Deferring this particular redraw by
 // another frame exposes the previous ruler width in the new viewport.
 new ResizeObserver(() => {
-  if (viewport.clientWidth) draw(visibleRows)
+  if (showTimeline && viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
-window.addEventListener('resize', scheduleLayout)
+window.addEventListener('resize', () => {
+  scheduleLayout()
+  checkToggleResize()
+  if (!tip.hidden && !resizingPopover) {
+    const anchor = interactiveAnchor()
+    if (anchor) placePopover(anchor)
+  }
+})
+window.addEventListener(
+  'scroll',
+  () => {
+    if (!tip.hidden && !resizingPopover) {
+      const anchor = interactiveAnchor()
+      if (anchor) placePopover(anchor, true)
+      else if (hotMember) placeMemberCard(hotMember)
+    }
+  },
+  { passive: true }
+)
 async function readPreference() {
   const current = ++preferenceRevision
   try {
@@ -2774,6 +3146,26 @@ async function readFilters() {
     if (current === filterRevision && !composingSearch && !sameFilters(filters, saved)) applyFilters(saved)
   } catch {
     /* Keep the current filters if storage is unavailable. */
+  }
+}
+async function readShowOverview() {
+  const current = ++showOverviewRevision
+  try {
+    await showOverviewWrites
+    const enabled = (await orca.storage.get(showOverviewPreference)) === true
+    if (current === showOverviewRevision && showOverviewBoard !== enabled) applyShowOverview(enabled)
+  } catch {
+    /* Keep current overview visibility if storage is unavailable. */
+  }
+}
+async function readShowTimeline() {
+  const current = ++showTimelineRevision
+  try {
+    await showTimelineWrites
+    const enabled = (await orca.storage.get(showTimelinePreference)) !== false
+    if (current === showTimelineRevision && showTimeline !== enabled) applyShowTimeline(enabled)
+  } catch {
+    /* Keep current timeline visibility if storage is unavailable. */
   }
 }
 async function readShowNeeds() {
@@ -2905,7 +3297,7 @@ function centerHit(el: Element, r = el.getBoundingClientRect()) {
 }
 function visibleAction() {
   const active = document.activeElement
-  if (!active?.matches('#detail button, #detail .event, #tipText button')) return
+  if (!active?.matches('#detail button, #detail .event, #tipText button, #overviewBoard button')) return
   const rect = active.getBoundingClientRect()
   if (centerHit(active, rect)) return { attrs: active.cloneNode(false), rect }
 }
@@ -2932,7 +3324,11 @@ function refreshLanguage() {
   if (ui.locale === locale) return changed
   // :lang() can reflow the rows before we even update their text.
   const action = visibleAction()
-  const atEnd = [drawer, ...Array.from(tip.querySelectorAll('.pop-list'))].filter(
+  const atEnd = [
+    drawer,
+    ...Array.from(tip.querySelectorAll('.pop-list')),
+    ...Array.from(document.querySelectorAll('#overviewBoard .ov-list'))
+  ].filter(
     (el) => el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1
   )
   ui = createI18n(locale)
@@ -2953,6 +3349,8 @@ orca.on?.('theme', () => {
 if (orca.storage) {
   void readRange()
   void readFilters()
+  void readShowOverview()
+  void readShowTimeline()
   void readShowNeeds()
   void readShowDepth()
   void readGroupByFolder()
@@ -2963,6 +3361,8 @@ if (orca.storage) {
     if (key === preference) void readPreference()
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
+    if (key === showOverviewPreference) void readShowOverview()
+    if (key === showTimelinePreference) void readShowTimeline()
     if (key === showNeedsPreference) void readShowNeeds()
     if (key === showDepthPreference) void readShowDepth()
     if (key === groupByFolderPreference) void readGroupByFolder()
@@ -2988,6 +3388,8 @@ document.addEventListener('visibilitychange', () => {
     void readPreference()
     void readRange()
     void readFilters()
+    void readShowOverview()
+    void readShowTimeline()
     void readShowNeeds()
     void readShowDepth()
     void readGroupByFolder()

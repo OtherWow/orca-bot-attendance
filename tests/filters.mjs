@@ -384,8 +384,8 @@ try {
     await select('blank')
     assert.deepEqual(await ids(), [])
     assert.ok(await page.isVisible('#empty'))
-    assert.ok(await page.isHidden('#needsPill'))
-    assert.ok(await page.isHidden('#unreadPill'))
+    assert.equal(await page.innerText('#needsPill'), '等我确认 0')
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
     assert.equal(await page.locator('.needs-you-track').count(), 0)
     await page.click('#reset')
     assert.deepEqual(await saved(), defaults)
@@ -1291,19 +1291,19 @@ try {
   assert.equal((await page.evaluate(() => window.mock.jumpCalls.at(-1).kind)), 'group')
   await page.click('#unreadPill')
   await page.locator('#tip [data-dismiss-reply]').last().click()
-  assert.ok(await page.isHidden('#unreadPill'))
-  // Responsive check with pills + pinned track visible across widths in dark & light themes
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  // Responsive check with anchored pill strip + pinned track visible across widths in dark & light themes
   await page.evaluate(() => {
     localStorage.setItem('panel.dismissedReplies', '{}')
     window.mock.notify({ key: 'panel.dismissedReplies' })
   })
-  await page.locator('#unreadPill').waitFor()
+  await page.waitForFunction(() => document.getElementById('unreadPill')?.textContent === '已答复待看 2')
   for (const light of [false, true]) {
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
     for (const width of [280, 320, 390, 673, 1080, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '.signal', '#tools', 'footer'].filter((s) => {
+        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
           const el = document.querySelector(s)
           return el.scrollWidth > el.clientWidth + 1
         })
@@ -1314,6 +1314,1158 @@ try {
     await checkContrast(page.locator('#unreadPill'))
   }
   console.log('PASS needs-you track, hover-bridge popover, ignore/restore, unread replies, jump and responsive contrast')
+
+  // Verify anchored 3-column overview board (zero vertical jump, exact native pill text) & collapsible timeline toggle.
+  await page.evaluate(() => document.documentElement.classList.remove('light'))
+  await page.setViewportSize({ width: 1080, height: 800 })
+  // Header never contains a duplicate .signal pill row; anchored #overviewBoard starts collapsed as slim pill strip
+  assert.equal(await page.locator('header .signal').count(), 0)
+  assert.equal(await page.locator('header #active, header #needsPill, header #unreadPill').count(), 0)
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  assert.ok(await page.isHidden('#ovWorkingList'))
+  assert.ok(await page.isHidden('#ovNeedsList'))
+  assert.ok(await page.isHidden('#ovUnreadList'))
+  assert.ok(await page.isHidden('#timelineSummary'))
+  assert.ok(await page.isVisible('#tools'))
+  assert.ok(await page.isVisible('#viewport'))
+  assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'false')
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'false')
+  assert.equal(await page.innerText('#toggleOverviewBar'), '展开')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '收起')
+  // Right-aligned toggle buttons align vertically underneath each other
+  const [ovRight, tlRight] = await page.evaluate(() => [
+    document.getElementById('toggleOverviewBar').getBoundingClientRect().right,
+    document.getElementById('toggleTimelineBar').getBoundingClientRect().right
+  ])
+  assert.ok(Math.abs(ovRight - tlRight) <= 1, 'toggle buttons must right-align: ' + ovRight + ' vs ' + tlRight)
+  const collapsedActiveText = await page.innerText('#active')
+  assert.match(collapsedActiveText, /进行中 ≥?5 · 6 并发/)
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+
+  // Measure vertical position of the 3 pills before expanding to verify zero jump!
+  const pillTopsBefore = await page.evaluate(() =>
+    ['active', 'needsPill', 'unreadPill'].map((id) => document.getElementById(id).getBoundingClientRect().top)
+  )
+
+  // Expand via inline 「展开」 button: same 3 pills stay anchored in place with exact same text, lists expand straight downward
+  await page.click('#toggleOverviewBar')
+  assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'true')
+  assert.equal(await page.innerText('#toggleOverviewBar'), '收起')
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showOverviewBoard'))), true)
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#ovWorkingList'))
+  assert.ok(await page.isVisible('#ovNeedsList'))
+  assert.ok(await page.isVisible('#ovUnreadList'))
+  const pillTopsAfter = await page.evaluate(() =>
+    ['active', 'needsPill', 'unreadPill'].map((id) => document.getElementById(id).getBoundingClientRect().top)
+  )
+  for (let i = 0; i < 3; i++) {
+    assert.ok(
+      Math.abs(pillTopsAfter[i] - pillTopsBefore[i]) <= 1,
+      'pill ' + i + ' jumped vertically: ' + pillTopsBefore[i] + ' -> ' + pillTopsAfter[i]
+    )
+  }
+  // Exact native pill wording & styling preserved unchanged when expanded (including · 6 并发)
+  assert.equal(await page.innerText('#active'), collapsedActiveText)
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+  assert.equal(await page.locator('#overviewBoard .ov-count').count(), 0)
+
+  const colWorking = page.locator('#overviewBoard .ov-col[data-col="working"]')
+  const colNeeds = page.locator('#overviewBoard .ov-col[data-col="needs"]')
+  const colUnread = page.locator('#overviewBoard .ov-col[data-col="unread"]')
+  for (const col of [colWorking, colNeeds, colUnread]) {
+    const hasDot = await col.locator('.ov-head .ov-pill').evaluate((el) => {
+      const before = getComputedStyle(el, '::before')
+      const style = getComputedStyle(el)
+      return before.width === '6px' && before.height === '6px' && parseFloat(style.borderTopWidth) >= 1
+    })
+    assert.ok(hasDot, 'column header pill must reuse native pill dot + border styling')
+  }
+  // Local active Bot shows concurrency badge ×2 and local jump button; remote Bots show host label and NO jump button
+  const localWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Local' })
+  assert.equal(await localWorkingRow.locator('.ov-concur').innerText(), '×2')
+  assert.equal(await localWorkingRow.locator('.tag', { hasText: '本机组' }).count(), 1)
+  assert.equal(await localWorkingRow.locator('[data-jump-kind="bot"]').count(), 1)
+  const remoteWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Z' })
+  assert.match(await remoteWorkingRow.locator('.ov-host').innerText(), /配对 · Orchid/)
+  assert.equal(await remoteWorkingRow.locator('[data-jump-kind]').count(), 0, 'remote Bot must not show local jump button')
+  // Local working Bot jump & Bot detail drawer trigger work via overview board delegation
+  const jumpsBefore = await page.evaluate(() => window.mock.jumpCalls.length)
+  await localWorkingRow.locator('[data-jump-kind="bot"]').click()
+  assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 1)
+  assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls.at(-1)), { kind: 'bot', botId: local.id })
+  await localWorkingRow.locator('[data-open-bot]').click()
+  await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
+  await page.click('#close')
+
+  // Expanded pills are non-interactive (out of Tab order) and do not open redundant popovers on hover/click
+  assert.equal(await page.locator('#needsPill').evaluate((el) => el.tabIndex), -1)
+  assert.equal(await page.locator('#unreadPill').evaluate((el) => el.tabIndex), -1)
+  assert.equal(await page.getAttribute('#needsPill', 'aria-disabled'), 'true')
+  assert.equal(await page.getAttribute('#unreadPill', 'aria-disabled'), 'true')
+  const needsPillBox = await page.locator('#needsPill').boundingBox()
+  await page.mouse.move(needsPillBox.x + needsPillBox.width / 2, needsPillBox.y + needsPillBox.height / 2)
+  assert.ok(await page.isHidden('#tip'))
+  await page.mouse.click(needsPillBox.x + needsPillBox.width / 2, needsPillBox.y + needsPillBox.height / 2)
+  assert.ok(await page.isHidden('#tip'))
+  const unreadPillBox = await page.locator('#unreadPill').boundingBox()
+  await page.mouse.click(unreadPillBox.x + unreadPillBox.width / 2, unreadPillBox.y + unreadPillBox.height / 2)
+  assert.ok(await page.isHidden('#tip'))
+
+  // Needs column inline actions: jump, ignore, and drawer restore
+  await colNeeds.locator('[data-jump-kind]').first().click()
+  assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 2)
+  await colNeeds.locator('[data-ignore-need="ny-1"]').click()
+  assert.equal(await page.innerText('#needsPill'), '等我确认 1')
+  assert.match(await colNeeds.locator('[data-open-needs-drawer]').innerText(), /管理已忽略 \(1\)/)
+  await colNeeds.locator('[data-open-needs-drawer]').click()
+  await page.getByRole('dialog', { name: '等我确认' }).waitFor()
+  await page.locator('#detail [data-restore-need="ny-1"]').click()
+  await page.click('#close')
+  assert.equal(await page.innerText('#needsPill'), '等我确认 2')
+
+  // Unread column inline actions: jump (marks read + jumps), single dismiss, and mark all read
+  await colUnread.locator('[data-jump-kind="group"]').click()
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
+  assert.equal(await page.evaluate(() => window.mock.jumpCalls.at(-1).kind), 'group')
+  await colUnread.locator('[data-dismiss-reply]').first().click()
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  assert.match(await colUnread.locator('.ov-empty').innerText(), /暂无已答复待看会话/)
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await colUnread.locator('[data-dismiss-all-replies]').waitFor()
+  await colUnread.locator('[data-dismiss-all-replies]').click()
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await colUnread.locator('[data-dismiss-all-replies]').waitFor()
+
+  // Escaping check: HTML payloads in Bot name, remote host, group name, need title and unread title never inject DOM
+  const xss = '<img src=x onerror=alert(1)> & "test"'
+  const xssBook = {
+    ...withSignals,
+    hostNames: { peer: 'Host ' + xss },
+    bots: [
+      { ...local, name: 'Local ' + xss },
+      { ...peer[0], name: 'Peer ' + xss }
+    ],
+    groups: [
+      { id: 'home', name: 'Grp ' + xss, host: 'local', workspace: 'folder:00000000-1111-2222-3333-444444444441', members: [local.id], complete: true },
+      { id: 'team', name: 'PeerGrp ' + xss, host: 'peer', members: [peer[0].id], complete: true }
+    ],
+    sessions: [
+      { ...session(local, 'home', 'working', 15), sid: 'xss-local-1' },
+      { ...session(peer[0], 'team', 'working', 10), sid: 'xss-peer-1' }
+    ],
+    needsYou: [
+      { uid: 'ny-xss', number: 301, bot: local.id, group: 'home', chatId: 'chat-xss', title: 'Need ' + xss, start: now - 600_000, end: 0 }
+    ],
+    unreadReplies: [
+      { key: local.id + '|chat-xss', bot: local.id, group: 'home', sid: 'chat-xss', title: 'Reply ' + xss, end: now - 120_000, ackAt: 0 }
+    ]
+  }
+  await refreshSnapshot(pack(xssBook))
+  assert.equal(await page.locator('#overviewBoard img').count(), 0, 'XSS payload must not inject elements')
+  assert.ok((await colWorking.innerText()).includes('Local ' + xss))
+  assert.ok((await colWorking.innerText()).includes('Peer ' + xss))
+  assert.ok((await colNeeds.innerText()).includes('Need ' + xss))
+  assert.ok((await colUnread.innerText()).includes('Reply ' + xss))
+  await refreshSnapshot(pack(withSignals))
+
+  // Remote host filter scopes working column to remote Bots and shows local-only copy in needs/unread
+  await page.click('#filter')
+  await page.selectOption('#host', 'peer')
+  assert.equal(await colWorking.locator('[data-jump-kind]').count(), 0)
+  assert.match(await colNeeds.locator('.ov-empty').innerText(), /仅统计本机确认事项/)
+  assert.match(await colUnread.locator('.ov-empty').innerText(), /仅展示本机未读答复/)
+  await page.selectOption('#host', '')
+  await page.click('#filter')
+
+  // Responsive layout check: 3 equal columns at >= 720px, 1 stacked column at < 720px, zero overflow, dark & light themes
+  for (const light of [false, true]) {
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    for (const width of [280, 320, 390, 673, 720, 1080, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      const boxes = await page.locator('#overviewBoard .ov-col').evaluateAll((els) =>
+        els.map((el) => {
+          const r = el.getBoundingClientRect()
+          return { left: r.left, top: r.top, width: r.width, sw: el.scrollWidth, cw: el.clientWidth }
+        })
+      )
+      assert.equal(boxes.length, 3)
+      if (width >= 720) {
+        assert.ok(
+          Math.max(...boxes.map((b) => b.top)) - Math.min(...boxes.map((b) => b.top)) <= 2,
+          '3 columns must align side-by-side at ' + width + 'px'
+        )
+        assert.ok(boxes[0].left < boxes[1].left && boxes[1].left < boxes[2].left)
+      } else {
+        assert.ok(
+          Math.max(...boxes.map((b) => b.left)) - Math.min(...boxes.map((b) => b.left)) <= 2,
+          'narrow sidebar must stack columns vertically at ' + width + 'px'
+        )
+        assert.ok(boxes[0].top < boxes[1].top && boxes[1].top < boxes[2].top)
+      }
+      const overflow = await page.evaluate(() =>
+        ['html', 'header', '#overviewBoard', 'footer', ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)].filter((s) => {
+          const el = document.querySelector(s)
+          return el && el.scrollWidth > el.clientWidth + 1
+        })
+      )
+      assert.deepEqual(overflow, [], 'overview board overflow at ' + width + 'px')
+    }
+    await checkContrast(colWorking.locator('.ov-pill'), false)
+    await checkContrast(colNeeds.locator('.ov-pill'), false)
+    await checkContrast(colUnread.locator('.ov-pill'), false)
+    await checkContrast(page.locator('#toggleOverviewBar'))
+    await checkContrast(page.locator('#toggleTimelineBar'))
+  }
+  await page.evaluate(() => document.documentElement.classList.remove('light'))
+  await page.setViewportSize({ width: 1080, height: 800 })
+
+  // Disable timeline via 「自定义」 switch: collapses chart into slim matching bar, persists, keeps overview + footer visible
+  await page.click('#filter')
+  await page.click('#toggleTimeline')
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'false')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '展开')
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), false)
+  assert.ok(await page.isVisible('#tools'))
+  assert.ok(await page.isVisible('#timelineSummary'))
+  assert.match(await page.innerText('#timelineSummary'), /工作时间轴\s*已收起/)
+  assert.ok(await page.isHidden('#tools .legend'))
+  assert.ok(await page.isHidden('#tools .range'))
+  assert.ok(await page.isHidden('#viewport'))
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#version'))
+  assert.ok(await page.isVisible('#updates'))
+
+  // Reload preserves both showOverviewBoard=true and showTimeline=false
+  await reload()
+  await refreshSnapshot(pack(withSignals))
+  assert.equal(await page.getAttribute('#toggleOverview', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'false')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'false')
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#timelineSummary'))
+  assert.ok(await page.isHidden('#viewport'))
+
+  // Cross-panel storage sync collapses overview while timeline is OFF -> symmetrical slim bars right-aligned with zero overflow
+  await page.evaluate(() => {
+    localStorage.setItem('panel.showOverviewBoard', 'false')
+    window.mock.notify({ key: 'panel.showOverviewBoard' })
+  })
+  await page.waitForFunction(() => document.getElementById('overviewBoard')?.classList.contains('is-collapsed'))
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  assert.ok(await page.isVisible('#timelineSummary'))
+  assert.ok(await page.isHidden('#viewport'))
+  assert.equal(await page.innerText('#toggleOverviewBar'), '展开')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '展开')
+  for (const light of [false, true]) {
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    for (const width of [280, 320, 390, 673, 720, 1080, 1440]) {
+      await page.setViewportSize({ width, height: 800 })
+      const [r1, r2] = await page.evaluate(() => [
+        document.getElementById('toggleOverviewBar').getBoundingClientRect().right,
+        document.getElementById('toggleTimelineBar').getBoundingClientRect().right
+      ])
+      assert.ok(Math.abs(r1 - r2) <= 1, 'collapsed toggle buttons misaligned at ' + width + 'px: ' + r1 + ' vs ' + r2)
+      const overflow = await page.evaluate(() =>
+        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
+          const el = document.querySelector(s)
+          return el && el.scrollWidth > el.clientWidth + 1
+        })
+      )
+      assert.deepEqual(overflow, [], 'both-collapsed overflow at ' + width + 'px')
+    }
+    await checkContrast(page.locator('.timeline-title'), false)
+    await checkContrast(page.locator('.timeline-muted'), false)
+    await checkContrast(page.locator('#toggleTimelineBar'))
+  }
+  await page.evaluate(() => document.documentElement.classList.remove('light'))
+  await page.setViewportSize({ width: 1080, height: 800 })
+  // Inline timeline bar toggle expands timeline cleanly and syncs with 「自定义」 switch + storage
+  await page.click('#toggleTimelineBar')
+  assert.ok(await page.isHidden('#timelineSummary'))
+  assert.ok(await page.isVisible('#viewport'))
+  assert.ok(await page.isVisible('#tools .legend'))
+  assert.ok(await page.isVisible('#tools .range'))
+  assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
+  assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true')
+  assert.equal(await page.innerText('#toggleTimelineBar'), '收起')
+  assert.equal(await page.locator('button.member').count(), withSignals.bots.length)
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), true)
+  // Verify collapsing back preserves exact vertical position and restores pill click popovers
+  const pillTopsCollapsedAgain = await page.evaluate(() =>
+    ['active', 'needsPill', 'unreadPill'].map((id) => document.getElementById(id).getBoundingClientRect().top)
+  )
+  for (let i = 0; i < 3; i++) {
+    assert.ok(Math.abs(pillTopsCollapsedAgain[i] - pillTopsBefore[i]) <= 1)
+  }
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive').waitFor()
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tip'))
+  console.log('PASS anchored 3-column overview board, zero jump, native pills, collapsible timeline, escaping, delegation, persistence and responsive layout')
+
+  // Regression 1: Narrow & boundary scroll (390px, 719px, 720px) with 13 items per column using real mouse wheel
+  const denseBots = Array.from({ length: 13 }, (_, i) =>
+    bot('local', 'Dense Bot ' + String(i + 1).padStart(2, '0'))
+  )
+  const denseBook = {
+    ...withSignals,
+    bots: denseBots,
+    groups: [
+      {
+        id: 'home',
+        name: '本机组',
+        host: 'local',
+        workspace: 'folder:00000000-1111-2222-3333-444444444441',
+        members: denseBots.map((b) => b.id),
+        complete: true
+      }
+    ],
+    sessions: denseBots.map((b, i) => ({
+      ...session(b, 'home', 'working', 30 - i),
+      sid: 'dense-s-' + (i + 1)
+    })),
+    needsYou: Array.from({ length: 13 }, (_, i) => ({
+      uid: 'dense-ny-' + (i + 1),
+      number: 400 + i + 1,
+      bot: denseBots[i].id,
+      group: 'home',
+      chatId: 'dense-chat-' + (i + 1),
+      title: '确认项 #' + (i + 1),
+      start: now - (20 - i) * 60_000,
+      end: 0
+    })),
+    unreadReplies: Array.from({ length: 13 }, (_, i) => ({
+      key: denseBots[i].id + '|dense-unread-' + (i + 1),
+      bot: denseBots[i].id,
+      group: '',
+      sid: 'dense-unread-' + (i + 1),
+      title: '未读答复 #' + (i + 1),
+      end: now - (20 - i) * 60_000,
+      ackAt: 0
+    }))
+  }
+  await refreshSnapshot(pack(denseBook))
+  await page.click('#toggleOverviewBar')
+  await page.click('#toggleTimelineBar')
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isHidden('#viewport'))
+  for (const width of [390, 719, 720]) {
+    await page.setViewportSize({ width, height: 800 })
+    await page.evaluate(() => {
+      localStorage.setItem('panel.dismissedReplies', '{}')
+      window.mock.notify({ key: 'panel.dismissedReplies' })
+    })
+    await page.waitForFunction(() => document.querySelectorAll('#ovUnreadList .pop-row').length === 13)
+    for (const listId of ['ovWorkingList', 'ovNeedsList', 'ovUnreadList']) {
+      await page.evaluate((id) => {
+        document.getElementById(id).scrollTop = 0
+      }, listId)
+      const listLoc = page.locator('#' + listId)
+      const metrics = await listLoc.evaluate((el) => ({
+        ch: el.clientHeight,
+        sh: el.scrollHeight,
+        oy: getComputedStyle(el).overflowY
+      }))
+      assert.equal(metrics.oy, 'auto', listId + ' must have overflow-y: auto at ' + width + 'px')
+      assert.ok(metrics.sh > metrics.ch, listId + ' must overflow vertically at ' + width + 'px')
+      const box = await listLoc.boundingBox()
+      await page.mouse.move(box.x + box.width / 2, box.y + Math.min(box.height / 2, 40))
+      for (let step = 0; step < 12; step++) {
+        const atBottom = await listLoc.evaluate((el) => el.scrollTop + el.clientHeight >= el.scrollHeight - 2)
+        if (atBottom) break
+        await page.mouse.wheel(0, 260)
+      }
+      const after = await listLoc.evaluate((el) => ({
+        st: el.scrollTop,
+        ch: el.clientHeight,
+        sh: el.scrollHeight
+      }))
+      assert.ok(
+        after.st > 0 && after.st + after.ch >= after.sh - 2,
+        listId + ' failed to wheel-scroll to bottom at ' + width + 'px: ' + JSON.stringify(after)
+      )
+      const lastJump = listLoc.locator('.pop-row').last().locator('[data-jump-kind]')
+      const jumpsBeforeScroll = await page.evaluate(() => window.mock.jumpCalls.length)
+      await lastJump.click()
+      assert.equal(
+        await page.evaluate(() => window.mock.jumpCalls.length),
+        jumpsBeforeScroll + 1,
+        'clicking last item in ' + listId + ' at ' + width + 'px must trigger jump'
+      )
+    }
+  }
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  console.log('PASS regression 1: real mouse wheel scrolls to & clicks 13th item in all 3 columns at 390/719/720px')
+
+  // Regression 2: Live per-second timer refresh preserves exact DOM nodes (===), keyboard focus, and held mouse clicks
+  await page.setViewportSize({ width: 1080, height: 800 })
+  await refreshSnapshot(pack(withSignals))
+  // Focus working Bot name, advance live clock + wait across a real 1s tick, assert exact node identity (===)
+  const workingBotLink = page.locator('#ovWorkingList .ov-bot-link').first()
+  await workingBotLink.focus()
+  const workingMetaBefore = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  await page.evaluate(() => {
+    window.__focusedNode = document.activeElement
+  })
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.waitForTimeout(1250)
+  const workingMetaAfter = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  assert.notEqual(workingMetaAfter, workingMetaBefore, 'live tick must update working elapsed meta in place')
+  assert.equal(
+    await page.evaluate(() => document.activeElement === window.__focusedNode),
+    true,
+    'focus on working Bot name must survive live 1s refresh with exact DOM node identity'
+  )
+  // Focus buttons in needs & unread columns across a minute rollover so waitAge changes in place (staying within LOCAL_TTL)
+  for (const [idx, selector] of ['#ovNeedsList [data-ignore-need]', '#ovUnreadList [data-dismiss-reply]'].entries()) {
+    const btn = page.locator(selector).first()
+    await btn.focus()
+    const metaSel = idx === 0 ? '#ovNeedsList .pop-meta' : '#ovUnreadList .pop-meta'
+    const metaBefore = await page.locator(metaSel).first().innerText()
+    await page.evaluate(() => {
+      window.__focusedNode = document.activeElement
+    })
+    await page.clock.setFixedTime(new Date(now + (idx === 0 ? 62_000 : 65_000)))
+    await page.waitForTimeout(1250)
+    const metaAfter = await page.locator(metaSel).first().innerText()
+    if (idx === 0) assert.notEqual(metaAfter, metaBefore, 'waitAge meta must update in place on minute rollover')
+    assert.equal(
+      await page.evaluate(() => document.activeElement === window.__focusedNode),
+      true,
+      'focus on ' + selector + ' must survive live timer refresh with exact DOM node identity'
+    )
+  }
+  // Hold mouse down on a working 「跳转」 button across a live 1s tick, then release -> click must fire!
+  await page.clock.setFixedTime(new Date(now + 68_000))
+  const workingJump = page.locator('#ovWorkingList [data-jump-kind="bot"]').first()
+  const jumpBox = await workingJump.boundingBox()
+  const jumpsBeforeHold = await page.evaluate(() => window.mock.jumpCalls.length)
+  const holdMetaBefore = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  await page.mouse.move(jumpBox.x + jumpBox.width / 2, jumpBox.y + jumpBox.height / 2)
+  await page.mouse.down()
+  await page.clock.setFixedTime(new Date(now + 71_000))
+  await page.waitForTimeout(1250)
+  const holdMetaAfter = await page.locator('#ovWorkingList .pop-meta').first().innerText()
+  assert.notEqual(holdMetaAfter, holdMetaBefore, 'tick must fire while mouse is held down')
+  await page.mouse.up()
+  assert.equal(
+    await page.evaluate(() => window.mock.jumpCalls.length),
+    jumpsBeforeHold + 1,
+    'holding mouse down across 1s tick and releasing must still fire jump click'
+  )
+  await page.clock.setFixedTime(new Date(now))
+  console.log('PASS regression 2: live timer ticks preserve DOM node identity (===), keyboard focus and held mouse clicks')
+
+  // Regression 3: Short viewport (390x600) with 自定义 + 三栏总览 + 时间轴 ALL expanded keeps timeline usable & footer unclipped
+  await page.setViewportSize({ width: 390, height: 600 })
+  await page.click('#toggleTimelineBar')
+  await page.click('#filter')
+  assert.ok(await page.isVisible('#filters'))
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#viewport'))
+  const shortMetrics = await page.evaluate(() => {
+    const vp = document.getElementById('viewport').getBoundingClientRect()
+    const scale = document.querySelector('#chart .scale').getBoundingClientRect()
+    const firstRow = document.querySelector('#chart .track:not(.scale)').getBoundingClientRect()
+    return {
+      vpHeight: vp.height,
+      scaleHeight: scale.height,
+      rowHeight: firstRow.height,
+      docScrollHeight: document.documentElement.scrollHeight
+    }
+  })
+  assert.ok(
+    shortMetrics.vpHeight >= shortMetrics.scaleHeight + shortMetrics.rowHeight,
+    'timeline viewport must fit axis + at least 1 row at 390x600: ' + JSON.stringify(shortMetrics)
+  )
+  assert.ok(shortMetrics.docScrollHeight > 600, 'outer page must scroll vertically at 390x600 when all sections are expanded')
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+  const footerBox = await page.evaluate(() => {
+    const f = document.querySelector('footer').getBoundingClientRect()
+    const b = document.getElementById('board').getBoundingClientRect()
+    return { top: f.top, bottom: f.bottom, height: f.height, boardBottom: b.bottom }
+  })
+  assert.ok(footerBox.height >= 24 && footerBox.top >= 0 && footerBox.bottom <= 601, 'footer must be visible after outer scroll: ' + JSON.stringify(footerBox))
+  assert.ok(footerBox.bottom <= footerBox.boardBottom + 1, 'footer must not be clipped by #board')
+  await page.evaluate(() => window.scrollTo(0, 0))
+  await page.click('#filter')
+  console.log('PASS regression 3: 390x600 with filters + overview + timeline keeps timeline >= axis+1 row and footer unclipped via outer scroll')
+
+  // Regression 4: Pinned zero-count empty popovers stay open across refreshes & live ticks
+  await page.setViewportSize({ width: 1080, height: 800 })
+  await page.click('#toggleOverviewBar')
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  const emptySignals = { ...book, needsYou: [], unreadReplies: [] }
+  await refreshSnapshot(pack(emptySignals))
+  assert.equal(await page.innerText('#needsPill'), '等我确认 0')
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  // Pin zero-count needsPill open, trigger background update refresh + live 1s tick -> stays open!
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive.pinned').waitFor()
+  assert.match(await page.locator('#tip').innerText(), /当前没有待你确认的事项/)
+  await page.evaluate(() => window.mock.update())
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.waitForTimeout(1250)
+  assert.ok(await page.isVisible('#tip.interactive.pinned'), 'pinned 0-count needs popover must stay open across refresh & tick')
+  assert.match(await page.locator('#tip').innerText(), /当前没有待你确认的事项/)
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#tip'))
+  // Pin zero-count unreadPill open, trigger background update refresh + live 1s tick -> stays open, closes on outside click!
+  await page.click('#unreadPill')
+  await page.locator('#tip.interactive.pinned').waitFor()
+  assert.match(await page.locator('#tip').innerText(), /暂无已答复待看会话/)
+  await page.evaluate(() => window.mock.update())
+  await page.clock.setFixedTime(new Date(now + 4000))
+  await page.waitForTimeout(1250)
+  assert.ok(await page.isVisible('#tip.interactive.pinned'), 'pinned 0-count unread popover must stay open across refresh & tick')
+  assert.match(await page.locator('#tip').innerText(), /暂无已答复待看会话/)
+  await page.click('#heading')
+  assert.ok(await page.isHidden('#tip'))
+  await page.clock.setFixedTime(new Date(now))
+  console.log('PASS regression 4: pinned 0-count empty popovers stay open across refresh & live ticks and dismiss cleanly')
+
+  // Round 2 Regression 5: 390x600 collapsed overview + Customize open + 13 bots/14 active/13 needs/13 unread ->
+  // hovering lower-right of pill for 125ms+ never covers trigger pill; clicking in place pins card without accidental jump/dismiss.
+  const round2Book = {
+    ...denseBook,
+    folders: [
+      { id: 'f-core', name: 'Core Team', color: '#4ea1ff', keys: denseBots.slice(0, 6).map((b) => b.id) },
+      { id: 'f-ops', name: 'Ops Watch', color: '#39d353', keys: denseBots.slice(6, 11).map((b) => b.id) }
+    ],
+    sessions: [
+      ...denseBook.sessions,
+      { ...session(denseBots[0], 'home', 'working', 35), sid: 'dense-s-1-extra' }
+    ],
+    history: [
+      {
+        bot: denseBots[0].id,
+        sid: 'r2-partial',
+        group: 'home',
+        start: 0,
+        end: now - 1800_000,
+        until: now - 1800_000,
+        result: 'lost'
+      }
+    ]
+  }
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await refreshSnapshot(pack(round2Book))
+  await page.setViewportSize({ width: 390, height: 600 })
+  assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
+  assert.ok(await page.isVisible('#viewport'))
+  await page.click('#filter')
+  assert.ok(await page.isVisible('#filters'))
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 13')
+  assert.equal(await page.innerText('#needsPill'), '等我确认 13')
+  for (const pillId of ['unreadPill', 'needsPill']) {
+    await page.mouse.move(1, 1)
+    await page.keyboard.press('Escape')
+    if (await page.isHidden('#filters')) await page.click('#filter')
+    const pBox = await page.locator('#' + pillId).boundingBox()
+    const clickX = pBox.x + pBox.width * 0.63
+    const clickY = pBox.y + pBox.height * 0.83
+    const jumpsBeforeHover = await page.evaluate(() => window.mock.jumpCalls.length)
+    const dismissedBefore = await page.evaluate(() => localStorage.getItem('panel.dismissedReplies'))
+    await page.mouse.move(clickX, clickY)
+    await page.locator('#tip.interactive').waitFor()
+    await page.waitForTimeout(150)
+    const clearance = await page.evaluate(
+      ({ pillId, x, y }) => {
+        const pill = document.getElementById(pillId)
+        const p = pill.getBoundingClientRect()
+        const t = document.getElementById('tip').getBoundingClientRect()
+        const hit = document.elementFromPoint(x, y)
+        return {
+          pTop: p.top,
+          pBottom: p.bottom,
+          tTop: t.top,
+          tBottom: t.bottom,
+          clear: t.bottom <= p.top + 0.5 || t.top >= p.bottom - 0.5,
+          inside: t.top >= 5 && t.bottom <= innerHeight - 5,
+          hitIsPill: pill.contains(hit)
+        }
+      },
+      { pillId, x: clickX, y: clickY }
+    )
+    assert.ok(clearance.clear && clearance.inside && clearance.hitIsPill, pillId + ' popover overlapped trigger: ' + JSON.stringify(clearance))
+    await page.mouse.click(clickX, clickY)
+    assert.ok(await page.isVisible('#tip.interactive.pinned'), pillId + ' click in place must pin popover')
+    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBeforeHover, pillId + ' click must not trigger jump')
+    assert.equal(
+      await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')),
+      dismissedBefore,
+      pillId + ' click must not write panel.dismissedReplies'
+    )
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 13')
+    await page.mouse.click(clickX, clickY)
+    assert.ok(await page.isHidden('#tip'))
+  }
+  console.log('PASS regression 5 (R2-a): 390x600 hover popover stays clear of trigger pill; click in place pins without misclick')
+
+  // Round 2 Regression 6: Short-window (390x600) pinned 0-item / 1-item popover growing to 13 items recalculates
+  // position & max-height while preserving user resize width, focus, and reachable bottom actions.
+  const pushSnapshot = async (payload, waitText, panel = page) => {
+    await panel.evaluate((value) => {
+      window.mock.payload = value
+      window.mock.update()
+    }, payload)
+    if (waitText) await panel.waitForFunction(([id, txt]) => document.getElementById(id)?.textContent === txt, waitText)
+  }
+  const oneSignalBook = {
+    ...round2Book,
+    needsYou: round2Book.needsYou.slice(0, 1),
+    unreadReplies: []
+  }
+  await refreshSnapshot(pack(oneSignalBook))
+  await page.click('#unreadPill')
+  await page.locator('#tip.interactive.pinned').waitFor()
+  // Set a custom resized width and verify it survives content growth
+  await page.evaluate(() => {
+    const tip = document.getElementById('tip')
+    tip.style.setProperty('--pop-w', '360px')
+  })
+  await pushSnapshot(pack(round2Book), ['unreadPill', '已答复待看 13'])
+  const unreadGrown = await page.evaluate(() => {
+    const tip = document.getElementById('tip')
+    const r = tip.getBoundingClientRect()
+    const pill = document.getElementById('unreadPill').getBoundingClientRect()
+    const btn = tip.querySelector('[data-dismiss-all-replies]')
+    const br = btn?.getBoundingClientRect()
+    const hit = br ? document.elementFromPoint(br.x + br.width / 2, br.y + br.height / 2) : null
+    const list = tip.querySelector('.pop-list')
+    return {
+      popW: tip.style.getPropertyValue('--pop-w'),
+      inside: r.top >= 5 && r.bottom <= 595,
+      clear: r.bottom <= pill.top + 0.5 || r.top >= pill.bottom - 0.5,
+      listScrollable: !!list && list.scrollHeight > list.clientHeight,
+      btnReachable: !!br && br.top >= 0 && br.bottom <= 600 && btn.contains(hit)
+    }
+  })
+  assert.equal(unreadGrown.popW, '360px', 'user resize width must be preserved across growth')
+  assert.ok(
+    unreadGrown.inside && unreadGrown.clear && unreadGrown.listScrollable && unreadGrown.btnReachable,
+    'grown unread popover must fit 600px viewport with reachable bottom action: ' + JSON.stringify(unreadGrown)
+  )
+  await page.locator('#tip [data-dismiss-all-replies]').click()
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  // Repeat for 1-item -> 13-item needsPill popover
+  await refreshSnapshot(pack(oneSignalBook))
+  await page.click('#needsPill')
+  await page.locator('#tip.interactive.pinned').waitFor()
+  await page.locator('#tip [data-ignore-need]').first().focus()
+  await pushSnapshot(pack(round2Book), ['needsPill', '等我确认 13'])
+  const needsGrown = await page.evaluate(() => {
+    const tip = document.getElementById('tip')
+    const r = tip.getBoundingClientRect()
+    const pill = document.getElementById('needsPill').getBoundingClientRect()
+    const link = tip.querySelector('[data-open-needs-drawer]')
+    const lr = link?.getBoundingClientRect()
+    const hit = lr ? document.elementFromPoint(lr.x + lr.width / 2, lr.y + lr.height / 2) : null
+    return {
+      inside: r.top >= 5 && r.bottom <= 595,
+      clear: r.bottom <= pill.top + 0.5 || r.top >= pill.bottom - 0.5,
+      focusKept: document.activeElement?.matches('#tip [data-ignore-need]'),
+      linkReachable: !!lr && lr.top >= 0 && lr.bottom <= 600 && link.contains(hit)
+    }
+  })
+  assert.ok(
+    needsGrown.inside && needsGrown.clear && needsGrown.focusKept && needsGrown.linkReachable,
+    'grown needs popover must preserve focus and keep footer link reachable: ' + JSON.stringify(needsGrown)
+  )
+  await page.locator('#tip [data-open-needs-drawer]').click()
+  await page.getByRole('dialog').waitFor()
+  await page.click('#close')
+  console.log('PASS regression 6 (R2-b): 390x600 popover growth (0/1 -> 13 items) recalculates height/position with reachable bottom actions')
+
+  // Round 2 Regression 7: 390x600 with Customize + Overview + Timeline all open keeps footer & #updates unclipped
+  // and clickable across ALL 3 locales (both with matching bots AND empty-search state), and desktop 1080x800 has no outer scroll.
+  await page.click('#toggleOverviewBar')
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#filters'))
+  assert.ok(await page.isVisible('#viewport'))
+  const setLocale = async (locale, panel = page) => {
+    await panel.evaluate((loc) => {
+      window.orca.locale = loc
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, locale)
+    await panel.waitForFunction((loc) => document.documentElement.lang === loc, locale)
+  }
+  for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
+    await setLocale(locale)
+    for (const emptySearch of [false, true]) {
+      await page.fill('#search', emptySearch ? 'no-such-bot-xyz' : '')
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      if (emptySearch) assert.ok(await page.isVisible('#empty'), locale + ' #empty must be visible')
+      else {
+        const vpCheck = await page.evaluate(() => {
+          const vp = document.getElementById('viewport').getBoundingClientRect()
+          const scale = document.querySelector('#chart .scale').getBoundingClientRect()
+          const row = document.querySelector('#chart .track:not(.scale)').getBoundingClientRect()
+          return { vpH: vp.height, need: scale.height + row.height }
+        })
+        assert.ok(vpCheck.vpH >= vpCheck.need, locale + ' viewport floor too small: ' + JSON.stringify(vpCheck))
+      }
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
+      const foot = await page.evaluate(() => {
+        const f = document.querySelector('footer').getBoundingClientRect()
+        const b = document.getElementById('board').getBoundingClientRect()
+        const u = document.getElementById('updates')
+        const ur = u.getBoundingClientRect()
+        const hit = document.elementFromPoint(ur.x + ur.width / 2, ur.y + ur.height / 2)
+        return {
+          fTop: f.top,
+          fBottom: f.bottom,
+          bBottom: b.bottom,
+          uTop: ur.top,
+          uBottom: ur.bottom,
+          uWidth: ur.width,
+          uHeight: ur.height,
+          uHit: u.contains(hit)
+        }
+      })
+      assert.ok(
+        foot.fBottom <= foot.bBottom + 1 &&
+          foot.uTop >= 0 &&
+          foot.uBottom <= 600.5 &&
+          foot.uWidth > 20 &&
+          foot.uHeight >= 12 &&
+          foot.uHit,
+        locale + ' emptySearch=' + emptySearch + ' footer/updates clipped: ' + JSON.stringify(foot)
+      )
+      await page.locator('#updates').click()
+      await page.locator('#upgrade[open]').waitFor()
+      await page.click('#dismissUpgrade')
+      await page.evaluate(() => window.scrollTo(0, 0))
+    }
+  }
+  await setLocale('zh-Hans')
+  await page.click('#filter')
+  await page.click('#toggleOverviewBar')
+  // Verify normal desktop 1080x800 still keeps timeline scroll internal with zero outer page scroll
+  await page.setViewportSize({ width: 1080, height: 800 })
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+  const desktopScroll = await page.evaluate(() => ({
+    docH: document.documentElement.scrollHeight,
+    innerH: window.innerHeight,
+    vpSH: document.getElementById('viewport').scrollHeight,
+    vpCH: document.getElementById('viewport').clientHeight
+  }))
+  assert.ok(desktopScroll.docH <= desktopScroll.innerH + 1, 'desktop must not outer-scroll: ' + JSON.stringify(desktopScroll))
+  console.log('PASS regression 7 (R2-c): 390x600 footer & updates button unclipped & clickable in en/zh-Hans/zh-Hant (normal + empty search); desktop stays single-screen')
+
+  // Round 2 Regression 8: a11y polish — expanded pills out of Tab order & distinct 3-locale aria-labels on toggle buttons
+  const expectedToggleLabels = {
+    en: {
+      ovExpand: 'Expand 3-column overview',
+      ovCollapse: 'Collapse 3-column overview',
+      tlExpand: 'Expand work timeline',
+      tlCollapse: 'Collapse work timeline'
+    },
+    'zh-Hans': {
+      ovExpand: '展开三栏总览',
+      ovCollapse: '收起三栏总览',
+      tlExpand: '展开工作时间轴',
+      tlCollapse: '收起工作时间轴'
+    },
+    'zh-Hant': {
+      ovExpand: '展開三欄總覽',
+      ovCollapse: '收合三欄總覽',
+      tlExpand: '展開工作時間軸',
+      tlCollapse: '收合工作時間軸'
+    }
+  }
+  for (const [locale, labels] of Object.entries(expectedToggleLabels)) {
+    await setLocale(locale)
+    // Collapsed overview + expanded timeline
+    assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-label'), labels.ovExpand)
+    assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-label'), labels.tlCollapse)
+    assert.notEqual(
+      await page.getAttribute('#toggleOverviewBar', 'aria-label'),
+      await page.getAttribute('#toggleTimelineBar', 'aria-label')
+    )
+    assert.equal(await page.locator('#needsPill').evaluate((el) => el.tabIndex), 0)
+    assert.equal(await page.locator('#unreadPill').evaluate((el) => el.tabIndex), 0)
+    assert.equal(await page.getAttribute('#needsPill', 'aria-disabled'), null)
+    assert.equal(await page.getAttribute('#unreadPill', 'aria-disabled'), null)
+    // Expand overview -> pills leave Tab order & labels remain distinct
+    await page.click('#toggleOverviewBar')
+    assert.equal(await page.getAttribute('#toggleOverviewBar', 'aria-label'), labels.ovCollapse)
+    assert.equal(await page.locator('#needsPill').evaluate((el) => el.tabIndex), -1)
+    assert.equal(await page.locator('#unreadPill').evaluate((el) => el.tabIndex), -1)
+    assert.equal(await page.getAttribute('#needsPill', 'aria-disabled'), 'true')
+    assert.equal(await page.getAttribute('#unreadPill', 'aria-disabled'), 'true')
+    await page.focus('#refresh')
+    await page.keyboard.press('Tab')
+    const nextTabId = await page.evaluate(() => document.activeElement?.id || document.activeElement?.className || '')
+    assert.ok(
+      nextTabId !== 'needsPill' && nextTabId !== 'unreadPill',
+      locale + ' Tab from #refresh must skip non-interactive expanded pills, landed on: ' + nextTabId
+    )
+    // Collapse timeline -> verify expandTimeline aria-label
+    await page.click('#toggleTimelineBar')
+    assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-label'), labels.tlExpand)
+    await page.click('#toggleTimelineBar')
+    await page.click('#toggleOverviewBar')
+  }
+  console.log('PASS regression 8 (R2-d): expanded status pills removed from Tab order & 3-locale aria-labels distinguish overview vs timeline toggles')
+
+  // Round 2 Regression 9: Narrow-bar alignment when both overview & timeline are expanded (with v1.6.1 folders + incomplete + mark-all-read)
+  await page.click('#toggleOverviewBar')
+  assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
+  assert.ok(await page.isVisible('#viewport'))
+  for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
+    await setLocale(locale)
+    for (const width of [280, 320, 360, 390, 650, 719, 720, 790, 1080]) {
+      await page.setViewportSize({ width, height: 800 })
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))))
+      const checkAlign = await page.evaluate(() => {
+        const overflow = [
+          'html',
+          'header',
+          '#overviewBoard',
+          '#tools',
+          '.range',
+          '.toggle',
+          'footer',
+          ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)
+        ].filter((s) => {
+          const el = document.querySelector(s)
+          return el && el.scrollWidth > el.clientWidth + 1
+        })
+        const ovBtn = document.getElementById('toggleOverviewBar').getBoundingClientRect()
+        const tlBtn = document.getElementById('toggleTimelineBar').getBoundingClientRect()
+        const col3 = document.querySelector('.ov-col[data-col="unread"]').getBoundingClientRect()
+        const tools = document.getElementById('tools').getBoundingClientRect()
+        const range = document.querySelector('#tools .range').getBoundingClientRect()
+        const sameRowAsRange = Math.abs(tlBtn.top - range.top) < Math.min(tlBtn.height, range.height)
+        return {
+          overflow,
+          ovRight: Math.round(ovBtn.right),
+          tlRight: Math.round(tlBtn.right),
+          col3Right: Math.round(col3.right),
+          toolsRight: Math.round(tools.right),
+          tlLeftOfRangeOnSameRow: sameRowAsRange && tlBtn.right <= range.left + 1
+        }
+      })
+      assert.deepEqual(checkAlign.overflow, [], locale + ' ' + width + 'px overflow')
+      assert.ok(
+        Math.abs(checkAlign.ovRight - checkAlign.tlRight) <= 2,
+        locale + ' ' + width + 'px toggle buttons misaligned: ' + JSON.stringify(checkAlign)
+      )
+      assert.ok(
+        checkAlign.col3Right - checkAlign.ovRight <= 14,
+        locale + ' ' + width + 'px overview toggle not right-aligned in col3: ' + JSON.stringify(checkAlign)
+      )
+      assert.ok(
+        checkAlign.toolsRight - checkAlign.tlRight <= 14,
+        locale + ' ' + width + 'px timeline toggle not right-aligned in #tools: ' + JSON.stringify(checkAlign)
+      )
+      assert.equal(
+        checkAlign.tlLeftOfRangeOnSameRow,
+        false,
+        locale + ' ' + width + 'px timeline toggle must never sit left of .range: ' + JSON.stringify(checkAlign)
+      )
+    }
+  }
+  await setLocale('zh-Hans')
+  await page.click('#toggleOverviewBar')
+  await page.setViewportSize({ width: 1080, height: 800 })
+  console.log('PASS regression 9 (R2-e): narrow-bar toggle & header alignment verified across 3 locales and 9 widths with v1.6.1 folders')
+
+  // Start each case collapsed. Reopening a previously scrolled board can hide a first-open focus bug.
+  const overviewToggle = page.locator('#toggleOverviewBar')
+  const overviewSnapshot = pack(round2Book)
+  async function resetToggles(snapshot, locale) {
+    await page.mouse.move(1, 1)
+    await page.evaluate(() => localStorage.clear())
+    await reload()
+    await pushSnapshot(snapshot, ['unreadPill', '已答复待看 13'])
+    await setLocale(locale)
+  }
+  async function checkToggleFocus(id, expanded, scenario, panel = page) {
+    const state = await panel.locator('#' + id).evaluate(async (button) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const r = button.getBoundingClientRect()
+      const clipped = []
+      if (r.top < 0 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth) clipped.push('viewport')
+      for (let el = button.parentElement; el; el = el.parentElement) {
+        const style = getComputedStyle(el)
+        if (style.display === 'contents') continue
+        const box = el.getBoundingClientRect()
+        const top = box.top + el.clientTop
+        const left = box.left + el.clientLeft
+        if (
+          (style.overflowY !== 'visible' && (r.top < top || r.bottom > top + el.clientHeight)) ||
+          (style.overflowX !== 'visible' && (r.left < left || r.right > left + el.clientWidth))
+        ) {
+          clipped.push(el.id || el.className || el.tagName)
+        }
+      }
+      return {
+        expanded: button.getAttribute('aria-expanded'),
+        focused: button === document.activeElement && button.matches(':focus-visible'),
+        hit: button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+        clipped,
+        y: [r.top, r.bottom]
+      }
+    })
+    const { y, ...actual } = state
+    assert.deepEqual(
+      actual,
+      { expanded: String(expanded), focused: true, hit: true, clipped: [] },
+      scenario + ' ' + id + ' y=' + y.join('..')
+    )
+  }
+  async function tabTo(id, panel = page) {
+    for (let i = 0; i < 100; i++) {
+      await page.keyboard.press('Tab')
+      if (await panel.evaluate(() => document.activeElement.id) === id) return
+    }
+    assert.fail('Tab did not reach ' + id)
+  }
+  // With the timeline collapsed, a stacked overview can grow from 46dvh to 360px.
+  const toggleSnapshot = pack({ ...round2Book, history: [], warnings: [], localWarnings: [], remoteWarnings: [] })
+  // Cross the stacking breakpoint with the same button focused throughout.
+  const resizePanel = async (width) => {
+    await page.setViewportSize({ width, height: 600 })
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  }
+  for (const locale of Object.keys(expectedToggleLabels)) {
+    for (const customize of [false, true]) {
+      const scenario = locale + ' resize customize=' + customize
+      await resizePanel(720)
+      await resetToggles(toggleSnapshot, locale)
+      if (customize) {
+        await tabTo('filter')
+        await page.keyboard.press('Enter')
+      }
+      await tabTo('toggleOverviewBar')
+      await page.keyboard.press('Enter')
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await resizePanel(719)
+      await page.waitForTimeout(1200)
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await page.keyboard.press('Space')
+      await checkToggleFocus('toggleOverviewBar', false, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleOverviewBar', false, scenario)
+      await resizePanel(719)
+      await page.keyboard.press('Enter')
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await tabTo('toggleTimelineBar')
+      await page.keyboard.press('Space')
+      await checkToggleFocus('toggleTimelineBar', false, scenario)
+      await resizePanel(719)
+      await checkToggleFocus('toggleTimelineBar', false, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleTimelineBar', false, scenario)
+      await resizePanel(719)
+      await page.keyboard.press('Enter')
+      await checkToggleFocus('toggleTimelineBar', true, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleTimelineBar', true, scenario)
+      assert.equal(await page.isVisible('#filters'), customize, scenario)
+      assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+      assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+    }
+  }
+
+  // Pointer activation and scrolling a focused button out of view must not opt into auto-scroll.
+  await resetToggles(toggleSnapshot, 'zh-Hans')
+  await page.click('#filter')
+  await overviewToggle.click()
+  await resizePanel(719)
+  const toggleScroll = () => page.evaluate(() => [window.scrollY, document.getElementById('overviewBoard').scrollTop])
+  assert.deepEqual(await toggleScroll(), [0, 0], 'mouse overview resize')
+  await resizePanel(720)
+  await page.click('#toggleTimelineBar')
+  await resizePanel(719)
+  assert.deepEqual(await toggleScroll(), [0, 0], 'mouse timeline resize')
+  assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [])
+  assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null)
+  await resizePanel(720)
+  await resetToggles(toggleSnapshot, 'zh-Hans')
+  await tabTo('toggleOverviewBar')
+  await page.keyboard.press('Enter')
+  await checkToggleFocus('toggleOverviewBar', true, 'before manual scroll')
+  await resizePanel(719)
+  await checkToggleFocus('toggleOverviewBar', true, 'before manual scroll')
+  await overviewToggle.hover()
+  await page.mouse.wheel(0, -600)
+  await page.waitForFunction(() => document.getElementById('overviewBoard').scrollTop === 0)
+  await resizePanel(718)
+  await resizePanel(719)
+  await page.waitForTimeout(1200)
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'toggleOverviewBar')
+  assert.deepEqual(await toggleScroll(), [0, 0], 'resize and live ticks preserve manual scroll')
+  assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [])
+  assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null)
+  console.log('PASS keyboard focus across 720/719px reflow without overriding mouse or manual scroll')
+
+  for (const [width, height] of [[719, 600], [390, 700], [390, 400], [390, 600], [720, 600]]) {
+    await page.setViewportSize({ width, height })
+    for (const customize of [true, false]) {
+      for (const locale of Object.keys(expectedToggleLabels)) {
+        const scenario = [width, height, locale, 'customize=' + customize].join(' ')
+        await resetToggles(toggleSnapshot, locale)
+        if (customize) {
+          await tabTo('filter')
+          await page.keyboard.press('Enter')
+        }
+        await tabTo('toggleOverviewBar')
+        await page.keyboard.press('Enter')
+        await checkToggleFocus('toggleOverviewBar', true, scenario)
+        await page.keyboard.press('Space')
+        await checkToggleFocus('toggleOverviewBar', false, scenario)
+        await page.keyboard.press('Space')
+        await checkToggleFocus('toggleOverviewBar', true, scenario)
+        await tabTo('toggleTimelineBar')
+        for (const key of ['Enter', 'Space']) {
+          await page.keyboard.press(key)
+          await checkToggleFocus('toggleTimelineBar', false, scenario + ' ' + key)
+          if (width === 719 && customize && key === 'Enter') {
+            const elapsed = page.locator('#ovWorkingList .pop-meta').first()
+            const previous = await elapsed.innerText()
+            await page.clock.setFixedTime(new Date(now + 2000))
+            await page.waitForTimeout(1450)
+            assert.notEqual(await elapsed.innerText(), previous)
+            await checkToggleFocus('toggleTimelineBar', false, scenario + ' after tick')
+            // Scrolling away deliberately must survive the next update.
+            await page.mouse.wheel(0, -600)
+            await page.waitForFunction(() => window.scrollY === 0)
+            await page.clock.setFixedTime(new Date(now))
+            await page.waitForFunction(
+              (text) => document.querySelector('#ovWorkingList .pop-meta').innerText === text,
+              previous
+            )
+            assert.equal(await page.evaluate(() => scrollY), 0, scenario + ' manual scroll')
+          }
+          await page.keyboard.press(key)
+          await checkToggleFocus('toggleTimelineBar', true, scenario + ' ' + key)
+        }
+        if (width === 719 && customize) {
+          await page.evaluate(() => window.scrollTo(0, 0))
+          await page.click('#toggleTimelineBar')
+          assert.equal(await page.evaluate(() => scrollY), 0, scenario + ' mouse collapse')
+        }
+        assert.equal(await page.isVisible('#filters'), customize, scenario)
+        assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+        assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+      }
+    }
+  }
+  console.log('PASS keyboard toggles stay visible through reflow and live updates, preserving manual scroll')
+
+  for (const width of [390, 719, 720]) {
+    await page.setViewportSize({ width, height: 600 })
+    for (const [locale, labels] of Object.entries(expectedToggleLabels)) {
+      for (const light of [false, true]) {
+        for (const input of ['Enter', 'Space', 'mouse']) {
+          const scenario = [width, locale, light ? 'light' : 'dark', input].join(' ')
+          await resetToggles(overviewSnapshot, locale)
+          await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+          assert.equal(await overviewToggle.getAttribute('aria-label'), labels.ovExpand, scenario)
+          assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true', scenario)
+          if (input === 'mouse') {
+            await overviewToggle.click()
+            assert.equal(await page.locator('#overviewBoard').evaluate((el) => el.scrollTop), 0, scenario)
+            if (width < 720) {
+              await page.hover('#active')
+              await page.mouse.wheel(0, 600)
+              await page.waitForFunction(() => document.getElementById('overviewBoard').scrollTop > 0)
+            }
+          } else {
+            await page.focus('#refresh')
+            for (const id of ['needsPill', 'unreadPill', 'toggleOverviewBar']) {
+              await page.keyboard.press('Tab')
+              assert.equal(await page.evaluate(() => document.activeElement.id), id, scenario)
+            }
+            await page.keyboard.press(input)
+            await checkToggleFocus('toggleOverviewBar', true, scenario)
+          }
+          assert.equal(await overviewToggle.getAttribute('aria-label'), labels.ovCollapse, scenario)
+          assert.equal(await page.locator('#ovUnreadList .pop-row').count(), 13, scenario)
+          if (input !== 'mouse') {
+            await page.keyboard.press(input)
+            await checkToggleFocus('toggleOverviewBar', false, scenario)
+          }
+          assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+          assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+        }
+      }
+    }
+  }
+  console.log('PASS first overview expansion keeps keyboard focus visible without scrolling on mouse clicks')
+
+  // Parent-driven iframe layout can deliver intersection changes before the child's resize event.
+  await page.context().setOffline(true)
+  await page.setViewportSize({ width: 1050, height: 740 })
+  await page.mouse.move(1, 1)
+  await page.addInitScript(() => localStorage.clear())
+  await page.route('**/embed.html', (route) => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><body style="margin:0">
+      <iframe width="720" height="600" style="display:block;border:0;margin:45px 10px 0 auto"
+        src="https://attendance.invalid/panel.html"></iframe>`
+  }))
+  for (const host of ['attendance.invalid', 'host.invalid']) {
+    for (const locale of Object.keys(expectedToggleLabels)) {
+      for (const key of ['Enter', 'Space']) {
+        const scenario = [host, locale, key].join(' ')
+        await page.goto('https://' + host + '/embed.html')
+        const panel = page.frame({ url: 'https://attendance.invalid/panel.html' })
+        await panel.locator('#host option[value="peer"]').waitFor({ state: 'attached' })
+        await pushSnapshot(toggleSnapshot, ['unreadPill', '已答复待看 13'], panel)
+        await setLocale(locale, panel)
+        assert.equal(await panel.isVisible('#filters'), false, scenario)
+        assert.equal(await panel.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'false', scenario)
+        assert.equal(await panel.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true', scenario)
+        await tabTo('toggleOverviewBar', panel)
+        await page.keyboard.press(key)
+        await checkToggleFocus('toggleOverviewBar', true, scenario, panel)
+        for (const width of [719, 720]) {
+          await page.locator('iframe').evaluate(async (el, [key, width]) => {
+            await new Promise((resolve) => requestAnimationFrame(resolve))
+            if (key === 'Enter') el.width = String(width)
+            else el.style.width = width + 'px'
+          }, [key, width])
+          if (width === 719) await page.waitForTimeout(1200)
+          await panel.waitForFunction((w) => innerWidth === w, width)
+          await checkToggleFocus('toggleOverviewBar', true, scenario + ' ' + width, panel)
+        }
+        assert.deepEqual(await panel.evaluate(() => window.mock.jumpCalls), [], scenario)
+        assert.equal(await panel.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+      }
+    }
+  }
+  console.log('PASS focused overview stays visible when a same- or cross-origin parent resizes the iframe')
+
   assert.deepEqual(errors, [])
   console.log(
     'PASS filter persistence, startup races, synchronization, host/group, reset, IME and storage errors'
