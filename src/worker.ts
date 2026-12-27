@@ -696,9 +696,17 @@ export function start(
     await Promise.all([refresh(true), pollPeers(true)])
     return JSON.parse(JSON.stringify(snapshot())) as Book
   })
+  type JumpReq = { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string }
   type JumpResult = { ok: boolean; reason?: string; fallback?: 'workspace' }
-  let jumpSeq = 0
-  let inFlightJump: { key: string; promise: Promise<JumpResult> } | null = null
+  type ActiveJump = { key: string; promise: Promise<JumpResult>; superseded: boolean }
+  type PendingJump = {
+    key: string
+    req: JumpReq
+    promise: Promise<JumpResult>
+    resolve: (res: JumpResult) => void
+  }
+  let activeJump: ActiveJump | null = null
+  let pendingJump: PendingJump | null = null
   const classifyHostError = (err: unknown): 'permission' | 'cancelled' | 'rate_limited' | null => {
     const raw = (err as { code?: unknown })?.code
     const code = typeof raw === 'string' ? raw.toLowerCase() : typeof raw === 'number' ? String(raw) : ''
@@ -722,21 +730,11 @@ export function start(
     if (orca.host.has?.('workspace.open') === false) return 'unavailable'
     return 'ok'
   }
-  const jump = orca.panels.handle('attendance.jump', async (req) => {
-    if (!req || typeof req !== 'object') return { ok: false, reason: 'invalid' }
-    const targetKey = JSON.stringify([
-      typeof req.kind === 'string' ? req.kind : '',
-      typeof req.botId === 'string' ? req.botId : '',
-      typeof req.groupId === 'string' ? req.groupId : '',
-      typeof req.chatId === 'string' ? req.chatId : ''
-    ])
-    if (inFlightJump && inFlightJump.key === targetKey) {
-      return inFlightJump.promise
-    }
-    const seq = ++jumpSeq
-    const isStale = () => stopped || seq !== jumpSeq
-    const validFolder = (ws?: string) => typeof ws === 'string' && /^folder:[a-f0-9-]{36}$/i.test(ws)
+  const validFolder = (ws?: string) => typeof ws === 'string' && /^folder:[a-f0-9-]{36}$/i.test(ws)
+  const executeJump = async (req: JumpReq, entry: ActiveJump): Promise<JumpResult> => {
+    const isStale = () => stopped || entry.superseded
     const openWorkspace = async (workspaceId: string): Promise<JumpResult> => {
+      if (isStale()) return { ok: false, reason: 'superseded' }
       try {
         await orca.host.call('workspace.open', { workspaceId })
         if (isStale()) return { ok: false, reason: 'superseded' }
@@ -748,97 +746,172 @@ export function start(
         return { ok: false, reason: 'failed' }
       }
     }
-    const execute = async (): Promise<JumpResult> => {
-      await ready
-      if (isStale()) return { ok: false, reason: 'superseded' }
-      await queue
-      if (isStale()) return { ok: false, reason: 'superseded' }
-      if (req.kind === 'group') {
-        const target = book.groups.find((g) => g.id === req.groupId)
-        if (!target) return { ok: false, reason: 'not_found' }
-        if (target.host !== 'local') return { ok: false, reason: 'remote' }
-        if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
-        return openWorkspace(target.workspace!)
-      }
-      if (req.kind === 'bot' || req.kind === 'chat') {
-        const target = book.bots.find((b) => b.id === req.botId)
-        if (!target) return { ok: false, reason: 'not_found' }
-        if (target.host !== 'local') return { ok: false, reason: 'remote' }
-        if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
-        if (req.kind === 'chat') {
-          const hasChatId = typeof req.chatId === 'string' && req.chatId.length > 0
-          const validChatId =
-            hasChatId &&
-            /^(?:bot-group-member-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
-              req.chatId!
+    await ready
+    if (isStale()) return { ok: false, reason: 'superseded' }
+    await queue
+    if (isStale()) return { ok: false, reason: 'superseded' }
+    if (req.kind === 'group') {
+      const target = book.groups.find((g) => g.id === req.groupId)
+      if (!target) return { ok: false, reason: 'not_found' }
+      if (target.host !== 'local') return { ok: false, reason: 'remote' }
+      if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
+      return openWorkspace(target.workspace!)
+    }
+    if (req.kind === 'bot' || req.kind === 'chat') {
+      const target = book.bots.find((b) => b.id === req.botId)
+      if (!target) return { ok: false, reason: 'not_found' }
+      if (target.host !== 'local') return { ok: false, reason: 'remote' }
+      if (!validFolder(target.workspace)) return { ok: false, reason: 'not_found' }
+      if (req.kind === 'chat') {
+        const hasChatId = typeof req.chatId === 'string' && req.chatId.length > 0
+        const validChatId =
+          hasChatId &&
+          /^(?:bot-group-member-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+            req.chatId!
+          )
+        let confirmedClosed = false
+        if (
+          validChatId &&
+          orca.host.has?.('agents.list') !== false &&
+          orca.host.has?.('terminal.focus') !== false
+        ) {
+          try {
+            const listed = (await orca.host.call('agents.list', {
+              workspaceId: target.workspace
+            })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
+            if (isStale()) return { ok: false, reason: 'superseded' }
+            const agents = Array.isArray(listed?.agents) ? listed.agents : null
+            const match = agents?.find(
+              (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
             )
-          if (
-            validChatId &&
-            orca.host.has?.('agents.list') !== false &&
-            orca.host.has?.('terminal.focus') !== false
-          ) {
-            try {
-              const listed = (await orca.host.call('agents.list', {
-                workspaceId: target.workspace
-              })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
+            if (match?.terminalId) {
+              const res = (await orca.host.call('terminal.focus', {
+                terminalId: match.terminalId
+              })) as { focused?: boolean }
               if (isStale()) return { ok: false, reason: 'superseded' }
-              const match = listed?.agents?.find(
-                (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
-              )
-              if (match?.terminalId) {
-                const res = (await orca.host.call('terminal.focus', {
-                  terminalId: match.terminalId
-                })) as { focused?: boolean }
+              if (res?.focused === true) return { ok: true }
+              // Online tab matched but did not focus. Avoid forcing CLI reopen until a fresh list confirms it closed.
+              if (reopenChat && isReopenableLocalBotChatId(req.chatId)) {
+                const recheck = (await orca.host.call('agents.list', {
+                  workspaceId: target.workspace
+                })) as { agents?: { sessionId?: string | null; terminalId?: string | null }[] }
                 if (isStale()) return { ok: false, reason: 'superseded' }
-                if (res?.focused) return { ok: true }
+                const recheckAgents = Array.isArray(recheck?.agents) ? recheck.agents : null
+                const stillOpen = recheckAgents?.some(
+                  (a) => a.sessionId === req.chatId && typeof a.terminalId === 'string' && a.terminalId
+                )
+                if (recheckAgents && !stillOpen) confirmedClosed = true
               }
-            } catch (err) {
-              if (isStale()) return { ok: false, reason: 'superseded' }
-              const classified = classifyHostError(err)
-              if (classified) return { ok: false, reason: classified }
-              // Fall back cleanly to reopening the closed chat or opening the Bot's home workspace.
+            } else if (agents) {
+              confirmedClosed = true
             }
+          } catch (err) {
+            if (isStale()) return { ok: false, reason: 'superseded' }
+            const classified = classifyHostError(err)
+            if (classified) return { ok: false, reason: classified }
+            // Fall back cleanly to opening the Bot's home workspace without forcing CLI reopen.
           }
-          if (isStale()) return { ok: false, reason: 'superseded' }
-          if (reopenChat && isReopenableLocalBotChatId(req.chatId)) {
-            const access = checkWorkspaceWriteCapability()
-            if (access === 'permission') return { ok: false, reason: 'permission' }
-            if (access === 'ok') {
-              const rawBotId = target.id.startsWith('local/') ? target.id.slice('local/'.length) : ''
-              const dirName = directory?.find((e) => !e.server && e.id === rawBotId)?.name
-              const botName = isValidLocalBotName(dirName) ? dirName : target.name
-              const botRef = {
-                ...(isValidLocalBotId(rawBotId) ? { botId: rawBotId } : {}),
-                ...(isValidLocalBotName(botName) ? { botName } : {})
-              }
-              if (botRef.botId || botRef.botName) {
-                const reopened = await reopenChat(botRef, req.chatId).catch(() => ({
-                  ok: false as const,
-                  reason: 'failed' as const
-                }))
-                if (isStale()) return { ok: false, reason: 'superseded' }
-                if (reopened?.ok && reopened.focused !== false) return { ok: true }
-              }
-            }
-          }
-          if (isStale()) return { ok: false, reason: 'superseded' }
-          const opened = await openWorkspace(target.workspace)
-          return opened.ok && hasChatId ? { ok: true, fallback: 'workspace' as const } : opened
         }
-        return openWorkspace(target.workspace)
+        if (isStale()) return { ok: false, reason: 'superseded' }
+        if (confirmedClosed && reopenChat && isReopenableLocalBotChatId(req.chatId)) {
+          const access = checkWorkspaceWriteCapability()
+          if (access === 'permission') return { ok: false, reason: 'permission' }
+          if (access === 'ok') {
+            const rawBotId = target.id.startsWith('local/') ? target.id.slice('local/'.length) : ''
+            const dirName = directory?.find((e) => !e.server && e.id === rawBotId)?.name
+            const botName = isValidLocalBotName(dirName) ? dirName : target.name
+            const botRef = {
+              ...(isValidLocalBotId(rawBotId) ? { botId: rawBotId } : {}),
+              ...(isValidLocalBotName(botName) ? { botName } : {})
+            }
+            if (botRef.botId || botRef.botName) {
+              const reopened = await reopenChat(botRef, req.chatId).catch(() => ({
+                ok: false as const,
+                reason: 'failed' as const
+              }))
+              if (isStale()) return { ok: false, reason: 'superseded' }
+              if (reopened?.ok && reopened.focused === true) return { ok: true }
+            }
+          }
+        }
+        if (isStale()) return { ok: false, reason: 'superseded' }
+        const opened = await openWorkspace(target.workspace)
+        return opened.ok && hasChatId ? { ok: true, fallback: 'workspace' as const } : opened
       }
+      return openWorkspace(target.workspace)
+    }
+    return { ok: false, reason: 'invalid' }
+  }
+  const startJump = (
+    key: string,
+    req: JumpReq,
+    onDone?: (res: JumpResult) => void
+  ): Promise<JumpResult> => {
+    const entry: ActiveJump = {
+      key,
+      promise: Promise.resolve({ ok: false, reason: 'failed' }),
+      superseded: false
+    }
+    const promise = executeJump(req, entry)
+      .catch(() => ({ ok: false as const, reason: 'failed' as const }))
+      .then((res) => {
+        if (activeJump === entry) activeJump = null
+        if (stopped) {
+          if (pendingJump) {
+            const dropped = pendingJump
+            pendingJump = null
+            dropped.resolve({ ok: false, reason: 'superseded' })
+          }
+        } else if (pendingJump) {
+          const next = pendingJump
+          pendingJump = null
+          void startJump(next.key, next.req, next.resolve)
+        }
+        onDone?.(res)
+        return res
+      })
+    entry.promise = promise
+    activeJump = entry
+    return promise
+  }
+  const jump = orca.panels.handle('attendance.jump', async (req) => {
+    if (!req || typeof req !== 'object') return { ok: false, reason: 'invalid' }
+    if (req.kind !== 'bot' && req.kind !== 'group' && req.kind !== 'chat') {
       return { ok: false, reason: 'invalid' }
     }
-    const entry: { key: string; promise: Promise<JumpResult> } = {
-      key: targetKey,
-      promise: Promise.resolve({ ok: false, reason: 'failed' })
+    if (stopped) return { ok: false, reason: 'superseded' }
+    const targetKey = JSON.stringify([
+      req.kind,
+      typeof req.botId === 'string' ? req.botId : '',
+      typeof req.groupId === 'string' ? req.groupId : '',
+      typeof req.chatId === 'string' ? req.chatId : ''
+    ])
+    if (!activeJump) {
+      return startJump(targetKey, req)
     }
-    const promise = execute().finally(() => {
-      if (inFlightJump === entry) inFlightJump = null
+    if (!pendingJump && activeJump.key === targetKey) {
+      return activeJump.promise
+    }
+    activeJump.superseded = true
+    if (pendingJump) {
+      if (pendingJump.key === targetKey) {
+        return pendingJump.promise
+      }
+      const supersededPending = pendingJump
+      pendingJump = null
+      supersededPending.resolve({ ok: false, reason: 'superseded' })
+    }
+    let resolvePending!: (res: JumpResult) => void
+    const pendingPromise = new Promise<JumpResult>((resolve) => {
+      resolvePending = resolve
     })
-    entry.promise = promise
-    inFlightJump = entry
-    return promise
+    pendingJump = {
+      key: targetKey,
+      req,
+      promise: pendingPromise,
+      resolve: resolvePending
+    }
+    return pendingPromise
   })
   const subscription = orca.events.on('agent.status.changed', async (e) => {
     const sid = sessionFromPane(e.paneKey)
@@ -909,6 +982,11 @@ export function start(
   })
   return async () => {
     stopped = true
+    if (pendingJump) {
+      const dropped = pendingJump
+      pendingJump = null
+      dropped.resolve({ ok: false, reason: 'superseded' })
+    }
     if (timer) clearInterval(timer)
     if (peerRead && period > 0) for (const file of files) unwatchFile(file, dirty)
     if (peerRead && period > 0) for (const file of ownershipFiles) unwatchFile(file, discover)

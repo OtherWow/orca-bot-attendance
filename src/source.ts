@@ -556,6 +556,11 @@ export type ReopenChatResult = {
   focused?: boolean
   reason?: 'invalid' | 'failed' | 'unfocused'
 }
+export type ProjectedReopenChatResult = {
+  focused: boolean
+  needsBotNameVerify?: string
+}
+export type LocalRosterLookup = () => Promise<readonly Pick<Roster, 'id' | 'name'>[] | null>
 export type OrcaCliRunner = <T>(args: string[], project: (raw: unknown) => T) => Promise<T>
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -585,71 +590,117 @@ function normalizeReturnedChatId(raw: string): string {
     .toLowerCase()
 }
 
+function extractConsistentString(values: readonly unknown[], caseInsensitive = false): string | undefined {
+  let picked: string | undefined
+  for (const value of values) {
+    if (value === undefined || value === null) continue
+    if (typeof value !== 'string' || !value.trim()) throw new Error('invalid metadata')
+    if (picked === undefined) {
+      picked = value
+    } else if (caseInsensitive ? picked.toLowerCase() !== value.toLowerCase() : picked !== value) {
+      throw new Error('invalid metadata')
+    }
+  }
+  return picked
+}
+
 export function projectReopenLocalBotChat(
   raw: unknown,
   expected?: { chatId?: string; botId?: string; botName?: string }
-): { focused: boolean } {
+): ProjectedReopenChatResult {
   const envelope = asObj(raw)
   if (envelope?.ok !== true) throw new Error('invalid metadata')
   const res = asObj(envelope.result)
-  if (res) {
-    if (res.opened === false) throw new Error('invalid metadata')
-    if (expected?.chatId) {
-      const wantChat = expected.chatId.toLowerCase()
-      const chatObj = asObj(res.chat)
-      const returnedChats = [
-        res.chatId,
-        res.sessionId,
-        typeof res.chat === 'string' ? res.chat : undefined,
-        chatObj?.id,
-        chatObj?.chatId,
-        chatObj?.sessionId
-      ]
-      for (const candidate of returnedChats) {
-        if (candidate === undefined || candidate === null) continue
-        if (typeof candidate !== 'string' || normalizeReturnedChatId(candidate) !== wantChat) {
+  if (!res) throw new Error('invalid metadata')
+  if (res.opened === false) throw new Error('invalid metadata')
+  if (res.focused !== undefined && typeof res.focused !== 'boolean') {
+    throw new Error('invalid metadata')
+  }
+  if (expected?.chatId) {
+    const wantChat = expected.chatId.toLowerCase()
+    if (res.chat !== undefined && res.chat !== null && typeof res.chat !== 'string' && !asObj(res.chat)) {
+      throw new Error('invalid metadata')
+    }
+    const chatObj = asObj(res.chat)
+    // Handle chatId and sessionId separately: after /clear, chatId stays stable while sessionId can rotate.
+    const chatIdFields = [
+      res.chatId,
+      typeof res.chat === 'string' ? res.chat : undefined,
+      chatObj?.id,
+      chatObj?.chatId
+    ]
+    let chatIdMatched = false
+    for (const candidate of chatIdFields) {
+      if (candidate === undefined || candidate === null) continue
+      if (typeof candidate !== 'string' || normalizeReturnedChatId(candidate) !== wantChat) {
+        throw new Error('invalid metadata')
+      }
+      chatIdMatched = true
+    }
+    const sessionIdFields = [res.sessionId, chatObj?.sessionId]
+    let sessionIdMatched = false
+    for (const candidate of sessionIdFields) {
+      if (candidate === undefined || candidate === null) continue
+      if (typeof candidate !== 'string' || !candidate.trim()) {
+        throw new Error('invalid metadata')
+      }
+      if (!chatIdMatched) {
+        if (normalizeReturnedChatId(candidate) !== wantChat) {
           throw new Error('invalid metadata')
         }
+        sessionIdMatched = true
       }
     }
-    const botObj = asObj(res.bot)
-    const returnedBotId =
-      typeof res.botId === 'string' && res.botId
-        ? res.botId
-        : typeof botObj?.id === 'string' && botObj.id
-          ? botObj.id
-          : undefined
-    const returnedBotName =
-      typeof res.botName === 'string' && res.botName
-        ? res.botName
-        : typeof botObj?.name === 'string' && botObj.name
-          ? botObj.name
-          : typeof res.bot === 'string' && res.bot
-            ? res.bot
-            : undefined
-    let botIdVerified = false
-    if (returnedBotId !== undefined) {
-      if (expected?.botId && returnedBotId.toLowerCase() !== expected.botId.toLowerCase()) {
-        throw new Error('invalid metadata')
-      }
-      if (expected?.botId) botIdVerified = true
+    if (!chatIdMatched && !sessionIdMatched) {
+      throw new Error('invalid metadata')
     }
-    if (returnedBotName !== undefined && !botIdVerified) {
-      const matchesName = !!expected?.botName && returnedBotName === expected.botName
-      const matchesId = !!expected?.botId && returnedBotName.toLowerCase() === expected.botId.toLowerCase()
-      if ((expected?.botName || expected?.botId) && !matchesName && !matchesId) {
-        throw new Error('invalid metadata')
-      }
-    }
-    if (res.focused === false) return { focused: false }
   }
-  return { focused: true }
+  if (res.bot !== undefined && res.bot !== null && typeof res.bot !== 'string' && !asObj(res.bot)) {
+    throw new Error('invalid metadata')
+  }
+  const botObj = asObj(res.bot)
+  const returnedBotId = extractConsistentString([res.botId, botObj?.id], true)
+  const returnedBotName = extractConsistentString([
+    res.botName,
+    botObj?.name,
+    typeof res.bot === 'string' ? res.bot : undefined
+  ])
+  let botVerified = false
+  let needsBotNameVerify: string | undefined
+  if (returnedBotId !== undefined) {
+    if (expected?.botId) {
+      if (returnedBotId.toLowerCase() !== expected.botId.toLowerCase()) {
+        throw new Error('invalid metadata')
+      }
+      botVerified = true
+    }
+  }
+  if (!botVerified && returnedBotName !== undefined) {
+    const matchesName = !!expected?.botName && returnedBotName === expected.botName
+    const matchesId = !!expected?.botId && returnedBotName.toLowerCase() === expected.botId.toLowerCase()
+    if (matchesName || matchesId) {
+      botVerified = true
+    } else if (expected?.botId) {
+      // Opened by UUID and response returned a display name without botId; verify against latest roster by UUID.
+      needsBotNameVerify = returnedBotName
+    } else if (expected?.botName) {
+      throw new Error('invalid metadata')
+    }
+  }
+  if ((expected?.botId || expected?.botName) && !botVerified && !needsBotNameVerify) {
+    throw new Error('invalid metadata')
+  }
+  return {
+    focused: res.focused === true,
+    ...(needsBotNameVerify ? { needsBotNameVerify } : {})
+  }
 }
 
 export async function reopenLocalBotChat(
   bot: string | ReopenChatTarget,
   chatId: string,
-  execCli: OrcaCliRunner = runOrcaCli
+  execCli: OrcaCliRunner = runOrcaCli,
+  readRoster: LocalRosterLookup = () => roster().catch(() => null)
 ): Promise<ReopenChatResult> {
   const botId = typeof bot === 'string' ? undefined : bot?.botId
   const botName = typeof bot === 'string' ? bot : bot?.botName
@@ -664,6 +715,14 @@ export async function reopenLocalBotChat(
       ['bot', 'chats', 'open', chatId, '--bot=' + selector, '--environment', 'local', '--focus', '--json'],
       (raw) => projectReopenLocalBotChat(raw, { chatId, botId: validId, botName: validName })
     )
+    if (projected.needsBotNameVerify !== undefined) {
+      if (!validId) return { ok: false, reason: 'failed' }
+      const latest = await readRoster().catch(() => null)
+      const entry = latest?.find((r) => r.id.toLowerCase() === validId.toLowerCase())
+      if (!entry || entry.name !== projected.needsBotNameVerify) {
+        return { ok: false, reason: 'failed' }
+      }
+    }
     if (!projected.focused) return { ok: true, focused: false, reason: 'unfocused' }
     return { ok: true, focused: true }
   } catch {

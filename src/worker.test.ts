@@ -5675,7 +5675,7 @@ test('attendance.jump prevents stale requests from stealing focus and coalesces 
       )
     ])
   try {
-    // 1. Click A (blocked in terminal.focus), then click B (succeeds); A subsequently resolves focused:false -> 0 reopen & 0 workspace.open
+    // 1. Click A (blocked in terminal.focus), then click B (queued until A settles); A subsequently resolves focused:false -> 0 reopen & 0 workspace.open, then B focuses
     focusAGate = new Promise((resolve) => {
       releaseFocusA = resolve
     })
@@ -5685,24 +5685,19 @@ test('attendance.jump prevents stale requests from stealing focus and coalesces 
       chatId: chatA
     })
     await new Promise((r) => setTimeout(r, 10))
-    assert.deepEqual(
-      await withTimeout(
-        'step1-jumpB',
-        worker.request('attendance.jump', {
-          kind: 'chat',
-          botId: 'local/' + testId(3),
-          chatId: chatB
-        })
-      ),
-      { ok: true }
-    )
+    const jumpB1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + testId(3),
+      chatId: chatB
+    })
     releaseFocusA({ focused: false })
     assert.deepEqual(await withTimeout('step1-jumpA', jumpA), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('step1-jumpB', jumpB1), { ok: true })
     assert.deepEqual(reopenCalls, [])
     assert.deepEqual(openCalls, [])
     focusAGate = null
 
-    // 2. Click closed chat (blocked in reopenChat), then click B (succeeds); stale reopen fails -> 0 workspace.open
+    // 2. Click closed chat (blocked in reopenChat), then click B (queued); stale reopen fails -> 0 workspace.open, then B focuses
     reopenGate = new Promise((resolve) => {
       releaseReopen = resolve
     })
@@ -5713,19 +5708,14 @@ test('attendance.jump prevents stale requests from stealing focus and coalesces 
     })
     await new Promise((r) => setTimeout(r, 10))
     assert.equal(reopenCalls.length, 1)
-    assert.deepEqual(
-      await withTimeout(
-        'step2-jumpB',
-        worker.request('attendance.jump', {
-          kind: 'chat',
-          botId: 'local/' + testId(3),
-          chatId: chatB
-        })
-      ),
-      { ok: true }
-    )
+    const jumpB2 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + testId(3),
+      chatId: chatB
+    })
     releaseReopen({ ok: false, reason: 'failed' })
     assert.deepEqual(await withTimeout('step2-staleReopen', staleReopen), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('step2-jumpB', jumpB2), { ok: true })
     assert.deepEqual(openCalls, [])
 
     // 3. Double-click same target while reopen is pending -> reopenChat called ONCE, both callers get { ok: true }
@@ -5766,6 +5756,535 @@ test('attendance.jump prevents stale requests from stealing focus and coalesces 
   } finally {
     releaseFocusA?.({ focused: false })
     releaseReopen?.({ ok: false, reason: 'failed' })
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('attendance.jump serializes focus-changing operations so late-succeeding CLI reopen never overwrites newer target B', async () => {
+  const stableBotId = testId(3)
+  const botWs = 'folder:' + testId(1)
+  const closedA = testId(4)
+  const onlineB = testId(5)
+  const closedB = testId(6)
+  const closedSkipped = testId(7)
+  const focusOrder: string[] = []
+  const cliInvocations: string[][] = []
+  let pauseNextCli = false
+  let cliPaused!: () => void
+  let cliPausedReady = new Promise<void>((resolve) => {
+    cliPaused = resolve
+  })
+  let releaseCli!: () => void
+  let cliGate: Promise<void> | null = null
+
+  const cliStub = async <T>(args: string[], project: (raw: unknown) => T): Promise<T> => {
+    cliInvocations.push(args)
+    assert.ok(args.includes('--focus'), 'CLI stub must receive --focus')
+    const chatArg = args[3]
+    if (pauseNextCli) {
+      pauseNextCli = false
+      cliGate = new Promise<void>((resolve) => {
+        releaseCli = resolve
+      })
+      cliPaused()
+      await cliGate
+      cliGate = null
+    }
+    // Simulate Orca CLI actually focusing chatArg right before returning success
+    focusOrder.push('cli:' + chatArg)
+    return project({
+      ok: true,
+      result: { botId: stableBotId, bot: 'Alpha', chatId: chatArg, sessionId: chatArg, focused: true }
+    })
+  }
+
+  const host = mockHost({
+    results: {
+      'agents.list': () => ({
+        agents: [
+          {
+            terminalId: 'term-B',
+            title: null,
+            agent: 'codex',
+            state: 'done',
+            stateStartedAt: t,
+            sessionId: onlineB
+          }
+        ]
+      }),
+      'terminal.focus': (params: unknown) => {
+        const terminalId = (params as { terminalId: string }).terminalId
+        focusOrder.push('terminal:' + terminalId)
+        return { focused: true }
+      },
+      'workspace.open': (params: unknown) => {
+        focusOrder.push('workspace:' + (params as { workspaceId: string }).workspaceId)
+        return { opened: true }
+      }
+    }
+  })
+
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: stableBotId, name: 'Alpha', workspace: botWs, home: onlineB, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local'],
+              omitted: [],
+              partial: false,
+              rows: [{ host: 'local', id: botWs, bot: 'Alpha', home: true, group: '', agents: [] }]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (bot, chatId) => reopenLocalBotChat(bot, chatId, cliStub)
+        )
+      }
+    },
+    { host }
+  )
+
+  const withTimeout = <T>(label: string, p: Promise<T>, ms = 1500): Promise<T> =>
+    Promise.race([
+      p,
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error('timeout at: ' + label)), ms).unref?.()
+      )
+    ])
+
+  try {
+    // 1. Closed A pauses on CLI --focus -> online B is clicked -> A completes and SUCCEEDS late -> final focused target is B
+    pauseNextCli = true
+    const jumpA1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    await withTimeout('case1-cli-paused', cliPausedReady)
+    const jumpOnlineB = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: onlineB
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.deepEqual(focusOrder, [], 'B must wait while A is still in-flight')
+    releaseCli()
+    assert.deepEqual(await withTimeout('case1-A', jumpA1), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('case1-B', jumpOnlineB), { ok: true })
+    assert.deepEqual(focusOrder, ['cli:' + closedA, 'terminal:term-B'])
+
+    // 2. Closed A pauses on CLI --focus -> closed B (also needing reopen) is clicked -> A SUCCEEDS late -> final focused target is B
+    focusOrder.length = 0
+    cliInvocations.length = 0
+    cliPausedReady = new Promise<void>((resolve) => {
+      cliPaused = resolve
+    })
+    pauseNextCli = true
+    const jumpA2 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    await withTimeout('case2-cli-paused', cliPausedReady)
+    const jumpClosedB = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedB
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(cliInvocations.length, 1, 'B reopen CLI must not start while A is in-flight')
+    releaseCli()
+    assert.deepEqual(await withTimeout('case2-A', jumpA2), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('case2-B', jumpClosedB), { ok: true })
+    assert.deepEqual(focusOrder, ['cli:' + closedA, 'cli:' + closedB])
+
+    // 3. Intermediate superseded target is skipped without firing CLI or focus; duplicate clicks on latest pending coalesce
+    focusOrder.length = 0
+    cliInvocations.length = 0
+    cliPausedReady = new Promise<void>((resolve) => {
+      cliPaused = resolve
+    })
+    pauseNextCli = true
+    const jumpA3 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedA
+    })
+    await withTimeout('case3-cli-paused', cliPausedReady)
+    const jumpSkipped = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedSkipped
+    })
+    const jumpFinal1 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedB
+    })
+    const jumpFinal2 = worker.request('attendance.jump', {
+      kind: 'chat',
+      botId: 'local/' + stableBotId,
+      chatId: closedB
+    })
+    assert.deepEqual(await withTimeout('case3-skipped', jumpSkipped), { ok: false, reason: 'superseded' })
+    releaseCli()
+    assert.deepEqual(await withTimeout('case3-A', jumpA3), { ok: false, reason: 'superseded' })
+    assert.deepEqual(await withTimeout('case3-final', Promise.all([jumpFinal1, jumpFinal2])), [
+      { ok: true },
+      { ok: true }
+    ])
+    assert.deepEqual(focusOrder, ['cli:' + closedA, 'cli:' + closedB])
+    assert.equal(
+      cliInvocations.some((args) => args.includes(closedSkipped)),
+      false,
+      'intermediate superseded jump must never invoke CLI'
+    )
+  } finally {
+    releaseCli?.()
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('attendance.jump avoids forced CLI reopen when an online tab returns focused:false unless recheck confirms it closed', async () => {
+  const stableBotId = testId(3)
+  const botWs = 'folder:' + testId(1)
+  let listCount = 0
+  let closeAfterFirstList = false
+  let secondListErrorCode = ''
+  const reopenCalls: string[] = []
+  const openCalls: unknown[] = []
+  const host = mockHost({
+    results: {
+      'agents.list': () => {
+        listCount++
+        if (listCount >= 2 && secondListErrorCode) throw hostError(secondListErrorCode, secondListErrorCode)
+        if (closeAfterFirstList && listCount >= 2) return { agents: [] }
+        return {
+          agents: [
+            {
+              terminalId: 'term-online-1',
+              title: null,
+              agent: 'codex',
+              state: 'done',
+              stateStartedAt: t,
+              sessionId: solo
+            }
+          ]
+        }
+      },
+      'terminal.focus': () => ({ focused: false }),
+      'workspace.open': (params: unknown) => {
+        openCalls.push(params)
+        return { opened: true }
+      }
+    }
+  })
+
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: stableBotId, name: 'Alpha', workspace: botWs, home: solo, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local'],
+              omitted: [],
+              partial: false,
+              rows: [{ host: 'local', id: botWs, bot: 'Alpha', home: true, group: '', agents: [] }]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          async (_bot, chatId) => {
+            reopenCalls.push(chatId)
+            return { ok: true, focused: true }
+          }
+        )
+      }
+    },
+    { host }
+  )
+
+  try {
+    // 1. Tab stays online on recheck -> MUST NOT call CLI reopen, falls back cleanly to workspace.open
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(listCount, 2)
+    assert.deepEqual(reopenCalls, [])
+    assert.deepEqual(openCalls, [{ workspaceId: botWs }])
+
+    // 2. Tab actually disappears between initial agents.list and terminal.focus -> recheck confirms closed -> reopens cleanly
+    listCount = 0
+    openCalls.length = 0
+    closeAfterFirstList = true
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true }
+    )
+    assert.equal(listCount, 2)
+    assert.deepEqual(reopenCalls, [solo])
+    assert.deepEqual(openCalls, [])
+
+    // 3. Host denies recheck -> stops immediately without CLI reopen or workspace.open
+    listCount = 0
+    reopenCalls.length = 0
+    closeAfterFirstList = false
+    secondListErrorCode = 'capability_denied'
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: false, reason: 'permission' }
+    )
+    assert.deepEqual(reopenCalls, [])
+    assert.deepEqual(openCalls, [])
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
+})
+
+test('reopenLocalBotChat handles /clear rotated sessionId, renamed bot verified via latest roster, and rejects empty result or missing focused', async () => {
+  const stableBotId = testId(3)
+  const rotatedSessionId = testId(9)
+  const wrongChatId = testId(7)
+  let rawResponse: unknown
+  let rosterLookupCalls = 0
+  let latestRoster: { id: string; name: string }[] | null = [{ id: stableBotId, name: 'Renamed Alpha' }]
+  const execCli = async <T>(_args: string[], project: (raw: unknown) => T): Promise<T> => project(rawResponse)
+  const readRoster = async () => {
+    rosterLookupCalls++
+    return latestRoster
+  }
+
+  // 1. /clear rotates sessionId while keeping chatId stable -> still recognized as focused
+  rawResponse = {
+    ok: true,
+    result: {
+      bot: 'Alpha Bot',
+      chatId: 'chat:orca_session_id:' + solo,
+      sessionId: 'orca_session_id:' + rotatedSessionId,
+      focused: true
+    }
+  }
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli, readRoster), { ok: true, focused: true })
+
+  // Nested chat object with matching id + rotated sessionId also succeeds
+  rawResponse = {
+    ok: true,
+    result: {
+      bot: 'Alpha Bot',
+      chat: { id: solo, sessionId: rotatedSessionId },
+      focused: true
+    }
+  }
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli, readRoster), { ok: true, focused: true })
+
+  // Mismatched chatId is NOT rescued by a matching sessionId
+  rawResponse = {
+    ok: true,
+    result: {
+      bot: 'Alpha Bot',
+      chatId: wrongChatId,
+      sessionId: solo,
+      focused: true
+    }
+  }
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli, readRoster), { ok: false, reason: 'failed' })
+
+  // When chatId is absent, sessionId alone is still verified against expected chatId
+  rawResponse = {
+    ok: true,
+    result: { bot: 'Alpha Bot', sessionId: solo, focused: true }
+  }
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli, readRoster), { ok: true, focused: true })
+  rawResponse = {
+    ok: true,
+    result: { bot: 'Alpha Bot', sessionId: rotatedSessionId, focused: true }
+  }
+  assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli, readRoster), { ok: false, reason: 'failed' })
+
+  // 2. Bot renamed after opening by UUID: response returns new display name without botId -> verified via latest roster by UUID
+  rosterLookupCalls = 0
+  rawResponse = {
+    ok: true,
+    result: { bot: 'Renamed Alpha', chatId: solo, sessionId: rotatedSessionId, focused: true }
+  }
+  assert.deepEqual(
+    await reopenLocalBotChat({ botId: stableBotId, botName: 'Stale Cached Name' }, solo, execCli, readRoster),
+    { ok: true, focused: true }
+  )
+  assert.equal(rosterLookupCalls, 1)
+
+  // Stale or mismatched latest roster fails closed
+  latestRoster = [{ id: stableBotId, name: 'Different Name' }]
+  assert.deepEqual(
+    await reopenLocalBotChat({ botId: stableBotId, botName: 'Stale Cached Name' }, solo, execCli, readRoster),
+    { ok: false, reason: 'failed' }
+  )
+  latestRoster = null
+  assert.deepEqual(
+    await reopenLocalBotChat({ botId: stableBotId, botName: 'Stale Cached Name' }, solo, execCli, readRoster),
+    { ok: false, reason: 'failed' }
+  )
+  // Opened by name only (no UUID) never trusts an unexpected display name or queries roster
+  latestRoster = [{ id: stableBotId, name: 'Renamed Alpha' }]
+  const beforeNameOnly = rosterLookupCalls
+  assert.deepEqual(await reopenLocalBotChat('Stale Cached Name', solo, execCli, readRoster), {
+    ok: false,
+    reason: 'failed'
+  })
+  assert.equal(rosterLookupCalls, beforeNameOnly)
+
+  // 3. Empty/missing result or missing identity never reports success
+  for (const emptyOrPartial of [
+    { ok: true },
+    { ok: true, result: null },
+    { ok: true, result: {} },
+    { ok: true, result: { focused: true } },
+    { ok: true, result: { bot: 'Alpha Bot', focused: true } },
+    { ok: true, result: { chatId: solo, focused: true } },
+    { ok: true, result: { bot: 'Alpha Bot', chatId: solo, focused: 'true' } }
+  ]) {
+    rawResponse = emptyOrPartial
+    assert.deepEqual(await reopenLocalBotChat('Alpha Bot', solo, execCli, readRoster), {
+      ok: false,
+      reason: 'failed'
+    })
+  }
+
+  // 4. Omitted focused does NOT report focused:true (must only report focused when identity matches AND focused === true)
+  for (const missingFocused of [
+    { ok: true, result: { bot: 'Alpha Bot', chatId: solo } },
+    { ok: true, result: { bot: 'Alpha Bot', chatId: solo, opened: true } },
+    { ok: true, result: { bot: 'Renamed Alpha', chatId: solo } }
+  ]) {
+    rawResponse = missingFocused
+    assert.deepEqual(
+      await reopenLocalBotChat({ botId: stableBotId, botName: 'Alpha Bot' }, solo, execCli, readRoster),
+      { ok: true, focused: false, reason: 'unfocused' }
+    )
+  }
+
+  // End-to-end attendance.jump verification: /clear + renamed bot avoid workspace fallback, while empty result / missing focused fall back honestly
+  const botWs = 'folder:' + testId(1)
+  const openCalls: unknown[] = []
+  const host = mockHost({
+    results: {
+      'agents.list': () => ({ agents: [] }),
+      'workspace.open': (params: unknown) => {
+        openCalls.push(params)
+        return { opened: true }
+      }
+    }
+  })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => ({
+            roster: [{ id: stableBotId, name: 'Stale Cached Name', workspace: botWs, home: solo, agent: 'codex' }],
+            members: [],
+            turns: [],
+            page: {
+              hosts: ['local'],
+              omitted: [],
+              partial: false,
+              rows: [{ host: 'local', id: botWs, bot: 'Stale Cached Name', home: true, group: '', agents: [] }]
+            }
+          }),
+          () => t,
+          0,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (bot, chatId) => reopenLocalBotChat(bot, chatId, execCli, readRoster)
+        )
+      }
+    },
+    { host }
+  )
+  try {
+    // /clear rotated sessionId + renamed bot without botId -> succeeds directly, 0 workspace.open fallback
+    rawResponse = {
+      ok: true,
+      result: { bot: 'Renamed Alpha', chatId: solo, sessionId: rotatedSessionId, focused: true }
+    }
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true }
+    )
+    assert.deepEqual(openCalls, [])
+
+    // Empty result -> does NOT report false success, falls back honestly to workspace
+    rawResponse = { ok: true, result: {} }
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(openCalls.length, 1)
+
+    // Omitted focused -> does NOT report false success, falls back honestly to workspace
+    rawResponse = { ok: true, result: { bot: 'Renamed Alpha', chatId: solo, opened: true } }
+    assert.deepEqual(
+      await worker.request('attendance.jump', {
+        kind: 'chat',
+        botId: 'local/' + stableBotId,
+        chatId: solo
+      }),
+      { ok: true, fallback: 'workspace' }
+    )
+    assert.equal(openCalls.length, 2)
+  } finally {
     await stop()
     await worker.deactivate()
   }
