@@ -1283,6 +1283,7 @@ function dismissAllReplies(version: string) {
   dismiss()
   render()
 }
+let latestJump = 0
 async function jumpTo(req: {
   kind: 'bot' | 'group' | 'chat'
   botId?: string
@@ -1295,27 +1296,32 @@ async function jumpTo(req: {
   if (req.botId) payload.botId = req.botId
   if (req.groupId) payload.groupId = req.groupId
   if (req.chatId) payload.chatId = req.chatId
+  const request = ++latestJump
+  const notify = (key: Key) => toast(key, 'jump')
   try {
     const res = await orca.plugin.request('attendance.jump', payload)
+    if (request !== latestJump) return
     if (res?.ok) {
       dismiss()
-      if (res.fallback === 'workspace') toast('jumpFallback')
+      if (res.fallback === 'workspace') notify('jumpFallback')
+      else if (lastToast?.source === 'jump') clearToast()
       return
     }
     if (res?.reason === 'superseded') return
-    if (res?.reason === 'permission') toast('permission')
-    else if (res?.reason === 'cancelled') toast('jumpCancelled')
-    else if (res?.reason === 'rate_limited') toast('jumpRateLimited')
-    else if (res?.reason === 'remote') toast('remote')
-    else if (res?.reason === 'failed') toast('jumpFailed')
-    else toast('notFound')
+    if (res?.reason === 'permission') notify('permission')
+    else if (res?.reason === 'cancelled') notify('jumpCancelled')
+    else if (res?.reason === 'rate_limited') notify('jumpRateLimited')
+    else if (res?.reason === 'remote') notify('remote')
+    else if (res?.reason === 'failed') notify('jumpFailed')
+    else notify('notFound')
   } catch (err) {
+    if (request !== latestJump) return
     const code = (err as { code?: string })?.code
     if (code === 'capability_denied' || code === 'consent_required' || code === 'not_permitted')
-      toast('permission')
-    else if (code === 'cancelled') toast('jumpCancelled')
-    else if (code === 'rate_limited') toast('jumpRateLimited')
-    else toast('jumpFailed')
+      notify('permission')
+    else if (code === 'cancelled') notify('jumpCancelled')
+    else if (code === 'rate_limited') notify('jumpRateLimited')
+    else notify('jumpFailed')
   }
 }
 const tip = $('tip'),
@@ -2995,8 +3001,7 @@ state.onchange = () => updateFilters({ ...filters, state: state.value })
 sort.onchange = () => updateFilters({ ...filters, sort: sort.value })
 $('reset').onclick = () => updateFilters(defaultFilters())
 $('clearFilters').onclick = () => updateFilters(defaultFilters())
-let hide: number
-let lastToast: Key | undefined
+let lastToast: { key: Key; target: HTMLElement; source?: 'jump'; timer: number } | undefined
 // Sticky content covers part of the scrollport. Reserve its actual translated
 // height for keyboard navigation and uncover the action that raised the notice.
 const drawerStatus = $('drawerStatus')
@@ -3013,17 +3018,25 @@ function syncDrawerStatus() {
 }
 new ResizeObserver(syncDrawerStatus).observe(drawerStatus)
 drawer.addEventListener('focusin', revealAction)
-function toast(key: Key) {
-  lastToast = key
-  const target = drawer.open ? $('drawerStatus') : $('toast')
+function clearToast() {
+  if (!lastToast) return
+  const { target, timer } = lastToast
+  lastToast = undefined
+  clearTimeout(timer)
+  target.textContent = ''
+  if (target === drawerStatus) syncDrawerStatus()
+  else target.hidden = true
+}
+function toast(key: Key, source?: 'jump') {
+  const target = drawer.open ? drawerStatus : $('toast')
+  clearTimeout(lastToast?.timer)
+  const timer = window.setTimeout(() => {
+    if (lastToast?.timer === timer) clearToast()
+  }, 3000)
+  lastToast = { key, target, source, timer }
   target.textContent = t(key)
   target.hidden = false
   if (target === drawerStatus) syncDrawerStatus()
-  clearTimeout(hide)
-  hide = window.setTimeout(() => {
-    target.textContent = ''
-    $('toast').hidden = true
-  }, 3000)
 }
 const MAX_SNAPSHOT_BYTES = 2_000_000
 async function unpack(value: unknown): Promise<Book> {
@@ -3258,9 +3271,9 @@ function translateFrame() {
   refresh.textContent = t(refresh.disabled ? 'syncing' : 'refresh')
   $('zoom').setAttribute('aria-label', t(zoom >= 4 ? 'zoomOut' : 'zoom'))
   $('zoom').textContent = formatZoom(zoom)
-  if (lastToast && !$('toast').hidden) $('toast').textContent = t(lastToast)
+  if (lastToast && !lastToast.target.hidden && lastToast.target.textContent)
+    lastToast.target.textContent = t(lastToast.key)
   if (drawer.open) {
-    if (lastToast && $('drawerStatus').textContent) $('drawerStatus').textContent = t(lastToast)
     $('drawer-title').title = $('drawer-title').textContent = reviewedCluster
       ? reviewedCluster.name + ' · ' + t('merged')
       : t(viewingNeeds ? 'needs' : reviewing ? 'incomplete' : 'details')

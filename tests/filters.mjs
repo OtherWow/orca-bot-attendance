@@ -1059,7 +1059,7 @@ try {
     ],
     needsYou: [
       { uid: 'ny-1', number: 201, bot: local.id, group: 'home', chatId: 'bot-group-member-00000000-1111-2222-3333-444444444441', title: '确认发布 v1.5.1 权限', start: now - 3600_000, end: 0 },
-      { uid: 'ny-2', number: 202, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444442', title: '核对并发显示方案', start: now - 1800_000, end: 0 },
+      { uid: 'ny-2', number: 202, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444444', title: '核对并发显示方案', start: now - 1800_000, end: 0 },
       { uid: 'ny-3', number: 203, bot: local.id, group: '', chatId: '00000000-1111-2222-3333-444444444443', title: '已处理历史事项', start: now - 7200_000, end: now - 5400_000 }
     ],
     unreadReplies: [
@@ -1422,6 +1422,10 @@ try {
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 2)
   await colNeeds.locator('[data-ignore-need="ny-1"]').click()
   assert.equal(await page.innerText('#needsPill'), '等我确认 1')
+  const needJump = colNeeds.locator('[data-jump-kind="chat"]')
+  await needJump.click()
+  assert.equal(await page.innerText('#toast'), '已忽略该条，可在「等我确认」抽屉随时恢复')
+  assert.ok(await page.isVisible('#toast'), 'a successful jump must preserve unrelated notices')
   assert.match(await colNeeds.locator('[data-open-needs-drawer]').innerText(), /管理已忽略 \(1\)/)
   await colNeeds.locator('[data-open-needs-drawer]').click()
   await page.getByRole('dialog', { name: '等我确认' }).waitFor()
@@ -1448,6 +1452,48 @@ try {
     window.mock.notify({ key: 'panel.dismissedReplies' })
   })
   await colUnread.locator('[data-dismiss-all-replies]').waitFor()
+
+  // An unread chat falls back to home, then a different chat in Needs you gets focus.
+  // Live focus and a successful CLI reopen both return { ok: true } to the panel.
+  const jumpResult = (value) => page.evaluate((v) => { window.mock.jumpResult = v }, value)
+  const fallback = { ok: true, fallback: 'workspace' }
+  await jumpResult(fallback)
+  await colUnread.locator('[data-jump-kind="chat"]').click()
+  assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
+  assert.equal(await page.innerText('#toast'), '未能定位到该会话，已打开 Bot 主页')
+  await setLocale('zh-Hant')
+  assert.equal(await page.innerText('#toast'), '無法定位該對話，已開啟 Bot 主頁')
+  await jumpResult({ ok: true })
+  await needJump.click()
+  assert.ok(await page.isHidden('#toast'), 'successful focus must clear the previous jump fallback')
+  assert.equal(await page.textContent('#toast'), '')
+  assert.ok(await needJump.evaluate((el) => document.activeElement === el))
+  await setLocale('en')
+  assert.ok(await page.isHidden('#toast'))
+
+  // A late success cannot clear a newer fallback, nor can a late error overwrite it.
+  for (const reject of [false, true]) {
+    await page.evaluate(() => window.mock.hold('jumpResult'))
+    await localWorkingRow.locator('[data-jump-kind="bot"]').click()
+    await jumpResult(fallback)
+    await needJump.click()
+    await page.evaluate((fail) => window.mock.resume(fail ? Promise.reject(Error('late')) : { ok: true }), reject)
+    assert.ok(await page.isVisible('#toast'))
+    assert.equal(await page.innerText('#toast'), 'Could not locate that chat. Opened the bot home instead.')
+  }
+  await jumpResult({ ok: false, reason: 'failed' })
+  await needJump.click()
+  assert.equal(await page.innerText('#toast'), 'Could not open the window. Try again later.')
+  await jumpResult({ ok: true })
+  await needJump.click()
+  assert.ok(await page.isHidden('#toast'))
+  await setLocale('zh-Hans')
+  await page.evaluate(() => {
+    localStorage.setItem('panel.dismissedReplies', '{}')
+    window.mock.notify({ key: 'panel.dismissedReplies' })
+  })
+  await colUnread.locator('[data-dismiss-all-replies]').waitFor()
+  console.log('PASS latest jump owns its notice across overview columns, language changes and late replies')
 
   // Escaping check: HTML payloads in Bot name, remote host, group name, need title and unread title never inject DOM
   const xss = '<img src=x onerror=alert(1)> & "test"'
@@ -2007,7 +2053,7 @@ try {
   assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
   assert.ok(await page.isVisible('#filters'))
   assert.ok(await page.isVisible('#viewport'))
-  const setLocale = async (locale, panel = page) => {
+  async function setLocale(locale, panel = page) {
     await panel.evaluate((loc) => {
       window.orca.locale = loc
       document.dispatchEvent(new Event('visibilitychange'))
