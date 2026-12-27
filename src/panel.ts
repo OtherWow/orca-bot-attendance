@@ -1099,9 +1099,19 @@ toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
 toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
 const overviewBar = $('toggleOverviewBar')
 const timelineBar = $('toggleTimelineBar')
-// A resize event already sees the new layout. Remember which buttons were
-// fully visible in the previous frame, including clipping by the overview.
+// The frame's resize event can arrive after its new intersections. Observe
+// the root during layout too, and use the previous visibility once per size.
 const visibleToggles = new Set<Element>()
+let lastViewportWidth = innerWidth,
+  lastViewportHeight = innerHeight
+function checkToggleResize() {
+  if (innerWidth === lastViewportWidth && innerHeight === lastViewportHeight) return
+  lastViewportWidth = innerWidth
+  lastViewportHeight = innerHeight
+  const active = document.activeElement
+  if (active && visibleToggles.has(active) && active.matches(':focus-visible')) revealKeyboardToggle(active)
+}
+new ResizeObserver(checkToggleResize).observe(document.documentElement)
 const toggleVisibility = new IntersectionObserver((entries) => {
   for (const { target, intersectionRatio } of entries) {
     if (intersectionRatio === 1) visibleToggles.add(target)
@@ -3087,8 +3097,7 @@ new ResizeObserver(() => {
 }).observe(viewport)
 window.addEventListener('resize', () => {
   scheduleLayout()
-  const active = document.activeElement
-  if (active && visibleToggles.has(active) && active.matches(':focus-visible')) revealKeyboardToggle(active)
+  checkToggleResize()
   if (!tip.hidden && !resizingPopover) {
     const anchor = interactiveAnchor()
     if (anchor) placePopover(anchor)

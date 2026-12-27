@@ -1897,12 +1897,12 @@ try {
 
   // Round 2 Regression 6: Short-window (390x600) pinned 0-item / 1-item popover growing to 13 items recalculates
   // position & max-height while preserving user resize width, focus, and reachable bottom actions.
-  const pushSnapshot = async (payload, waitText) => {
-    await page.evaluate((value) => {
+  const pushSnapshot = async (payload, waitText, panel = page) => {
+    await panel.evaluate((value) => {
       window.mock.payload = value
       window.mock.update()
     }, payload)
-    if (waitText) await page.waitForFunction(([id, txt]) => document.getElementById(id)?.textContent === txt, waitText)
+    if (waitText) await panel.waitForFunction(([id, txt]) => document.getElementById(id)?.textContent === txt, waitText)
   }
   const oneSignalBook = {
     ...round2Book,
@@ -1980,12 +1980,12 @@ try {
   assert.ok(await page.isVisible('#overviewBoard:not(.is-collapsed)'))
   assert.ok(await page.isVisible('#filters'))
   assert.ok(await page.isVisible('#viewport'))
-  const setLocale = async (locale) => {
-    await page.evaluate((loc) => {
+  const setLocale = async (locale, panel = page) => {
+    await panel.evaluate((loc) => {
       window.orca.locale = loc
       document.dispatchEvent(new Event('visibilitychange'))
     }, locale)
-    await page.waitForFunction((loc) => document.documentElement.lang === loc, locale)
+    await panel.waitForFunction((loc) => document.documentElement.lang === loc, locale)
   }
   for (const locale of ['en', 'zh-Hans', 'zh-Hant']) {
     await setLocale(locale)
@@ -2179,8 +2179,8 @@ try {
     await pushSnapshot(snapshot, ['unreadPill', '已答复待看 13'])
     await setLocale(locale)
   }
-  async function checkToggleFocus(id, expanded, scenario) {
-    const state = await page.locator('#' + id).evaluate(async (button) => {
+  async function checkToggleFocus(id, expanded, scenario, panel = page) {
+    const state = await panel.locator('#' + id).evaluate(async (button) => {
       await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
       const r = button.getBoundingClientRect()
       const clipped = []
@@ -2213,10 +2213,10 @@ try {
       scenario + ' ' + id + ' y=' + y.join('..')
     )
   }
-  async function tabTo(id) {
+  async function tabTo(id, panel = page) {
     for (let i = 0; i < 100; i++) {
       await page.keyboard.press('Tab')
-      if (await page.evaluate(() => document.activeElement.id) === id) return
+      if (await panel.evaluate(() => document.activeElement.id) === id) return
     }
     assert.fail('Tab did not reach ' + id)
   }
@@ -2395,6 +2395,49 @@ try {
     }
   }
   console.log('PASS first overview expansion keeps keyboard focus visible without scrolling on mouse clicks')
+
+  // Parent-driven iframe layout can deliver intersection changes before the child's resize event.
+  await page.context().setOffline(true)
+  await page.setViewportSize({ width: 1050, height: 740 })
+  await page.mouse.move(1, 1)
+  await page.addInitScript(() => localStorage.clear())
+  await page.route('**/embed.html', (route) => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><body style="margin:0">
+      <iframe width="720" height="600" style="display:block;border:0;margin:45px 10px 0 auto"
+        src="https://attendance.invalid/panel.html"></iframe>`
+  }))
+  for (const host of ['attendance.invalid', 'host.invalid']) {
+    for (const locale of Object.keys(expectedToggleLabels)) {
+      for (const key of ['Enter', 'Space']) {
+        const scenario = [host, locale, key].join(' ')
+        await page.goto('https://' + host + '/embed.html')
+        const panel = page.frame({ url: 'https://attendance.invalid/panel.html' })
+        await panel.locator('#host option[value="peer"]').waitFor({ state: 'attached' })
+        await pushSnapshot(toggleSnapshot, ['unreadPill', '已答复待看 13'], panel)
+        await setLocale(locale, panel)
+        assert.equal(await panel.isVisible('#filters'), false, scenario)
+        assert.equal(await panel.getAttribute('#toggleOverviewBar', 'aria-expanded'), 'false', scenario)
+        assert.equal(await panel.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true', scenario)
+        await tabTo('toggleOverviewBar', panel)
+        await page.keyboard.press(key)
+        await checkToggleFocus('toggleOverviewBar', true, scenario, panel)
+        for (const width of [719, 720]) {
+          await page.locator('iframe').evaluate(async (el, [key, width]) => {
+            await new Promise((resolve) => requestAnimationFrame(resolve))
+            if (key === 'Enter') el.width = String(width)
+            else el.style.width = width + 'px'
+          }, [key, width])
+          if (width === 719) await page.waitForTimeout(1200)
+          await panel.waitForFunction((w) => innerWidth === w, width)
+          await checkToggleFocus('toggleOverviewBar', true, scenario + ' ' + width, panel)
+        }
+        assert.deepEqual(await panel.evaluate(() => window.mock.jumpCalls), [], scenario)
+        assert.equal(await panel.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+      }
+    }
+  }
+  console.log('PASS focused overview stays visible when a same- or cross-origin parent resizes the iframe')
 
   assert.deepEqual(errors, [])
   console.log(
