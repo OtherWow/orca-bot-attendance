@@ -1097,14 +1097,33 @@ function setShowTimeline(next: boolean) {
 }
 toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
 toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
-$('toggleOverviewBar').onclick = (e) => {
+// Both headings can move when the stacked overview changes height. Check only
+// the activating button after reflow, so later ticks leave manual scrolling alone.
+function revealKeyboardToggle(e: MouseEvent) {
+  if (e.detail !== 0) return
   const button = e.currentTarget as HTMLButtonElement
-  setShowOverview(!showOverviewBoard)
-  // In the stacked layout this button moves down to the third heading.
-  if (showOverviewBoard && e.detail === 0 && document.activeElement === button)
-    button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  requestAnimationFrame(() => {
+    if (document.activeElement !== button || !button.matches(':focus-visible')) return
+    const r = button.getBoundingClientRect()
+    const board = button.closest('#overviewBoard, #board')!.getBoundingClientRect()
+    if (
+      r.top < Math.max(0, board.top) ||
+      r.bottom > Math.min(innerHeight, board.bottom) ||
+      r.left < Math.max(0, board.left) ||
+      r.right > Math.min(innerWidth, board.right)
+    ) {
+      button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    }
+  })
 }
-$('toggleTimelineBar').onclick = () => setShowTimeline(!showTimeline)
+$('toggleOverviewBar').onclick = (e) => {
+  setShowOverview(!showOverviewBoard)
+  revealKeyboardToggle(e)
+}
+$('toggleTimelineBar').onclick = (e) => {
+  setShowTimeline(!showTimeline)
+  revealKeyboardToggle(e)
+}
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
   toggleNeeds.setAttribute('aria-checked', String(value))

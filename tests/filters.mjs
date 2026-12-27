@@ -2172,17 +2172,117 @@ try {
   // Start each case collapsed. Reopening a previously scrolled board can hide a first-open focus bug.
   const overviewToggle = page.locator('#toggleOverviewBar')
   const overviewSnapshot = pack(round2Book)
+  async function resetToggles(snapshot, locale) {
+    await page.mouse.move(1, 1)
+    await page.evaluate(() => localStorage.clear())
+    await reload()
+    await pushSnapshot(snapshot, ['unreadPill', '已答复待看 13'])
+    await setLocale(locale)
+  }
+  async function checkToggleFocus(id, expanded, scenario) {
+    const state = await page.locator('#' + id).evaluate(async (button) => {
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      const r = button.getBoundingClientRect()
+      const clipped = []
+      if (r.top < 0 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth) clipped.push('viewport')
+      for (let el = button.parentElement; el; el = el.parentElement) {
+        const style = getComputedStyle(el)
+        if (style.display === 'contents') continue
+        const box = el.getBoundingClientRect()
+        const top = box.top + el.clientTop
+        const left = box.left + el.clientLeft
+        if (
+          (style.overflowY !== 'visible' && (r.top < top || r.bottom > top + el.clientHeight)) ||
+          (style.overflowX !== 'visible' && (r.left < left || r.right > left + el.clientWidth))
+        ) {
+          clipped.push(el.id || el.className || el.tagName)
+        }
+      }
+      return {
+        expanded: button.getAttribute('aria-expanded'),
+        focused: button === document.activeElement && button.matches(':focus-visible'),
+        hit: button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
+        clipped,
+        y: [r.top, r.bottom]
+      }
+    })
+    const { y, ...actual } = state
+    assert.deepEqual(
+      actual,
+      { expanded: String(expanded), focused: true, hit: true, clipped: [] },
+      scenario + ' ' + id + ' y=' + y.join('..')
+    )
+  }
+  async function tabTo(id) {
+    for (let i = 0; i < 100; i++) {
+      await page.keyboard.press('Tab')
+      if (await page.evaluate(() => document.activeElement.id) === id) return
+    }
+    assert.fail('Tab did not reach ' + id)
+  }
+  // With the timeline collapsed, a stacked overview can grow from 46dvh to 360px.
+  const toggleSnapshot = pack({ ...round2Book, history: [], warnings: [], localWarnings: [], remoteWarnings: [] })
+  for (const [width, height] of [[719, 600], [390, 700], [390, 400], [390, 600], [720, 600]]) {
+    await page.setViewportSize({ width, height })
+    for (const customize of [true, false]) {
+      for (const locale of Object.keys(expectedToggleLabels)) {
+        const scenario = [width, height, locale, 'customize=' + customize].join(' ')
+        await resetToggles(toggleSnapshot, locale)
+        if (customize) {
+          await tabTo('filter')
+          await page.keyboard.press('Enter')
+        }
+        await tabTo('toggleOverviewBar')
+        await page.keyboard.press('Enter')
+        await checkToggleFocus('toggleOverviewBar', true, scenario)
+        await page.keyboard.press('Space')
+        await checkToggleFocus('toggleOverviewBar', false, scenario)
+        await page.keyboard.press('Space')
+        await checkToggleFocus('toggleOverviewBar', true, scenario)
+        await tabTo('toggleTimelineBar')
+        for (const key of ['Enter', 'Space']) {
+          await page.keyboard.press(key)
+          await checkToggleFocus('toggleTimelineBar', false, scenario + ' ' + key)
+          if (width === 719 && customize && key === 'Enter') {
+            const elapsed = page.locator('#ovWorkingList .pop-meta').first()
+            const previous = await elapsed.innerText()
+            await page.clock.setFixedTime(new Date(now + 2000))
+            await page.waitForTimeout(1450)
+            assert.notEqual(await elapsed.innerText(), previous)
+            await checkToggleFocus('toggleTimelineBar', false, scenario + ' after tick')
+            // Scrolling away deliberately must survive the next update.
+            await page.mouse.wheel(0, -600)
+            await page.waitForFunction(() => window.scrollY === 0)
+            await page.clock.setFixedTime(new Date(now))
+            await page.waitForFunction(
+              (text) => document.querySelector('#ovWorkingList .pop-meta').innerText === text,
+              previous
+            )
+            assert.equal(await page.evaluate(() => scrollY), 0, scenario + ' manual scroll')
+          }
+          await page.keyboard.press(key)
+          await checkToggleFocus('toggleTimelineBar', true, scenario + ' ' + key)
+        }
+        if (width === 719 && customize) {
+          await page.evaluate(() => window.scrollTo(0, 0))
+          await page.click('#toggleTimelineBar')
+          assert.equal(await page.evaluate(() => scrollY), 0, scenario + ' mouse collapse')
+        }
+        assert.equal(await page.isVisible('#filters'), customize, scenario)
+        assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+        assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+      }
+    }
+  }
+  console.log('PASS keyboard toggles stay visible through reflow and live updates, preserving manual scroll')
+
   for (const width of [390, 719, 720]) {
     await page.setViewportSize({ width, height: 600 })
     for (const [locale, labels] of Object.entries(expectedToggleLabels)) {
       for (const light of [false, true]) {
         for (const input of ['Enter', 'Space', 'mouse']) {
           const scenario = [width, locale, light ? 'light' : 'dark', input].join(' ')
-          await page.mouse.move(1, 1)
-          await page.evaluate(() => localStorage.clear())
-          await reload()
-          await pushSnapshot(overviewSnapshot, ['unreadPill', '已答复待看 13'])
-          await setLocale(locale)
+          await resetToggles(overviewSnapshot, locale)
           await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
           assert.equal(await overviewToggle.getAttribute('aria-label'), labels.ovExpand, scenario)
           assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true', scenario)
@@ -2201,26 +2301,13 @@ try {
               assert.equal(await page.evaluate(() => document.activeElement.id), id, scenario)
             }
             await page.keyboard.press(input)
-            const visible = await overviewToggle.evaluate((button) => {
-              const board = button.closest('#overviewBoard').getBoundingClientRect()
-              const r = button.getBoundingClientRect()
-              return (
-                button === document.activeElement &&
-                button.matches(':focus-visible') &&
-                r.top >= Math.max(0, board.top) &&
-                r.bottom <= Math.min(innerHeight, board.bottom) &&
-                r.left >= Math.max(0, board.left) &&
-                r.right <= Math.min(innerWidth, board.right) &&
-                button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
-              )
-            })
-            assert.ok(visible, scenario + ' first expansion must keep the focused toggle visible')
+            await checkToggleFocus('toggleOverviewBar', true, scenario)
           }
           assert.equal(await overviewToggle.getAttribute('aria-label'), labels.ovCollapse, scenario)
           assert.equal(await page.locator('#ovUnreadList .pop-row').count(), 13, scenario)
           if (input !== 'mouse') {
             await page.keyboard.press(input)
-            assert.equal(await overviewToggle.getAttribute('aria-expanded'), 'false', scenario)
+            await checkToggleFocus('toggleOverviewBar', false, scenario)
           }
           assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
           assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
