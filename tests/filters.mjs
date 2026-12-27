@@ -2169,6 +2169,67 @@ try {
   await page.setViewportSize({ width: 1080, height: 800 })
   console.log('PASS regression 9 (R2-e): narrow-bar toggle & header alignment verified across 3 locales and 9 widths with v1.6.1 folders')
 
+  // Start each case collapsed. Reopening a previously scrolled board can hide a first-open focus bug.
+  const overviewToggle = page.locator('#toggleOverviewBar')
+  const overviewSnapshot = pack(round2Book)
+  for (const width of [390, 719, 720]) {
+    await page.setViewportSize({ width, height: 600 })
+    for (const [locale, labels] of Object.entries(expectedToggleLabels)) {
+      for (const light of [false, true]) {
+        for (const input of ['Enter', 'Space', 'mouse']) {
+          const scenario = [width, locale, light ? 'light' : 'dark', input].join(' ')
+          await page.mouse.move(1, 1)
+          await page.evaluate(() => localStorage.clear())
+          await reload()
+          await pushSnapshot(overviewSnapshot, ['unreadPill', '已答复待看 13'])
+          await setLocale(locale)
+          await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+          assert.equal(await overviewToggle.getAttribute('aria-label'), labels.ovExpand, scenario)
+          assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true', scenario)
+          if (input === 'mouse') {
+            await overviewToggle.click()
+            assert.equal(await page.locator('#overviewBoard').evaluate((el) => el.scrollTop), 0, scenario)
+            if (width < 720) {
+              await page.hover('#active')
+              await page.mouse.wheel(0, 600)
+              await page.waitForFunction(() => document.getElementById('overviewBoard').scrollTop > 0)
+            }
+          } else {
+            await page.focus('#refresh')
+            for (const id of ['needsPill', 'unreadPill', 'toggleOverviewBar']) {
+              await page.keyboard.press('Tab')
+              assert.equal(await page.evaluate(() => document.activeElement.id), id, scenario)
+            }
+            await page.keyboard.press(input)
+            const visible = await overviewToggle.evaluate((button) => {
+              const board = button.closest('#overviewBoard').getBoundingClientRect()
+              const r = button.getBoundingClientRect()
+              return (
+                button === document.activeElement &&
+                button.matches(':focus-visible') &&
+                r.top >= Math.max(0, board.top) &&
+                r.bottom <= Math.min(innerHeight, board.bottom) &&
+                r.left >= Math.max(0, board.left) &&
+                r.right <= Math.min(innerWidth, board.right) &&
+                button.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+              )
+            })
+            assert.ok(visible, scenario + ' first expansion must keep the focused toggle visible')
+          }
+          assert.equal(await overviewToggle.getAttribute('aria-label'), labels.ovCollapse, scenario)
+          assert.equal(await page.locator('#ovUnreadList .pop-row').count(), 13, scenario)
+          if (input !== 'mouse') {
+            await page.keyboard.press(input)
+            assert.equal(await overviewToggle.getAttribute('aria-expanded'), 'false', scenario)
+          }
+          assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+          assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+        }
+      }
+    }
+  }
+  console.log('PASS first overview expansion keeps keyboard focus visible without scrolling on mouse clicks')
+
   assert.deepEqual(errors, [])
   console.log(
     'PASS filter persistence, startup races, synchronization, host/group, reset, IME and storage errors'

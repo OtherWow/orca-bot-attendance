@@ -1097,7 +1097,13 @@ function setShowTimeline(next: boolean) {
 }
 toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
 toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
-$('toggleOverviewBar').onclick = () => setShowOverview(!showOverviewBoard)
+$('toggleOverviewBar').onclick = (e) => {
+  const button = e.currentTarget as HTMLButtonElement
+  setShowOverview(!showOverviewBoard)
+  // In the stacked layout this button moves down to the third heading.
+  if (showOverviewBoard && e.detail === 0 && document.activeElement === button)
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
 $('toggleTimelineBar').onclick = () => setShowTimeline(!showTimeline)
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value

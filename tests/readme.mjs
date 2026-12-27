@@ -13,6 +13,13 @@ const commands = [
   'orca plugin install OtherWow/orca-bot-attendance',
   'orca plugin list\norca plugin update otherwow.bot-attendance'
 ]
+const contributors = ['OtherWow', 'nlzx01']
+const overviewPR = 'https://github.com/OtherWow/orca-bot-attendance/pull/5'
+const publicLinks = new Set([overviewPR])
+for (const account of contributors) {
+  publicLinks.add('https://github.com/' + account)
+  publicLinks.add('https://github.com/' + account + '.png?size=64')
+}
 const expected = [
   'Bot工作面板',
   'Bot 工作面板',
@@ -59,9 +66,7 @@ const expected = [
   '~/Library/Application Support/Bot 工作面板/',
   '{count}',
   '{version}',
-  '## Contributors',
-  '[OtherWow](https://github.com/OtherWow)',
-  '![OtherWow](https://github.com/OtherWow.png?size=64)'
+  '## Contributors'
 ]
 const anchors = (doc) =>
   [...doc.matchAll(/^#{1,6} (.+)$/gm)].map((m) =>
@@ -76,9 +81,14 @@ const destinations = (doc) =>
     .filter((href) => !href.startsWith('#'))
     .sort()
 const behavior = [
-  ['若独立页打开失败', '跳转失败也不会恢复', '旧视图的日常刷新'],
-  ['若獨立頁開啟失敗', '切換失敗也不會還原', '舊檢視的一般重新整理'],
-  ['If the standalone view fails', 'even if navigation fails', 'Routine refreshes from an older view']
+  ['若独立页打开失败', '跳转失败也不会恢复', '旧视图的日常刷新', '默认收起「三栏总览」，展开「时间轴」'],
+  ['若獨立頁開啟失敗', '切換失敗也不會還原', '舊檢視的一般重新整理', '「三欄總覽」預設收合，「時間軸」預設展開'],
+  [
+    'If the standalone view fails',
+    'even if navigation fails',
+    'Routine refreshes from an older view',
+    '**Overview** starts collapsed and **Timeline** starts expanded'
+  ]
 ]
 for (const [i, file] of files.entries()) {
   const doc = read(file)
@@ -87,10 +97,19 @@ for (const [i, file] of files.entries()) {
   assert.equal(anchors(doc).length, anchors(read(files[0])).length)
   assert.equal(doc.match(/^- \*\*/gm).length, 10)
   for (const item of [...expected, ...behavior[i]]) assert.ok(doc.includes(item), file + ' missing ' + item)
+  const credits = doc.split('## Contributors\n')[1].split('\n')
+  for (const account of contributors) {
+    const home = 'https://github.com/' + account
+    const entries = credits.filter((line) => line.includes('](' + home + ')'))
+    assert.equal(entries.length, 1, file + ' must credit ' + account + ' once')
+    const profile = `[![${account}](${home}.png?size=64)](${home}) [${account}](${home})`
+    assert.ok(entries[0].includes(profile), file + ' invalid profile for ' + account)
+    if (account === 'nlzx01') assert.ok(entries[0].includes('[#5](' + overviewPR + ')'))
+  }
   assert.deepEqual(destinations(doc), destinations(read(files[0])))
   for (const href of links(doc)) {
     if (href.startsWith('https://')) {
-      assert.ok(['https://github.com/OtherWow', 'https://github.com/OtherWow.png?size=64'].includes(href))
+      assert.ok(publicLinks.has(href), file + ' unexpected link ' + href)
       continue
     }
     const [path, fragment] = href.split('#')
