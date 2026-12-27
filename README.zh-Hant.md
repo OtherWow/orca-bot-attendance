@@ -4,6 +4,14 @@
 
 在 Orca 查看本機和配對主機上各個 Bot 的工作時段、目前狀態和今日累計時長。每個 Bot 各佔一列，彙整主對話、子對話、群聊和能確認歸屬的受派工作。
 
+## v1.6.2 更新
+
+在「自訂」中開啟「三欄總覽」，即可同時查看「進行中」「等我確認」和「已回覆待看」。總覽預設收合，時間軸預設展開，可單獨收合時間軸，為清單留出更多空間。
+
+點選「前往」時，若完整的線上清單中沒有目標單聊，外掛可在權限允許時嘗試重新開啟已關閉的本機對話分頁。若改為開啟 Bot 主頁，面板會顯示提示。配對主機不支援切換視窗。本版沒有新增權限。
+
+使用鍵盤展開或收合總覽和時間軸、調整視窗大小時，取得焦點的開關會保持可見。切換提示不再遮住詳細資料抽屜中正在操作的按鈕，切換成功後會清除上一次切換的提示。
+
 ## 介面語言
 
 右側欄和獨立頁都會讀取 Orca 的介面語言 `orca.locale`，無須另選語言或下載語言套件。简体中文、繁體中文和 English 共用同一份資料。明確指定的 `zh-Hans`、`zh-Hant` 優先於地區。未指定文字系統時，臺灣、香港、澳門使用繁體，其他中文（含 `zh`、`zh-CN`、`zh-SG`）使用簡體。支援大小寫、底線變體及 `zh-cmn-Hant-TW` 等含擴充語言子標籤的舊式中文標籤。其他語言、缺少語言或譯文時使用英文。日期、數字、計時單位和提示隨介面語言顯示，時間軸固定使用北京時間（UTC+8）及 24 小時制，累計時長為 `HH:MM:SS`。Bot 名稱、資料夾名稱、群組名稱、對話名稱、事項標題和角色簡介保留原文。
@@ -18,17 +26,17 @@ Orca 1.4.320 在面板初始化交握時提供語言，沒有獨立的語言變�
 
 支援 **macOS** 與 **Windows**，需要 Orca 1.4.311 或更新版本。外掛使用 Node.js 內建的 `node:sqlite` 進行唯讀查詢並在記憶體中處理結果，無須另行安裝 `sqlite3` 或 `jq`。
 
-在 Orca 的 **Settings → Plugins** 開啟外掛市集（Marketplace），搜尋「Bot工作面板」「Bot 工作面板」或「工作面板」，核對發行者 OtherWow 和所需權限後安裝。也可以直接從 GitHub 安裝。
+在 Orca 的 **Settings → Plugins** 開啟外掛市集（Marketplace），搜尋「Bot工作面板」「Bot 工作面板」或「工作面板」，核對發行者 OtherWow 和所需權限後安裝。也可以從 GitHub 安裝 v1.6.2，省略 `@v1.6.2` 即安裝最新正式版。
 
 ```sh
-orca plugin install OtherWow/orca-bot-attendance
+orca plugin install OtherWow/orca-bot-attendance@v1.6.2
 ```
 
 若 Orca 要求授權，請先閱讀[權限與隱私](#權限與隱私)，再依提示審核。
 
 面板右下角會顯示目前版本。只有點選「檢查更新」或「重新檢查」時，外掛才會查詢 GitHub 版本標籤，不會在背景輪詢。若透過社群市集或 Git 安裝，可點選「更新至 v…」交由 Orca 更新。檢查和安裝時，更新對話方塊會即時顯示目前步驟和已用時間，進度列隨階段推進。若市集版更新後仍落後於 GitHub，外掛會自動重新整理社群目錄（約 30–60 秒）並重試一次。外掛不要求額外權限，遇到權限變更時需在 Orca 中手動審核。
 
-後續版本由 Orca 管理。可在外掛頁更新，或執行 `orca plugin list` 查看本機的外掛鍵，再用 `orca plugin update` 更新。以下以 `otherwow.bot-attendance` 為例，請依清單中實際顯示的外掛鍵輸入，保留大小寫。
+從 v1.6.1 更新至 v1.6.2 時，可在外掛頁更新，或執行以下指令。請將範例中的 `otherwow.bot-attendance` 換成清單中實際顯示的外掛鍵，保留大小寫。更新後在面板右下角確認版本號。
 
 ```sh
 orca plugin list
@@ -94,6 +102,6 @@ orca plugin update otherwow.bot-attendance
 
 [![OtherWow](https://github.com/OtherWow.png?size=64)](https://github.com/OtherWow) [OtherWow](https://github.com/OtherWow) · 作者與維護者
 
-[![nlzx01](https://github.com/nlzx01.png?size=64)](https://github.com/nlzx01) [nlzx01](https://github.com/nlzx01) · 三欄總覽（[#5](https://github.com/OtherWow/orca-bot-attendance/pull/5)）· 前往本機歷史對話時重新開啟分頁（[#4](https://github.com/OtherWow/orca-bot-attendance/pull/4)）
+[![nlzx01](https://github.com/nlzx01.png?size=64)](https://github.com/nlzx01) [nlzx01](https://github.com/nlzx01) · 三欄總覽與獨立時間軸開關（[#5](https://github.com/OtherWow/orca-bot-attendance/pull/5)）· 前往本機歷史對話時重新開啟分頁（[#4](https://github.com/OtherWow/orca-bot-attendance/pull/4)）
 
 [本機測試說明](tests/README.md) · [MIT 授權條款](LICENSE)

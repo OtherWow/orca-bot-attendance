@@ -134,7 +134,7 @@ async function createView(initial = {}) {
             if (name === 'attendance.release')
               return {
                 stage: 'installing',
-                current: '1.6.0',
+                current: '1.6.2',
                 version: '2.0.0',
                 message: { key: 'stale' },
                 notes: '',
@@ -296,7 +296,7 @@ try {
   await page.evaluate(() =>
     window.mock.release({
       stage: 'available',
-      current: '1.6.0',
+      current: '1.6.2',
       version: '2.0.0',
       message: { key: 'available', values: { version: '2.0.0' } },
       notes: { key: 'autoUpdate' }

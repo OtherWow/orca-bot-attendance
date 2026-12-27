@@ -4,6 +4,14 @@
 
 See when bots worked, what they are doing and how much time they have logged today on local and paired Orca hosts. Each bot has one row covering its main chat, subchats, group chats and dispatched tasks whose ownership can be verified.
 
+## What’s new in v1.6.2
+
+Turn on **Overview** under **Customize** to see **Active**, **Needs you** and **Unread** together. The overview starts collapsed and the timeline starts expanded. Collapse the timeline independently to make more room for the lists.
+
+When you choose **Go to** and the full list of live sessions has no matching direct chat, the plugin can try to reopen the closed local tab if permissions allow. If it opens the bot’s home workspace instead, you’ll see a notice. Window navigation is local only. This release adds no permissions.
+
+Keyboard focus stays in view when you expand or collapse either section or resize the window. Navigation notices no longer cover the focused button in the details drawer. A successful jump clears the previous navigation notice.
+
 ## Interface language
 
 Both the right sidebar and standalone view read Orca’s UI language from `orca.locale`. No separate language selection or download is needed. Simplified Chinese, Traditional Chinese and English use the same data. Explicit `zh-Hans` and `zh-Hant` scripts take precedence over regions. Without a script, Taiwan, Hong Kong and Macao use Traditional Chinese. Other Chinese tags, including `zh`, `zh-CN` and `zh-SG`, use Simplified Chinese. Case variants, underscores and older Chinese tags with an extended language subtag such as `zh-cmn-Hant-TW` are supported. Missing or unsupported locales and missing translations fall back to English. Dates, numbers, duration units and prompts follow the UI language. The timeline always uses Beijing time (UTC+8) and a 24-hour clock. Totals use `HH:MM:SS`. Bot, folder and group names, conversation names, item titles and role descriptions keep their original text.
@@ -18,17 +26,17 @@ The marketplace name and description, sidebar entry, editor title, command and i
 
 Requires Orca 1.4.311 or later on **macOS** or **Windows**. The plugin uses Node.js’s built-in `node:sqlite` for read-only queries and processes results in memory. No separate `sqlite3` or `jq` installation is needed.
 
-Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install from GitHub.
+Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.6.2 from GitHub. Omit `@v1.6.2` to install the latest stable release.
 
 ```sh
-orca plugin install OtherWow/orca-bot-attendance
+orca plugin install OtherWow/orca-bot-attendance@v1.6.2
 ```
 
 If Orca requests approval, read [Permissions and privacy](#permissions-and-privacy) and review the prompt.
 
 The current version is in the lower right. The plugin queries GitHub tags only when you choose **Check for updates** or **Check again**. There is no background polling for releases. For community marketplace or Git installations, choose **Update to v…** to let Orca update the plugin. The dialog shows the current step, elapsed time and progress during checks and installation. If the marketplace version still trails GitHub, the plugin refreshes the community catalog (about 30–60 seconds) and retries once. This requires no extra plugin permissions. Review any access changes manually in Orca.
 
-You can also update from the Plugins page or run `orca plugin list` and then `orca plugin update`. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list.
+To update from v1.6.1 to v1.6.2, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
 
 ```sh
 orca plugin list
@@ -60,7 +68,7 @@ Each bot counts once even with multiple tasks. Work from 09:00–09:30 and 09:20
 
 ### Bot folders
 
-In **v1.6.1**, **Customize → Folder** lists the folders from Orca’s Bots sidebar (Orca 1.4.315+). Counts follow the selected host. A folder includes bots added directly and members of groups in that folder. Paired bots need a unique directory match. Search by folder name or open a bot’s details to see all its folders. The folder controls stay hidden until you create a folder in Orca.
+Since **v1.6.1**, **Customize → Folder** lists the folders from Orca’s Bots sidebar (Orca 1.4.315+). Counts follow the selected host. A folder includes bots added directly and members of groups in that folder. Paired bots need a unique directory match. Search by folder name or open a bot’s details to see all its folders. The folder controls stay hidden until you create a folder in Orca.
 
 With **Folder** set to **All**, turn on **Group by folder** to see collapsible sections in sidebar order. Each bot appears once, in the first folder that contains it directly or, failing that, through a group. **Ungrouped** appears last. Sections start expanded, and collapsing them leaves the Orca sidebar unchanged. The folder filter and grouping preference sync across dashboard views.
 
@@ -94,6 +102,6 @@ Edit or add a [local dictionary](src/locales.ts) against the English keys. Prese
 
 [![OtherWow](https://github.com/OtherWow.png?size=64)](https://github.com/OtherWow) [OtherWow](https://github.com/OtherWow) · Author and maintainer
 
-[![nlzx01](https://github.com/nlzx01.png?size=64)](https://github.com/nlzx01) [nlzx01](https://github.com/nlzx01) · Three-column overview ([#5](https://github.com/OtherWow/orca-bot-attendance/pull/5)) · Reopening past local chats with Go to ([#4](https://github.com/OtherWow/orca-bot-attendance/pull/4))
+[![nlzx01](https://github.com/nlzx01.png?size=64)](https://github.com/nlzx01) [nlzx01](https://github.com/nlzx01) · Three-column overview and independent timeline toggle ([#5](https://github.com/OtherWow/orca-bot-attendance/pull/5)) · Reopening past local chats with Go to ([#4](https://github.com/OtherWow/orca-bot-attendance/pull/4))
 
 [Local test guide](tests/README.md) · [MIT license](LICENSE)

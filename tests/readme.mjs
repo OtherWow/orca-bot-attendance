@@ -10,7 +10,7 @@ const nav = ['简体中文', '繁體中文', 'English']
   .join(' · ')
 const code = (doc) => Array.from(doc.matchAll(/`{3}sh\n([\s\S]+?)\n`{3}/g), (m) => m[1])
 const commands = [
-  'orca plugin install OtherWow/orca-bot-attendance',
+  'orca plugin install OtherWow/orca-bot-attendance@v' + manifest.version,
   'orca plugin list\norca plugin update otherwow.bot-attendance'
 ]
 const contributors = ['OtherWow', 'nlzx01']
@@ -22,15 +22,15 @@ const reopenLink = `[#4](${reopenPR})`
 const creditsByLanguage = [
   {
     OtherWow: '作者与维护者',
-    nlzx01: `三栏总览（${overviewLink}）· 跳转时重开本机历史会话（${reopenLink}）`
+    nlzx01: `三栏总览与独立时间轴开关（${overviewLink}）· 跳转时重开本机历史会话（${reopenLink}）`
   },
   {
     OtherWow: '作者與維護者',
-    nlzx01: `三欄總覽（${overviewLink}）· 前往本機歷史對話時重新開啟分頁（${reopenLink}）`
+    nlzx01: `三欄總覽與獨立時間軸開關（${overviewLink}）· 前往本機歷史對話時重新開啟分頁（${reopenLink}）`
   },
   {
     OtherWow: 'Author and maintainer',
-    nlzx01: `Three-column overview (${overviewLink}) · Reopening past local chats with Go to (${reopenLink})`
+    nlzx01: `Three-column overview and independent timeline toggle (${overviewLink}) · Reopening past local chats with Go to (${reopenLink})`
   }
 ]
 for (const account of contributors) {
@@ -40,7 +40,8 @@ for (const account of contributors) {
 const expected = [
   'Bot工作面板',
   'Bot 工作面板',
-  'v' + manifest.version,
+  '**v1.6.1**',
+  '1.4.315',
   manifest.engines.orca.slice(2),
   '1.4.320',
   'orca.locale',
@@ -110,6 +111,7 @@ const behavior = [
 for (const [i, file] of files.entries()) {
   const doc = read(file)
   assert.equal(doc.split('\n')[0], nav)
+  assert.ok(doc.match(/^## .+$/m)?.[0].includes('v' + manifest.version), file + ' missing release heading')
   assert.deepEqual(code(doc), commands)
   assert.equal(anchors(doc).length, anchors(read(files[0])).length)
   assert.equal(doc.match(/^- \*\*/gm).length, 10)
