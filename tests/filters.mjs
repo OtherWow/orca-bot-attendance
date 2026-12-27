@@ -2222,6 +2222,85 @@ try {
   }
   // With the timeline collapsed, a stacked overview can grow from 46dvh to 360px.
   const toggleSnapshot = pack({ ...round2Book, history: [], warnings: [], localWarnings: [], remoteWarnings: [] })
+  // Cross the stacking breakpoint with the same button focused throughout.
+  const resizePanel = async (width) => {
+    await page.setViewportSize({ width, height: 600 })
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  }
+  for (const locale of Object.keys(expectedToggleLabels)) {
+    for (const customize of [false, true]) {
+      const scenario = locale + ' resize customize=' + customize
+      await resizePanel(720)
+      await resetToggles(toggleSnapshot, locale)
+      if (customize) {
+        await tabTo('filter')
+        await page.keyboard.press('Enter')
+      }
+      await tabTo('toggleOverviewBar')
+      await page.keyboard.press('Enter')
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await resizePanel(719)
+      await page.waitForTimeout(1200)
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await page.keyboard.press('Space')
+      await checkToggleFocus('toggleOverviewBar', false, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleOverviewBar', false, scenario)
+      await resizePanel(719)
+      await page.keyboard.press('Enter')
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleOverviewBar', true, scenario)
+      await tabTo('toggleTimelineBar')
+      await page.keyboard.press('Space')
+      await checkToggleFocus('toggleTimelineBar', false, scenario)
+      await resizePanel(719)
+      await checkToggleFocus('toggleTimelineBar', false, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleTimelineBar', false, scenario)
+      await resizePanel(719)
+      await page.keyboard.press('Enter')
+      await checkToggleFocus('toggleTimelineBar', true, scenario)
+      await resizePanel(720)
+      await checkToggleFocus('toggleTimelineBar', true, scenario)
+      assert.equal(await page.isVisible('#filters'), customize, scenario)
+      assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [], scenario)
+      assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null, scenario)
+    }
+  }
+
+  // Pointer activation and scrolling a focused button out of view must not opt into auto-scroll.
+  await resetToggles(toggleSnapshot, 'zh-Hans')
+  await page.click('#filter')
+  await overviewToggle.click()
+  await resizePanel(719)
+  const toggleScroll = () => page.evaluate(() => [window.scrollY, document.getElementById('overviewBoard').scrollTop])
+  assert.deepEqual(await toggleScroll(), [0, 0], 'mouse overview resize')
+  await resizePanel(720)
+  await page.click('#toggleTimelineBar')
+  await resizePanel(719)
+  assert.deepEqual(await toggleScroll(), [0, 0], 'mouse timeline resize')
+  assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [])
+  assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null)
+  await resizePanel(720)
+  await resetToggles(toggleSnapshot, 'zh-Hans')
+  await tabTo('toggleOverviewBar')
+  await page.keyboard.press('Enter')
+  await checkToggleFocus('toggleOverviewBar', true, 'before manual scroll')
+  await resizePanel(719)
+  await checkToggleFocus('toggleOverviewBar', true, 'before manual scroll')
+  await overviewToggle.hover()
+  await page.mouse.wheel(0, -600)
+  await page.waitForFunction(() => document.getElementById('overviewBoard').scrollTop === 0)
+  await resizePanel(718)
+  await resizePanel(719)
+  await page.waitForTimeout(1200)
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'toggleOverviewBar')
+  assert.deepEqual(await toggleScroll(), [0, 0], 'resize and live ticks preserve manual scroll')
+  assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls), [])
+  assert.equal(await page.evaluate(() => localStorage.getItem('panel.dismissedReplies')), null)
+  console.log('PASS keyboard focus across 720/719px reflow without overriding mouse or manual scroll')
+
   for (const [width, height] of [[719, 600], [390, 700], [390, 400], [390, 600], [720, 600]]) {
     await page.setViewportSize({ width, height })
     for (const customize of [true, false]) {

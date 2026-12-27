@@ -2861,6 +2861,8 @@ main.timeline-hidden .explain {
 @media (max-width: 719px) {
   #overviewBoard:not(.is-collapsed) {
     grid-template-columns: minmax(0, 1fr);
+    /* Keep stacked headings at the same scroll positions through resize and live updates. */
+    grid-auto-rows: max-content;
     gap: 6px;
     max-height: 46dvh;
     overflow-y: auto;

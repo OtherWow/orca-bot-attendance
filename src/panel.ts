@@ -1097,11 +1097,20 @@ function setShowTimeline(next: boolean) {
 }
 toggleOverview.onclick = () => setShowOverview(!showOverviewBoard)
 toggleTimeline.onclick = () => setShowTimeline(!showTimeline)
-// Both headings can move when the stacked overview changes height. Check only
-// the activating button after reflow, so later ticks leave manual scrolling alone.
-function revealKeyboardToggle(e: MouseEvent) {
-  if (e.detail !== 0) return
-  const button = e.currentTarget as HTMLButtonElement
+const overviewBar = $('toggleOverviewBar')
+const timelineBar = $('toggleTimelineBar')
+// A resize event already sees the new layout. Remember which buttons were
+// fully visible in the previous frame, including clipping by the overview.
+const visibleToggles = new Set<Element>()
+const toggleVisibility = new IntersectionObserver((entries) => {
+  for (const { target, intersectionRatio } of entries) {
+    if (intersectionRatio === 1) visibleToggles.add(target)
+    else visibleToggles.delete(target)
+  }
+}, { threshold: 1 })
+toggleVisibility.observe(overviewBar)
+toggleVisibility.observe(timelineBar)
+function revealKeyboardToggle(button: Element) {
   requestAnimationFrame(() => {
     if (document.activeElement !== button || !button.matches(':focus-visible')) return
     const r = button.getBoundingClientRect()
@@ -1116,13 +1125,13 @@ function revealKeyboardToggle(e: MouseEvent) {
     }
   })
 }
-$('toggleOverviewBar').onclick = (e) => {
+overviewBar.onclick = (e) => {
   setShowOverview(!showOverviewBoard)
-  revealKeyboardToggle(e)
+  if (e.detail === 0) revealKeyboardToggle(overviewBar)
 }
-$('toggleTimelineBar').onclick = (e) => {
+timelineBar.onclick = (e) => {
   setShowTimeline(!showTimeline)
-  revealKeyboardToggle(e)
+  if (e.detail === 0) revealKeyboardToggle(timelineBar)
 }
 function applyShowNeeds(value: boolean) {
   showNeedsYou = value
@@ -3078,6 +3087,8 @@ new ResizeObserver(() => {
 }).observe(viewport)
 window.addEventListener('resize', () => {
   scheduleLayout()
+  const active = document.activeElement
+  if (active && visibleToggles.has(active) && active.matches(':focus-visible')) revealKeyboardToggle(active)
   if (!tip.hidden && !resizingPopover) {
     const anchor = interactiveAnchor()
     if (anchor) placePopover(anchor)
