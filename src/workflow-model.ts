@@ -178,9 +178,19 @@ export type Edge = {
   summary?: string
   outcome?: 'answered' | 'unanswered' | 'posted' | 'dropped'
 }
+// A recorded processing turn belongs to its item, never to the message or draft scopes.
+export type ItemTurn = {
+  start: number
+  end: number
+  state: 'completed' | 'running' | 'interrupted' | 'failed' | 'unknown'
+  shared: boolean
+  events: ('made' | 'commented' | 'edited' | 'linked' | 'automation' | 'status')[]
+  status?: string
+}
 export type Graph = {
   selected: string
   nodes: NodeData[]
+  turns?: ItemTurn[]
   edges: Edge[]
   messages: Mail[]
   line: string

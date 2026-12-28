@@ -12,6 +12,7 @@ import {
   type Edge,
   type Evidence,
   type Graph,
+  type ItemTurn,
   type Mail,
   type NodeData,
   type Period,
@@ -66,6 +67,9 @@ export async function focusedChat(
 
 type TurnRow = {
   sid: string
+  epoch?: string
+  ordinal?: number
+  state?: string
   turn: string
   kind: string
   id: string
@@ -77,6 +81,7 @@ type TurnRow = {
 }
 type Journal = {
   periods: Period[]
+  history: ItemTurn[]
   received: Map<string, string>
   sent: Map<string, string>
   commands: Map<string, Evidence[]>
@@ -85,17 +90,55 @@ const unique = (a: string[]) => [...new Set(a.filter(Boolean))]
 const one = (a: string[]) => (unique(a).length === 1 ? a.find(Boolean) : undefined)
 const placeholders = (ids: string[]) => ids.map(() => '?').join(',')
 
-// Join through the actual input item, not its proximity in ordinal or wall time.
-// Only project the structured mail IDs and CLI delivery receipts, never user text.
-export function indexTurns(rows: TurnRow[], items: Candidate[]): Journal {
+type ItemNote = { uid: string; event?: string; to?: string }
+function itemTurn(turn: TurnRow, notes: ItemNote[], shared: boolean): ItemTurn {
+  const start = turn.at || 0
+  const end = turn.end >= start ? turn.end : 0
+  const state = turn.state
+  const entry: ItemTurn = {
+    start,
+    end,
+    state:
+      state === 'interrupted' || state === 'failed' || state === 'completed' || state === 'running'
+        ? state
+        : end
+          ? 'completed'
+          : 'unknown',
+    shared,
+    events: []
+  }
+  for (const { event, to } of notes) {
+    if (
+      event === 'made' ||
+      event === 'commented' ||
+      event === 'linked' ||
+      event === 'automation' ||
+      event === 'edited' ||
+      event === 'status'
+    ) {
+      if (!entry.events.includes(event)) entry.events.push(event)
+      if (
+        event === 'status' &&
+        to &&
+        ['working', 'needs_you', 'waiting', 'done', 'cancelled', 'canceled'].includes(to)
+      )
+        entry.status = to
+    }
+  }
+  return entry
+}
+// Join by the session, journal epoch and turn ID. Only project the selected
+// item's structured actions, never the text of a conversation or a note.
+export function indexTurns(rows: TurnRow[], items: Candidate[], selected?: string): Journal {
   const periods: Period[] = [],
+    history: ItemTurn[] = [],
     received = new Map<string, string>(),
     sent = new Map<string, string>(),
     commands = new Map<string, Evidence[]>()
   const turns = new Map<string, TurnRow[]>()
   const known = new Map(items.map((i) => [i.id, i]))
   for (const r of rows) {
-    const key = r.sid + '|' + r.turn
+    const key = JSON.stringify([r.sid, r.epoch, r.turn])
     if (!r.turn) continue
     if (!turns.has(key)) turns.set(key, [])
     turns.get(key)!.push(r)
@@ -107,11 +150,22 @@ export function indexTurns(rows: TurnRow[], items: Candidate[]): Journal {
   for (const group of turns.values()) {
     const turn = group.find((r) => r.kind === 'turn')
     if (!turn) continue
-    const id = one(
-      group
-        .filter((r) => r.kind === 'bot-item-note')
-        .flatMap((r) => JSON.parse(r.value || '[]').map((v: { uid: string }) => v.uid))
-    )
+    const notes = group
+      .filter((r) => r.kind === 'bot-item-note')
+      .sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0))
+      .flatMap((r): ItemNote[] => JSON.parse(r.value || '[]'))
+    const ids = unique(notes.map((note) => note.uid))
+    // A turn can update several items. Its time and per-item actions are
+    // attributable to each, but its mail and commands are not.
+    if (selected && known.get(selected)?.sid === turn.sid && ids.includes(selected))
+      history.push(
+        itemTurn(
+          turn,
+          notes.filter((n) => n.uid === selected),
+          ids.length > 1
+        )
+      )
+    const id = ids.length === 1 ? ids[0] : undefined
     if (!id || known.get(id)?.sid !== turn.sid) continue
     periods.push({ id, turn: turn.id, start: turn.at, end: turn.end || 0 })
     for (const r of group) {
@@ -128,7 +182,8 @@ export function indexTurns(rows: TurnRow[], items: Candidate[]): Journal {
       }
     }
   }
-  return { periods, received, sent, commands }
+  history.sort((a, b) => a.start - b.start || a.end - b.end)
+  return { periods, history, received, sent, commands }
 }
 type MailRow = Mail & { item: string; sender: string; receiver: string }
 type Details = { id: string; request: string; input: string; output: string }
@@ -537,13 +592,20 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     }
     return { items, bots, gaps, history, participants, workerRoots, contexts, now }
   }
-  async function journal(sids: string[], items: Candidate[], tools: boolean, gaps: string[]) {
+  async function journal(
+    sids: string[],
+    items: Candidate[],
+    tools: boolean,
+    gaps: string[],
+    selected?: string
+  ) {
     if (!sids.length) return indexTurns([], [])
     const list = placeholders(sids)
     const rows = await querySqlite<TurnRow>(
       agent,
       `
      SELECT j.session_id sid, j.item_id turn, j.kind, j.epoch||'/'||j.ordinal id,
+        j.epoch, j.ordinal, j.payload_json->>'$.body.state' state,
         (SELECT json_group_array(json_object('messageId',inbox.value->>'$.messageId'))
           FROM json_each(u.payload_json,'$.body.from.orchestration.messages') inbox) value,
         coalesce(j.payload_json->>'$.body.startedAt',j.payload_json->>'$.observedAt') at,
@@ -551,9 +613,13 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
      FROM journal_items j LEFT JOIN journal_items u ON j.session_id=u.session_id AND j.epoch=u.epoch
         AND u.item_id=j.payload_json->>'$.body.userItemId' AND u.hidden=0
      WHERE j.session_id IN (${list}) AND j.kind='turn' AND j.hidden=0
-     UNION ALL SELECT session_id,turn_item_id,kind,item_id,
+     UNION ALL SELECT session_id,turn_item_id,kind,item_id,epoch,ordinal,NULL,
         CASE WHEN kind='bot-item-note' THEN
-          (SELECT json_group_array(json_object('uid',note.value->>'$.uid')) FROM json_each(payload_json,'$.body.entries') note)
+          (SELECT json_group_array(json_object('uid',note.value->>'$.uid',
+            'event',CASE WHEN note.value->>'$.event'='linked' AND EXISTS(
+              SELECT 1 FROM json_each(note.value,'$.refs') ref WHERE ref.value LIKE 'automation:%'
+            ) THEN 'automation' ELSE note.value->>'$.event' END,
+            'to',note.value->>'$.to')) FROM json_each(payload_json,'$.body.entries') note)
           ELSE substr(payload_json->>'$.body.input.command',1,4096) END,
         payload_json->>'$.observedAt',null,payload_json->>'$.body.exitCode',
         substr(payload_json->>'$.body.output.head',1,1024)
@@ -563,7 +629,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       gaps.push('journal_items')
       return []
     })
-    return indexTurns(rows, items)
+    return indexTurns(rows, items, selected)
   }
   // Keep just one short-lived catalog and journal across adjacent label batches.
   // New turns invalidate their journal without forcing another directory scan.
@@ -889,7 +955,13 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         mentions.get(id)!.push(event.id)
       }
     }
-    const main = await journal(unique([current.sid]), items, true, gaps)
+    const main = await journal(
+      unique([current.sid]),
+      items,
+      true,
+      gaps,
+      current.role === 'item' ? selected : undefined
+    )
     const raw = mail.filter(
       (m) => (!m.sender || directory.has(m.sender)) && (!m.receiver || directory.has(m.receiver))
     )
@@ -1117,7 +1189,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       ancestors.add(next)
       line = next
     }
-    return { selected, nodes, edges, messages, line, gaps, receiptDir }
+    return { selected, nodes, edges, messages, line, gaps, receiptDir, turns: main.history }
   }
   return { focus, match, graph, message, list }
 }

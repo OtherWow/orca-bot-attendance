@@ -66,6 +66,22 @@ const make = (number, owner, sid, title, status) => ({
   source: 'items · u' + number,
   evidence
 })
+const processing = (count, at) =>
+  Array.from({ length: count }, (_, i) => ({
+    start: at + i * 210000,
+    end: at + i * 210000 + 65000 + i * 3000,
+    state: 'completed',
+    shared: i === 0 || i === count - 1,
+    events:
+      i === 0
+        ? ['made', 'commented', 'status']
+        : i === count - 1
+          ? ['edited', 'commented', 'status']
+          : [1, 2, 4].includes(i)
+            ? ['commented', 'status', 'automation']
+            : ['commented'],
+    status: i === count - 1 ? 'needs_you' : i < 3 || i === 4 ? 'waiting' : undefined
+  }))
 const prior = {
   ...make(9002, '剪辑组', 'studio', '初版 · 字幕与转场', 'done'),
   start: start - 7200000,
@@ -620,12 +636,12 @@ async function checkLayout(page) {
     const visible = (el) => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
     const elements = document.querySelectorAll(
       'header,#actions,#catalog,.cat-filter,#tabs,#inspector,#tools,.round-list,.round-entry,.round-focus,' +
-        '.node-head,.node-stats,.node-widget,.node-preview,.node-ports,button:not(.cat-item,.cat-group),#reader nav'
+        '.node-head,.node-stats,.node-widget,.node-preview,.node-ports,.turn-head,.turn-body,.turn-pages,.view-switch,button:not(.cat-item,.cat-group),#reader nav'
     )
     for (const el of elements) {
       if (!visible(el)) continue
       // Output sockets straddle the card border. Their centers are checked in checkSockets.
-      const socket = el.matches('.node-ports') && el.querySelector('[data-out]')
+      const socket = el.matches('.node-ports') && el.querySelector('[data-out],.turn-port .socket')
       const bleed = socket ? socket.offsetWidth / 2 + el.closest('.node').clientLeft : 0
       if (
         el.scrollWidth > el.clientWidth + bleed + 1 ||
@@ -850,6 +866,89 @@ async function checkChat(page, theme) {
   console.log('PASS catalog source filters, read-only chat chain, short worker and ID copy', theme)
 }
 
+async function checkItemTurns(page, theme) {
+  const size = page.viewportSize()
+  const turn = (i) => page.locator('.node[data-action="turn:' + i + '"]')
+  await resizeCanvas(page, 1920, 822)
+  assert.equal(await page.locator('.node').count(), 10)
+  assert.equal(await page.locator('.turn-link').count(), 9)
+  assert.equal(await page.innerText('#zoom'), '100%')
+  assert.equal(await page.locator('.node h3').evaluate((el) => getComputedStyle(el).fontWeight), '400')
+  assert.equal(
+    await page.locator('.node-head strong').evaluate((el) => getComputedStyle(el).fontWeight),
+    '500'
+  )
+  assert.equal(await page.locator('#inspector h2').evaluate((el) => getComputedStyle(el).fontWeight), '500')
+  assert.match(await turn(0).innerText(), /创建事项/)
+  assert.match(await turn(1).innerText(), /关联自动跟进/)
+  assert.match(await turn(8).innerText(), /编辑事项/)
+  assert.equal(await page.locator('.turn-body .violet').count(), 2)
+  assert.equal(await page.locator('.edge, .cable').count(), 0)
+  assert.match(await page.innerText('#inspector'), /创建时间/)
+  assert.match(await page.innerText('#inspector'), /最近处理/)
+  const branch = await page
+    .locator('path.turn-link')
+    .nth(4)
+    .evaluate((el) => {
+      const point = el.getPointAtLength(el.getTotalLength() * 0.78).matrixTransform(el.getScreenCTM())
+      return [point.x, point.y]
+    })
+  await page.mouse.click(...branch)
+  assert.equal(await turn(4).getAttribute('aria-pressed'), 'true')
+  assert.match(await page.innerText('#inspector h2'), /第 5 轮/)
+  const path = page.locator('.turn-link.selected')
+  const original = await path.getAttribute('d')
+  const origin = await turn(4).boundingBox()
+  await page.mouse.move(origin.x + 30, origin.y + 22)
+  await page.mouse.down()
+  await page.mouse.move(origin.x + 105, origin.y + 22, { steps: 5 })
+  await page.mouse.up()
+  assert.notEqual(await path.getAttribute('d'), original)
+  await page.click('[data-action=relayout]')
+  assert.equal(await path.getAttribute('d'), original)
+  await turn(0).focus()
+  await page.keyboard.press('Enter')
+  assert.match(await page.innerText('#inspector'), /本轮还处理了其他事项/)
+  assert.equal(await page.locator('#tabs [data-action=draft]').count(), 0)
+  await turn(1).click()
+  assert.doesNotMatch(await page.innerText('#inspector'), /本轮还处理了其他事项/)
+  assert.match(await page.innerText('#inspector h2'), /第 2 轮/)
+  await page.locator('#inspector [data-action="turn:8"]').click()
+  assert.equal(await turn(8).getAttribute('aria-pressed'), 'true')
+  assert.match(await page.innerText('#inspector'), /本轮已结束/)
+  assert.match(await page.innerText('#inspector'), /等我确认/)
+  await page.mouse.move(0, 0)
+  await checkLayout(page)
+  await checkContrast(page, theme, '.node, #inspector, #tools')
+  await page.screenshot({ path: join(dir, theme + '-item-turns.png') })
+  for (const [w, h] of [
+    [1100, 660],
+    [680, 700],
+    [390, 730],
+    [280, 620]
+  ]) {
+    await resizeCanvas(page, w, h)
+    await checkLayout(page)
+    assert.ok(await turn(8).isVisible())
+  }
+  await resizeCanvas(page, 390, 730)
+  await page.click('#inspectorToggle')
+  await page.waitForFunction(() => document.querySelectorAll('.node.turn').length === 6)
+  await page.click('[data-action=earlier]')
+  assert.ok(await turn(0).isVisible())
+  await checkLayout(page)
+  await page.click('[data-action=later]')
+  assert.ok(await turn(8).isVisible())
+  await page.screenshot({ path: join(dir, theme + '-item-narrow.png') })
+  await turn(8).click()
+  assert.equal(await turn(8).getAttribute('aria-pressed'), 'true')
+  await resizeCanvas(page, size.width, size.height)
+  await page.click('#inspector [data-action="node:u9002"]')
+  assert.ok(await page.isVisible('#tabs [data-action=draft]'))
+  if (await page.isHidden('#catalog')) await page.click('#catalogToggle')
+  console.log('PASS nine item turns, typography, inspector, responsive pages and shared actions', theme)
+}
+
 async function checkCatalog(page, theme) {
   const list = page.locator('#catalogList')
   const search = page.locator('#catalogSearch')
@@ -891,7 +990,7 @@ async function checkCatalog(page, theme) {
   await search.fill('#9002')
   assert.equal(await list.locator('.cat-item').count(), 1)
   await select(prior.id, 9002)
-  assert.equal(await page.locator('.node').count(), 1)
+  await checkItemTurns(page, theme)
   await search.fill('')
   await page.click('[data-action="catalogFilter:active"]')
   assert.equal(await item(prior.id).count(), 0)
@@ -900,6 +999,21 @@ async function checkCatalog(page, theme) {
   await list.locator('[data-action="bot:local/review"]').click()
   assert.ok(await item(check.id).isVisible())
   await select(check.id, 9005)
+  assert.equal(await page.locator('.node').count(), nodes.length)
+  await page.click('[data-action=history]')
+  assert.equal(await page.locator('.node.turn').count(), 9)
+  assert.match(await page.innerText('.turn-pages span'), /14–22/)
+  await page.click('[data-action=earlier]')
+  assert.match(await page.innerText('.turn-pages span'), /5–13/)
+  await page.click('[data-action=earlier]')
+  assert.match(await page.innerText('.turn-pages span'), /1–4/)
+  await page.click('.node[data-action="turn:0"]')
+  await page.click('#inspector [data-action="turn:21"]')
+  assert.ok(await page.isVisible('.node.selected[data-action="turn:21"]'))
+  await page.click('[data-action=relations]')
+  assert.equal(await page.locator('.node.turn').count(), 0)
+  assert.equal(await page.locator('.node').count(), nodes.length)
+  await checkSockets(page)
   await page.click('[data-action="catalogFilter:all"]')
   await select(edit.id, 9003)
   assert.equal(await page.locator('.node').count(), nodes.length)
@@ -1180,6 +1294,7 @@ try {
             selected: id,
             line: linked ? root.id : id,
             nodes: linked ? nodes : directoryItems.filter((n) => n.id === id),
+            turns: id === prior.id ? processing(9, prior.start) : id === check.id ? processing(22, check.start) : [],
             edges: linked ? edges : [],
             messages: linked ? messages : [],
             gaps: [],

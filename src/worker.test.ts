@@ -7825,6 +7825,74 @@ test('workflow journal binds structured messages to one item per turn and ignore
     false
   )
 })
+test('workflow turns keep per-item activity in shared turns without sharing messages or draft targets', () => {
+  const a = wfRound(9002, 10, 15)
+  const b = wfRound(9003, 30, 50)
+  const base = { sid: 'chat', turn: 'same-id', code: null, output: '', epoch: 'new', ordinal: 1, id: 'new/1' }
+  const turn = {
+    ...base,
+    at: 20,
+    end: 25,
+    kind: 'turn',
+    state: 'interrupted',
+    value: JSON.stringify([{ messageId: 'msg_shared' }])
+  }
+  const note = {
+    ...turn,
+    kind: 'bot-item-note',
+    ordinal: 3,
+    value: JSON.stringify([
+      { uid: b.id, event: 'commented', text: 'OTHER_NOTE' },
+      { uid: b.id, event: 'status', to: 'done' },
+      { uid: a.id, event: 'edited' },
+      { uid: a.id, event: 'status', to: 'waiting' }
+    ])
+  }
+  const rows = [
+    turn,
+    note,
+    {
+      ...note,
+      ordinal: 2,
+      value: JSON.stringify([
+        { uid: a.id, event: 'made' },
+        { uid: a.id, event: 'edited' }
+      ])
+    },
+    { ...note, kind: 'tool-call', value: 'orca orchestration send', output: 'messageId=msg_leaked' },
+    { ...turn, epoch: 'old', at: 9, end: 10, state: 'completed', value: '[]', id: 'old/1' },
+    { ...note, epoch: 'old', value: JSON.stringify([{ uid: a.id, event: 'commented' }]) },
+    { ...turn, epoch: 'empty', at: 11 },
+    { ...note, epoch: 'unrelated' },
+    { ...turn, sid: 'other-chat' },
+    { ...note, sid: 'other-chat' }
+  ]
+  const result = indexTurns(rows, [a, b], a.id)
+  assert.deepEqual(result.history, [
+    { start: 9, end: 10, state: 'completed', shared: false, events: ['commented'] },
+    {
+      start: 20,
+      end: 25,
+      state: 'interrupted',
+      shared: true,
+      events: ['made', 'edited', 'status'],
+      status: 'waiting'
+    }
+  ])
+  assert.equal(result.sent.size + result.received.size + result.commands.size, 0)
+  assert.equal(result.periods.length, 1)
+  assert.deepEqual(indexTurns(rows, [a, b], b.id).history, [
+    {
+      start: 20,
+      end: 25,
+      state: 'interrupted',
+      shared: true,
+      events: ['commented', 'status'],
+      status: 'done'
+    }
+  ])
+  assert.deepEqual(indexTurns(rows, [a, b]).history, [])
+})
 test('workflow batches reuse the catalog and journal until a WAL commit or expiry', async () => {
   await withProfile(async (profile, file) => {
     const root = join(path.dirname(file), '..', '..')
@@ -7945,6 +8013,35 @@ test('workflow turn without a time range resolves the right item and preserves c
     )
     const graph = await data.graph('b')
     assert.equal(graph.nodes.find((n) => n.sid === 'other-chat')?.source, 'messages · msg_full-id-42')
+    assert.deepEqual(graph.turns, [{ start: 3, end: 0, state: 'unknown', events: [], shared: false }])
+    seed(
+      'agent-session-domain.db',
+      `
+      INSERT INTO journal_items VALUES
+        ('chat','t',8,1,'turn',NULL,0,'{"body":{"startedAt":4,"completedAt":8,"state":"completed"}}'),
+        ('chat','n',8,2,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"a","event":"made"},{"uid":"b","event":"commented","text":"NOTE_BODY"}]}}'),
+        ('chat','m',8,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b","event":"linked","refs":["automation:private-id"]},{"uid":"b","event":"status","to":"needs_you"}]}}'),
+        ('chat','other',8,4,'turn',NULL,0,'{"body":{"startedAt":9,"state":"running"}}'),
+        ('chat','hidden',8,5,'bot-item-note','other',1,'{"body":{"entries":[{"uid":"b","event":"made"}]}}'),
+        ('chat','different',8,6,'bot-item-note','other',0,'{"body":{"entries":[{"uid":"a","event":"edited"}]}}'),
+        ('chat','removed',8,7,'turn',NULL,1,'{"body":{"startedAt":11}}'),
+        ('chat','orphan',8,8,'bot-item-note','removed',0,'{"body":{"entries":[{"uid":"b","event":"made"}]}}');`
+    )
+    const updated = await data.graph('b')
+    assert.equal(updated.turns?.length, 2)
+    assert.deepEqual(updated.turns?.[1], {
+      start: 4,
+      end: 8,
+      state: 'completed',
+      events: ['commented', 'automation', 'status'],
+      status: 'needs_you',
+      shared: true
+    })
+    assert.ok(!/NOTE_BODY|private-id/.test(JSON.stringify(updated)))
+    assert.deepEqual((await data.graph('a')).turns, [
+      { start: 4, end: 8, state: 'completed', events: ['made'], shared: true },
+      { start: 9, end: 0, state: 'running', events: ['edited'], shared: false }
+    ])
   })
 })
 test('workflow active local tab wins and ambiguous or paired focus is refused', async () => {

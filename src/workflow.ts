@@ -10,6 +10,7 @@ import {
   previousRound,
   newerWorkflowTarget,
   type Graph,
+  type ItemTurn,
   type NodeData,
   type Candidate,
   type Mail,
@@ -42,7 +43,7 @@ const btn = (action: string, label: string, attrs = '') =>
   `<button data-action="${esc(action)}" ${attrs}>${esc(label)}</button>`
 const pill = (text: string, tone = 'dim') => `<span class="pill ${tone}">${esc(text)}</span>`
 const stamp = (ms: number) => (ms ? ui.date(ms, false) + ' ' + ui.clock(ms) : '—')
-function windowText(c: Candidate) {
+function windowText(c: Pick<Candidate, 'start' | 'end'>) {
   if (!c.start) return c.end ? stamp(c.end) : ''
   if (!c.end || c.end <= c.start) return stamp(c.start)
   const elapsed = c.end - c.start
@@ -124,6 +125,7 @@ function badge(key: keyof typeof codeLabels) {
 }
 const states: Record<string, Key> = {
   done: 'wfDone',
+  interrupted: 'wfTurnInterrupted',
   completed: 'wfDone',
   canceled: 'cancellation',
   cancelled: 'cancellation',
@@ -176,6 +178,11 @@ let current = '',
   tab = 'detail',
   generation = 0,
   targetRequest = 0
+let turnPageSize = 9,
+  stackedTurns = false,
+  historyMode = false,
+  selectedTurn = -1,
+  turnPage = 0
 const node = (id = current) => graph!.nodes.find((n) => n.id === id)!
 const mail = (id: string) => graph!.messages.find((m) => m.id === id)!
 const edge = () => graph!.edges.find((e) => e.id === selectedEdge)
@@ -375,6 +382,7 @@ document.addEventListener('pointerdown', (event) => {
 
 function reset() {
   closeReader()
+  turnLinks = []
   choosing = false
   showFilters(false)
   graph = undefined
@@ -424,6 +432,9 @@ async function load(id: string) {
       layoutId = id
     }
     current = id
+    historyMode = Boolean(g.turns?.length && g.nodes.length === 1)
+    selectedTurn = -1
+    turnPage = Math.max(0, (g.turns?.length || 0) - turnPageSize)
     botExpansion.set(node(g.selected).bot, true)
     selectedEdge = ''
     tab = 'detail'
@@ -552,7 +563,8 @@ function toolbar() {
     tool('fit', 'wfFit', 'M3 7V3h4m6 0h4v4M3 13v4h4m6 0h4v-4M7 8h6v4H7z') +
     tool('locate', 'wfMiddle', 'M10 1v4m0 10v4M1 10h4m10 0h4M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0M9 10h2') +
     tool('relayout', 'wfLayout', 'M2 8h5v4H2zM13 3h5v4h-5zM13 13h5v4h-5zM7 10h3m3-5h-3v10h3')
-  $('legend').innerHTML = '<small>' + t('wfMove') + '</small>'
+  $('filterToggle').hidden = historyMode
+  renderLegend()
   $('line').title = t('wfFilterDescendants')
 }
 $('filters').onchange = (event) => {
@@ -596,7 +608,7 @@ function canvasArea() {
   return { top, height: Math.max(1, bottom - top), width: Math.max(1, view.clientWidth - 32) }
 }
 function center(limit = 1) {
-  const pos = positions.get(current)
+  const pos = positions.get(selectedTurn >= 0 ? turnKey(selectedTurn) : current)
   if (!pos) return
   const area = canvasArea()
   zoom = Math.max(0.015, Math.min(limit, area.width / pos.width, area.height / pos.height))
@@ -605,8 +617,9 @@ function center(limit = 1) {
   paint()
 }
 function fit(initial = false) {
+  if (resizeTurns()) draw()
   const area = canvasArea()
-  zoom = Math.max(0.015, Math.min(1.15, (area.width - 16) / width, area.height / height))
+  zoom = Math.max(0.015, Math.min(1, (area.width - 16) / width, area.height / height))
   if (initial && zoom < 0.58 && positions.has(current)) return center(0.95)
   x = (view.clientWidth - width * zoom) / 2 - left * zoom
   y = area.top + (area.height - height * zoom) / 2 - top * zoom
@@ -680,7 +693,7 @@ view.onpointerdown = (e) => {
     return
   const card = !space && el.closest<HTMLElement>('.node')
   if (card) {
-    const id = card.dataset.action!.slice(5)
+    const id = card.dataset.position || card.dataset.action!.slice(5)
     const offset = manualOffsets.get(id) || { dx: 0, dy: 0 }
     draggingNode = {
       id,
@@ -774,6 +787,7 @@ function route() {
   let bottom = floor,
     above = 0,
     below = 0
+  if (historyMode) routeTurns()
   for (const { edge: e, output, input, path, hit, control, tone, labelWidth: w, labelHeight: h } of cables) {
     const a = positions.get(e.from)!,
       b = positions.get(e.to)!
@@ -929,19 +943,23 @@ function card(n: NodeData, inputs: string[], outputs: string[]) {
   const preview = nodePreview(n)
   const open = Boolean(preview) && expanded.has(n.id)
   const name = owner(n)
-  const count = (side: 'from' | 'to') => graph!.edges.filter((e) => e[side] === n.id).length
+  const count = (side: 'from' | 'to') =>
+    historyMode ? 0 : graph!.edges.filter((e) => e[side] === n.id).length
   const tag = role(n) === 'item' ? '#' + n.number : t(tags[role(n)])
   const when =
-    n.start && n.end - n.start >= 1000
-      ? ui.t('wfElapsed', { time: ui.duration(n.end - n.start) })
-      : n.start
-        ? ui.t('wfStarted', { time: ui.clock(n.start) })
-        : ''
+    role(n) === 'item' && n.start
+      ? ui.t('wfCreated', { time: ui.clock(n.start) })
+      : n.start && n.end - n.start >= 1000
+        ? ui.t('wfElapsed', { time: ui.duration(n.end - n.start) })
+        : n.start
+          ? ui.t('wfStarted', { time: ui.clock(n.start) })
+          : ''
   const received = count('to'),
     sent = count('from')
   const counts = received || sent ? ui.t('wfCounts', { received, sent }) : ''
-  return `<div tabindex="0" role="button" aria-pressed="${n.id === current}" data-action="node:${esc(n.id)}"
-    class="node ${role(n)} ${n.id === current ? 'selected' : ''}">
+  const active = n.id === current && selectedTurn < 0
+  return `<div tabindex="0" role="button" aria-pressed="${active}" data-action="node:${esc(n.id)}"
+    class="node ${role(n)} ${active ? 'selected' : ''}">
     <div class="node-head">
       <i class="cat-dot s-${esc(n.status)}"></i><strong class="cut" title="${esc(name)}">${esc(name)}</strong>
       ${name.startsWith(tag + ' · ') || name === tag ? '' : '<span class="tag">' + esc(tag) + '</span>'}${state(n)}
@@ -974,12 +992,202 @@ function socketOffset(dot: HTMLElement) {
     rect = dot.getBoundingClientRect()
   return { x: rect.left + rect.width / 2 - card.left, y: rect.top + rect.height / 2 - card.top }
 }
+const turnKey = (i: number) => '@turn-' + i
+const turnEvents = {
+  made: 'wfTurnCreated',
+  edited: 'wfTurnEdit',
+  linked: 'wfTurnLink',
+  automation: 'wfTurnAutomation',
+  commented: 'wfTurnProgress',
+  status: 'wfTurnStatus'
+} as const
+const turnLabel = (turn: ItemTurn) => {
+  const action = turn.events.find(
+    (e) => e === 'made' || e === 'edited' || e === 'linked' || e === 'automation'
+  )
+  if (action) return t(turnEvents[action])
+  if (turn.events.includes('commented')) return t('wfTurnProgress')
+  return t(turn.events.length ? 'wfTurnStatus' : 'wfTurnUpdate')
+}
+const turnSummary = (turn: ItemTurn) =>
+  [turnLabel(turn), turn.status && states[turn.status] ? t(states[turn.status]) : '']
+    .filter(Boolean)
+    .join(' · ')
+const turnCount = () => ui.t('wfActivityCount', { count: graph!.turns!.length })
+// Page from the most recent end, so a new tenth round never opens on a page of one.
+function pageStart(total: number, index: number) {
+  return Math.max(0, total - Math.ceil((total - index) / turnPageSize) * turnPageSize)
+}
+const pageEnd = (total: number) => (turnPage ? turnPage + turnPageSize : ((total - 1) % turnPageSize) + 1)
+
+function resizeTurns() {
+  if (!historyMode || !graph?.turns?.length) return false
+  const stacked = view.clientWidth < 625
+  const size = Math.max(1, Math.min(9, Math.floor((view.clientHeight - (stacked ? 304 : 115)) / 61)))
+  if (stacked === stackedTurns && size === turnPageSize) return false
+  const total = graph.turns.length
+  const anchor = selectedTurn >= 0 ? selectedTurn : pageEnd(total) - 1
+  stackedTurns = stacked
+  turnPageSize = size
+  turnPage = pageStart(total, anchor)
+  renderLegend()
+  return true
+}
+
+function renderLegend() {
+  const g = graph!
+  const total = g.turns?.length || 0
+  const modes =
+    total && g.nodes.length > 1
+      ? `<div class="view-switch">${btn('relations', t('wfRelations'), `aria-pressed="${!historyMode}"`)}
+        ${btn('history', turnCount(), `aria-pressed="${historyMode}"`)}</div>`
+      : ''
+  const end = pageEnd(total)
+  const paging =
+    historyMode && total > turnPageSize
+      ? `<div class="turn-pages">
+        ${btn('earlier', '‹', `aria-label="${t('wfEarlierTurns')}" title="${t('wfEarlierTurns')}" ${disabled(!turnPage)}`)}
+        <span>${turnPage + 1 === end ? end : turnPage + 1 + '–' + end} / ${total}</span>
+        ${btn('later', '›', `aria-label="${t('wfLaterTurns')}" title="${t('wfLaterTurns')}" ${disabled(end === total)}`)}
+      </div>`
+      : ''
+  $('legend').innerHTML = modes + paging + '<small>' + t(historyMode ? 'wfTurnHint' : 'wfMove') + '</small>'
+}
+
+type TurnLink = { key: string; path: SVGPathElement; hit: SVGPathElement; end: Point }
+let turnLinks: TurnLink[] = []
+let turnSource: Point
+function routeTurns() {
+  const root = positions.get(graph!.selected)!
+  const x1 = root.x + turnSource.x,
+    y1 = root.y + turnSource.y
+  for (const { key, path, hit, end } of turnLinks) {
+    const p = positions.get(key)!
+    const x2 = p.x + end.x,
+      y2 = p.y + end.y
+    let d: string
+    if (stackedTurns) {
+      const rail = Math.min(x1, x2) - 20
+      left = Math.min(left, rail)
+      const r = Math.sign(y2 - y1) * Math.min(12, Math.abs(y2 - y1) / 2)
+      d = `M ${x1} ${y1} Q ${rail} ${y1} ${rail} ${y1 + r} V ${y2 - r} Q ${rail} ${y2} ${x2} ${y2}`
+    } else {
+      const bend = Math.max(24, Math.min(200, (x2 - x1) / 2))
+      d = `M ${x1} ${y1} C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+    }
+    path.setAttribute('d', d)
+    // On a stacked layout the left rail is shared. Only the individual branch is clickable.
+    hit.setAttribute('d', stackedTurns ? `M ${x2 - 14} ${y2} H ${x2}` : d)
+  }
+}
+function drawTurns(turns: ItemTurn[]) {
+  resizeTurns()
+  const root = node(graph!.selected)
+  const page = turns.slice(turnPage, pageEnd(turns.length))
+  const port = `<span class="port turn-port">${turnCount()}<i class="socket blue"></i></span>`
+  world.style.transform = 'none'
+  world.innerHTML =
+    '<svg width="1" height="1" aria-hidden="true">' +
+    page
+      .map(
+        (_, j) =>
+          `<path class="turn-link ${selectedTurn === j + turnPage ? 'selected' : ''}"/><path class="cable-hit"/>`
+      )
+      .join('') +
+    '</svg>' +
+    (stackedTurns ? card(root, [port], []) : card(root, [], [port])) +
+    page
+      .map((turn, j) => {
+        const i = j + turnPage
+        const selected = selectedTurn === i
+        const elapsed = turn.start && turn.end - turn.start >= 1000 ? ui.duration(turn.end - turn.start) : ''
+        const time = turn.start ? stamp(turn.start) : ''
+        const status = turn.state === 'completed' ? '' : state({ status: turn.state })
+        return `<div class="node turn ${selected ? 'selected' : ''}" tabindex="0" role="button" aria-pressed="${selected}"
+        data-position="${turnKey(i)}" data-action="turn:${i}">
+        <i class="socket blue"></i>
+        <div class="turn-head"><span>${roundNumber(i + 1)}</span>
+          <time>${time}</time><time title="${elapsed ? ui.t('wfElapsed', { time: elapsed }) : ''}">${elapsed}</time></div>
+        <div class="turn-body"><span class="cut" title="${esc(turnSummary(turn))}">${esc(turnSummary(turn))}</span>
+          ${turn.shared ? pill(t('wfMulti'), 'violet') : ''}${status}</div>
+        </div>`
+      })
+      .join('')
+  const [main, ...cards] = Array.from(world.querySelectorAll<HTMLElement>('.node'))
+  const paths = world.querySelectorAll<SVGPathElement>('.turn-link')
+  function position(id: string, el: HTMLElement, x: number, y: number) {
+    const offset = manualOffsets.get(id)
+    place(id, {
+      el,
+      width: el.offsetWidth,
+      height: el.offsetHeight,
+      x: x + (offset?.dx || 0),
+      y: y + (offset?.dy || 0)
+    })
+  }
+  position(root.id, main, 0, stackedTurns ? 0 : -main.offsetHeight / 2)
+  turnSource = socketOffset(main.querySelector('.socket')!)
+  const gap = 12
+  let y = stackedTurns
+    ? main.offsetHeight + 20
+    : -cards.reduce((h, el) => h + el.offsetHeight + gap, -gap) / 2
+  turnLinks = cards.map((el, j) => {
+    const key = turnKey(j + turnPage)
+    position(key, el, stackedTurns ? 0 : main.offsetWidth + 166, y)
+    y += el.offsetHeight + gap
+    const path = paths[j]
+    const hit = path.nextElementSibling as SVGPathElement
+    hit.onclick = () => el.click()
+    for (const target of [hit, el]) {
+      target.onpointerenter = () => path.classList.add('hover')
+      target.onpointerleave = () => path.classList.remove('hover')
+    }
+    return { key, path, hit, end: socketOffset(el.querySelector('.socket')!) }
+  })
+  route()
+  paint()
+}
+function inspectTurn(turns: ItemTurn[], close: string) {
+  const entry = turns[selectedTurn]
+  const root = node(graph!.selected)
+  $('tabs').innerHTML = '<strong>' + t('wfActivity') + '</strong>' + close
+  const outcome =
+    entry.state === 'completed' ? pill(t('wfTurnFinished'), 'green') : state({ status: entry.state })
+  inspector.innerHTML = `<div class="row">${pill(task(root))}${outcome}</div>
+    <h2>${roundNumber(selectedTurn + 1)} · ${turnLabel(entry)}</h2>
+    ${dl([
+      ['wfOwner', owner(root)],
+      ['wfWhen', windowText(entry)],
+      ['wfTurnActions', entry.events.map((e) => t(turnEvents[e])).join(' · ')],
+      ['wfTurnEnded', entry.status && states[entry.status] ? t(states[entry.status]) : '']
+    ])}
+    ${entry.shared ? '<p class="turn-shared">' + t('wfSharedTurn') + '</p>' : ''}
+    <div class="row">${btn('node:' + root.id, t('wfViewItem'))}${jumpBtn(root)}</div>
+    <h3>${turnCount()}</h3>
+    <div class="round-list turn-list">${turns
+      .map(
+        (turn, i) =>
+          `<button class="round-entry" data-action="turn:${i}" aria-current="${i === selectedTurn}">
+        <span class="row"><strong>${roundNumber(i + 1)}</strong><time>${turn.start ? stamp(turn.start) : ''}</time>
+        ${turn.shared ? pill(t('wfMulti'), 'violet') : ''}</span>
+        <span class="cut">${esc(turnSummary(turn))}</span></button>`
+      )
+      .join('')}</div>`
+  inspector.scrollTop = 0
+  scrollToRound()
+}
+function scrollToRound() {
+  const entry = inspector.querySelector<HTMLElement>('.round-entry[aria-current=true]')
+  if (entry) entry.parentElement!.scrollTop = entry.offsetTop - entry.parentElement!.clientHeight / 2
+}
+
 function draw() {
   if (!graph) return
-  const nodes = subset(graph),
-    ids = new Set(nodes.map((n) => n.id))
   positions.clear()
   cables = []
+  if (historyMode) return drawTurns(graph.turns!)
+  const nodes = subset(graph),
+    ids = new Set(nodes.map((n) => n.id))
   if (!nodes.length) {
     world.innerHTML =
       '<div class="hint no-nodes">' + t('wfNoNodes') + btn('clearFilters', t('wfClear')) + '</div>'
@@ -1198,16 +1406,24 @@ function details(n: NodeData) {
   ]
   const source = n.source?.split(' · ') || []
   const name = owner(n)
-  const when = windowText(n)
+  const latest = graph!.selected === n.id ? graph!.turns?.at(-1)?.start : 0
+  const times: [Key, string][] =
+    role(n) === 'item'
+      ? [
+          ['wfCreatedAt', stamp(n.start)],
+          ['wfLatestTurn', stamp(latest || 0)],
+          ['wfClosedAt', stamp(n.end)]
+        ]
+      : [['wfWhen', windowText(n)]]
   const meta = ids.some(([, v]) => v) || n.source
   return (
     '<div class="node-info">' +
-    dl([
-      ['wfOwner', name],
-      ['wfWhen', when]
-    ]) +
+    dl([['wfOwner', name], ...times]) +
     '<div class="row">' +
     jumpBtn(n) +
+    (n.id === graph!.selected && graph!.turns?.length
+      ? btn('turn:' + (graph!.turns.length - 1), turnCount())
+      : '') +
     (n.uid && graph!.selected !== n.id ? btn('open:' + n.id, t('wfView')) : '') +
     '</div></div>' +
     (request && request.trim() !== n.title.trim() ? section('wfRequest', p(request)) : '') +
@@ -1277,12 +1493,12 @@ function inspect() {
   const n = node()
   const selected = edge()
   const close = btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
+  if (selectedTurn >= 0 && historyMode) return inspectTurn(graph.turns!, close)
   if (selected && tab === 'detail') {
     $('tabs').innerHTML = '<strong>' + t('wfConversation') + '</strong>' + close
     inspector.innerHTML = roundDetails(selected)
     inspector.scrollTop = 0
-    const entry = inspector.querySelector<HTMLElement>('.round-entry[aria-current=true]')
-    if (entry) entry.parentElement!.scrollTop = entry.offsetTop - entry.parentElement!.clientHeight / 2
+    scrollToRound()
     return
   }
   const tabs: [string, Key][] = [['detail', 'wfDetail']]
@@ -1674,6 +1890,24 @@ async function action(value: string) {
     return load(id)
   }
   if (name === 'choose') return id ? load(target.choices[Number(id)].id) : choose()
+  if (name === 'history' || name === 'relations' || name === 'earlier' || name === 'later') {
+    const g = graph!
+    const total = g.turns!.length
+    if (name === 'earlier') turnPage = pageStart(total, turnPage - 1)
+    if (name === 'later') turnPage = pageEnd(total)
+    historyMode = name !== 'relations'
+    showFilters(false)
+    selectedTurn = -1
+    current = g.selected
+    selectedEdge = ''
+    tab = 'detail'
+    toolbar()
+    draw()
+    inspect()
+    fit(true)
+    $('legend').querySelector<HTMLElement>(`[data-action="${name}"]:enabled`)?.focus({ preventScroll: true })
+    return
+  }
   if (name === 'filters') {
     showFilters(filtersPanel.hidden)
     if (!filtersPanel.hidden) $('line').focus()
@@ -1753,30 +1987,50 @@ async function action(value: string) {
       if (focus) next.el.querySelector('button')?.focus({ preventScroll: true })
     }
   }
-  if (name === 'node' || name === 'edge') {
+  if (name === 'node' || name === 'edge' || name === 'turn') {
     const focused = document.activeElement as HTMLElement | null
     const roundSelect = focused?.matches('[data-round]')
     const keyboardEdge = focused?.matches('.edge-pill:focus-visible')
     const fromInspector = inspector.contains(focused)
     const wasClosed = !inspectorOpen
+    const before = historyMode
+    const previousPage = turnPage
+    selectedTurn = name === 'turn' ? Number(id) : -1
+    if (name === 'turn') {
+      historyMode = true
+      turnPage = pageStart(graph!.turns!.length, selectedTurn)
+    } else if (name === 'edge' || id !== graph!.selected) historyMode = false
     if (wasClosed) {
       inspectorOpen = true
       if (catalogOpen && innerWidth < 1100) setCatalogOpen(false)
       aside.hidden = false
-      toolbar()
     }
+    const refit = wasClosed || before !== historyMode || previousPage !== turnPage
+    if (refit) toolbar()
     selectedEdge = name === 'edge' ? id : ''
-    current = edge()?.to || id
+    current = historyMode ? graph!.selected : edge()?.to || id
     tab = 'detail'
     const fromWorld = world.contains(focused)
     draw()
     inspect()
-    if (wasClosed) fit(true)
+    if (refit) fit(true)
+    else if (historyMode && fromInspector) {
+      const pos = positions.get(selectedTurn >= 0 ? turnKey(selectedTurn) : current)
+      const area = canvasArea()
+      if (
+        pos &&
+        (x + pos.x * zoom < 0 ||
+          x + (pos.x + pos.width) * zoom > view.clientWidth ||
+          y + pos.y * zoom < area.top ||
+          y + (pos.y + pos.height) * zoom > area.top + area.height)
+      )
+        center()
+    }
     if (roundSelect || (fromWorld && keyboardEdge))
       inspector
         .querySelector<HTMLElement>('[data-round],.round-focus button,.endpoint')
         ?.focus({ preventScroll: true })
-    else if (fromInspector && name === 'edge')
+    else if (fromInspector && (name === 'edge' || name === 'turn'))
       inspector.querySelector<HTMLElement>('.round-entry[aria-current=true]')?.focus({ preventScroll: true })
     else if (fromWorld || fromInspector)
       world.querySelector<HTMLElement>(`[data-action="${CSS.escape(value)}"]`)?.focus({ preventScroll: true })

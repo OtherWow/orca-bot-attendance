@@ -107,6 +107,8 @@ Open a workflow from a local segment card (Alt+↓) or the header. Orca’s offi
 
 In **Bots & workflows**, numbered entries are items. **Chats** lists conversations with handoffs, questions or worker assignments. After 24 hours, unanswered requests without an explicit waiting flag leave the **Active** list but remain in the history.
 
+**Processing history** shows each recorded turn that updated the item, in time order. Multiple updates in one turn appear together. A **Shared** turn includes time spent on other items. Select a round to see its actions and status changes. For items with assignments or messages, switch between **Collaboration** and **Processing history**.
+
 Select a node for details. **Summary** appears when the node has additional information. Select a link or its label to switch rounds by time and see the sender, recipient and outcome. The panel indicates when only a summary remains. Drag nodes to reposition them, select **Fit all** to see the whole graph or **Auto-layout** to reset positions.
 
 The local server starts on demand and listens only on `127.0.0.1`. The browser exchanges a single-use ticket for an `HttpOnly` cookie. After all browser canvases disconnect, the server shuts down after 15 minutes of inactivity.
