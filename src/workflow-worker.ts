@@ -11,6 +11,7 @@ import {
   snapshot,
   validChecks,
   type Check,
+  type Candidate,
   type Target,
   type Match,
   type WorkflowCatalog,
@@ -23,7 +24,14 @@ type DraftRequest = { scope: 'task' | 'line'; id: string; checks?: Check[]; base
 type Appearance = { theme?: 'light' | 'dark'; locale?: string }
 type Jump = PluginRequests['attendance.jump']
 type Selection = Match & WorkflowRevision & { picker?: boolean }
-type WorkflowSource = Omit<ReturnType<typeof workflowData>, 'list'> & { list?: () => Promise<WorkflowCatalog> }
+// Root keys correlate database rows. Only the opaque workflow ID crosses the bridge.
+function publicCandidate<T extends Candidate>({ rootKey, ...candidate }: T) {
+  return candidate
+}
+const publicMatch = (match: Match): Match => ({ ...match, choices: match.choices.map(publicCandidate) })
+type WorkflowSource = Omit<ReturnType<typeof workflowData>, 'list'> & {
+  list?: () => Promise<WorkflowCatalog>
+}
 declare module 'orca' {
   interface PluginRequests {
     'attendance.workflowLabels': { input: Target[]; output: Match[] }
@@ -63,7 +71,7 @@ export function workflowHandlers(
     const catalog = (await data.list?.()) ?? { bots: [] }
     if (ticket === catalogSeq)
       catalogIds = new Set(catalog.bots.flatMap((bot) => bot.items.map((item) => item.id)))
-    return catalog
+    return { bots: catalog.bots.map((bot) => ({ ...bot, items: bot.items.map(publicCandidate) })) }
   }
   const focusedChat = async () =>
     data.focus(await orca.host.call('workspace.readContext').catch(() => null), async (workspaceId) => {
@@ -86,7 +94,7 @@ export function workflowHandlers(
         ? (await data.match([{ ...input, sid }]))[0]
         : { basis: 'session' as const, choices: [] }
     if (ticket !== seq) return
-    target = { ...result, epoch, seq: ticket }
+    target = { ...publicMatch(result), epoch, seq: ticket }
     graphSeq++
     allowed.clear()
     scopes.clear()
@@ -142,7 +150,8 @@ export function workflowHandlers(
     return history
   }
   const loadGraph = async ({ id }: { id: string }, browser = false) => {
-    if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id)) throw Error('scope')
+    if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id))
+      throw Error('scope')
     const ticket = ++graphSeq
     const graph = await data.graph(id)
     if (ticket === graphSeq) {
@@ -153,7 +162,9 @@ export function workflowHandlers(
     // small, like the existing attendance snapshot. Never include bodies.
     // Keep the worker's absolute profile path out of the browser.
     const payload = browser && graph.receiptDir ? { ...graph, receiptDir: basename(graph.receiptDir) } : graph
-    return deflateRawSync(JSON.stringify(payload)).toString('base64')
+    return deflateRawSync(JSON.stringify({ ...payload, nodes: graph.nodes.map(publicCandidate) })).toString(
+      'base64'
+    )
   }
   const message = ({ id }: { id: string }) => (allowed.has(id) ? data.message(id) : letter())
   const write = (input: DraftRequest) => {
@@ -183,7 +194,7 @@ export function workflowHandlers(
   const handlers = [
     orca.commands.register('openWorkflowBoard', async () => ((await open({})) ? '✓' : '×')),
     orca.panels.handle('attendance.workflowLabels', (input) =>
-      data.match(input.slice(0, WORKFLOW_LABEL_BATCH))
+      data.match(input.slice(0, WORKFLOW_LABEL_BATCH)).then((matches) => matches.map(publicMatch))
     ),
     orca.panels.handle('attendance.workflowOpen', (input) => open(input)),
     orca.panels.handle('attendance.workflowBrowser', openBrowser),

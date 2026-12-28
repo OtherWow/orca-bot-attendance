@@ -150,6 +150,14 @@ test('switching after only the first workflow batch always bounds cached titles'
   assert.equal(labels.text(seen[seen.length - 63]), '…')
 })
 
+test('workflow labels show chat titles without a synthetic item number', () => {
+  const labels = workflowTipLabels()
+  labels.begin('chat', ['chat'], 0)!.apply(0, [
+    { basis: 'session', choices: [{ kind: 'chat', number: 0, title: 'Review' }] }
+  ])
+  assert.equal(labels.text('chat'), 'Review')
+})
+
 test('workflow label replies cannot cross pieces or overwrite a reopened target', () => {
   const labels = workflowTipLabels()
   const late = labels.begin('a', ['a'], 0)!
@@ -7526,6 +7534,7 @@ test('reopenLocalBotChat verifies display-name-only UUID responses against lates
 import {
   associate,
   buildWorkflowCatalog,
+  workflowKind,
   lineDiff,
   simulate,
   snapshot,
@@ -7585,6 +7594,155 @@ test('workflow catalog groups local top-level items, ranks active work and caps 
   )
   assert.equal(group.items.at(-1)?.number, 8)
   assert.deepEqual(result[4], { id: 'local/empty', name: 'Empty', total: 0, active: 0, latest: 0, items: [] })
+})
+
+test('workflow directory keeps chat roots and items but excludes workers of either kind', () => {
+  const item = wfRound(1, 10, 12)
+  const chat: Candidate = {
+    ...wfRound(0, 15, 0),
+    id: 'chat_a',
+    uid: '',
+    kind: 'chat',
+    role: 'chat',
+    purpose: 'dispatch',
+    status: 'waiting'
+  }
+  const [group] = buildWorkflowCatalog(
+    [{ id: 'test', name: 'A', host: 'local' }],
+    [item, chat, { ...chat, dispatch: 'worker' }, { ...item, dispatch: 'other' }]
+  ).bots
+  assert.deepEqual(group.items.map(workflowKind), ['chat', 'item'])
+  assert.equal(workflowKind({ ...item, kind: 'chat' }), 'item')
+  assert.equal(group.active, 1)
+  assert.equal(group.total, 2)
+})
+
+test('workflow chains retain pruned hops, local replies and workers, with item and peer deduplication', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile.prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)").run(
+      JSON.stringify([
+        { id: 'a', name: 'Studio', hostId: 'local', folderWorkspaceId: 'one' },
+        { id: 'b', name: 'Review', hostId: 'local', folderWorkspaceId: 'two' },
+        { id: 'c', name: 'Archive', hostId: 'paired' }
+      ])
+    )
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    try {
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES ('one',1,'Plan','a','origin',1,2,'done',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data);`)
+      agent.exec(`CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES ('standalone','{"location":{"workspaceId":"folder:two","executionHostId":"local"}}'),
+          ('solo','{"location":{"workspaceId":"folder:one","executionHostId":"local"}}');`)
+      orch.exec(`CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        INSERT INTO tasks VALUES ('job','Render','Brief','','Result');
+        CREATE TABLE runs(id,coordinator_orca_session_id);
+        INSERT INTO runs VALUES ('r2','standalone');
+        CREATE TABLE messages(id,run_id,from_handle,to_handle,subject,body,type,reply_to,payload,created_at,delivered_at,sequence);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE bot_request_outcomes(message_id,outcome,ended_at);
+        CREATE TABLE peer_mail_messages(message_id);
+        INSERT INTO peer_mail_messages VALUES ('msg_peer'),('msg_private');
+        INSERT INTO messages VALUES
+          ('msg_q','r','start','target','Question','Bearer sample-secret','question',NULL,'{}','2026-01-01','yes',1),
+          ('msg_a','r','target','start','Answer','OK','reply','msg_q','{}','2026-01-02','yes',2),
+          ('msg_private','r','target','start','Hidden','','reply','msg_q','{}','2026-01-02','yes',3),
+          ('msg_assign','r2','standalone','worker','Task','','dispatch',NULL,'{}','2026-01-02','yes',6),
+          ('msg_done','r2','worker','standalone','Result','','worker_done',NULL,'{"dispatchId":"d2"}','2026-01-03','yes',4),
+          ('msg_item','r','other','origin','Check','','question',NULL,'{}','2026-01-02','yes',5);
+        INSERT INTO bot_requests VALUES
+          ('msg_q','start:first','a','b','question',0,'{"request":"Bearer sample-secret","group":{"sourceSessionId":"orca_session_id:start","targetSessionId":"target"}}','2026-01-01',0),
+          ('msg_h','start:first','b','a','handoff',1,'{}','2026-01-02',0),
+          ('msg_old','start:second','a','b','question',0,'{"request":"  \\nSecond line token=sample-secret"}','2026-02-01',0),
+          ('msg_live','start:third','a','b','question',0,'{}','2026-03-01',1),
+          ('msg_peer','start:mail','a','b','question',0,'{}','2026-03-01',0),
+          ('msg_before','start:item','a','b','handoff',0,'{}','2026-01-01',0),
+          ('msg_item','start:item','b','a','question',1,'{"item":"one"}','2026-01-02',0),
+          ('msg_link','start:linked','a','b','question',0,'{}','2026-01-02',0),
+          ('msg_remote','start:remote','c','c','question',0,'{}','2026-01-02',0);
+        INSERT INTO bot_request_outcomes VALUES ('msg_q','answered','2026-01-02'),('msg_h','posted','2026-01-03'),
+          ('msg_old','unanswered','2026-02-02');
+        INSERT INTO dispatch_contexts VALUES
+          ('d0','job','r','child','bot-item:one',NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'origin','msg_link'),
+          ('d1','job','r','linked',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'target','msg_q'),
+          ('d2','job','r2','worker',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,NULL,'msg_assign'),
+          ('d3','job','r2','nested',NULL,'d2',NULL,NULL,'working','2026-01-03',NULL,NULL,'worker',NULL),
+          ('d4','job','r3','other',NULL,NULL,NULL,NULL,'working','2026-01-03',NULL,'{"kind":"remote"}','standalone',NULL),
+          ('d5','job','r4','window',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'start',NULL);`)
+      const data = workflowData(root)
+      const directory = (await data.list()).bots.flatMap((b) => b.items)
+      assert.equal(directory.length, 5)
+      const chain = directory.find((i) => i.purpose === 'handoff')!
+      assert.match(chain.id, /^chain_[a-f0-9]{20}$/)
+      assert.equal(chain.status, 'done')
+      assert.equal(chain.end, Date.parse('2026-01-03'))
+      assert.equal(chain.title, 'Question')
+      assert.equal(directory.find((i) => i.status === 'waiting')?.title, 'Second line token=[REDACTED]')
+      assert.equal(directory.filter((i) => i.status === 'working').length, 2)
+      const [time, peer, solo, turn] = await data.match([
+        { sid: 'start', start: Date.parse('2026-01-01'), end: Date.parse('2026-01-02') },
+        { sid: 'target' },
+        { sid: 'solo' },
+        { sid: 'start', turn: 'first' }
+      ])
+      assert.deepEqual(time, { basis: 'time', choices: [chain] })
+      assert.deepEqual(turn, { basis: 'turn', choices: [chain] })
+      assert.deepEqual(peer.choices, [chain])
+      assert.deepEqual(solo.choices, [])
+      const g = await data.graph(chain.id)
+      assert.deepEqual(g.nodes.map((n) => n.role).sort(), ['chat', 'peer', 'worker', 'worker'])
+      assert.deepEqual(g.edges.map((e) => e.kind).sort(), [
+        'dispatch',
+        'dispatch',
+        'handoff',
+        'question',
+        'reply'
+      ])
+      assert.equal(g.edges.find((e) => e.to === 'd1')?.from, chain.id + '_b_b')
+      assert.deepEqual(
+        g.messages.map((m) => m.id),
+        ['msg_q', 'msg_a']
+      )
+      assert.ok(!JSON.stringify(g).includes('sample-secret'))
+      assert.equal((await data.message('msg_q')).body, '[REDACTED]')
+      const item = await data.graph('one')
+      assert.ok(item.edges.some((e) => e.kind === 'question'))
+      assert.equal(item.nodes.find((n) => n.id === 'd0')?.role, 'worker')
+      const dispatch = directory.find((i) => i.purpose === 'dispatch')!
+      assert.match(dispatch.id, /^chat_[a-f0-9]{20}$/)
+      assert.equal(dispatch.bot, 'local/b')
+      assert.equal(dispatch.sid, 'standalone')
+      assert.equal(dispatch.title, 'Render')
+      const workers = await data.graph(dispatch.id)
+      assert.deepEqual(
+        workers.nodes.map((n) => n.id),
+        [dispatch.id, 'd2', 'd3']
+      )
+      assert.ok(workers.nodes.every((n) => !n.uid))
+      assert.equal(workers.nodes[1].request, 'Brief')
+      assert.equal(workers.nodes[2].parent, 'd2')
+      assert.deepEqual(
+        workers.messages.map((m) => m.from),
+        [dispatch.id, 'd2']
+      )
+      assert.equal(workers.edges.find((e) => e.to === 'd2')?.mail, 'msg_assign')
+      assert.equal((await data.graph('d3')).line, dispatch.id)
+      orch.exec(`INSERT INTO dispatch_contexts VALUES
+        ('d6','job','r2','sibling',NULL,NULL,NULL,NULL,'working','2026-01-03',NULL,NULL,'standalone',NULL);
+        DROP TABLE bot_request_outcomes; DROP TABLE peer_mail_messages; DROP TABLE messages`)
+      assert.ok((await data.graph(dispatch.id)).edges.some((e) => e.from === dispatch.id && e.to === 'd6'))
+      assert.ok((await data.graph(chain.id)).edges.some((e) => e.kind === 'question' && !e.mail))
+    } finally {
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
 })
 
 test('workflow exact IDs, overlapping ambiguity, same chat distinct rounds and stale links', () => {
@@ -8664,6 +8822,7 @@ test('workflow idle shutdown waits for SSE disconnect, rotates sessions and disp
 test('workflow catalog authorizes graph selection across both surfaces without granting message or draft access', async () => {
   const first = wfRound(1, 10, 20)
   const second = wfRound(2, 30, 40)
+  const chat: Candidate = { ...wfRound(0, 10, 20), kind: 'chat', id: 'chain_a', uid: '' }
   const bots = [{ id: 'test', name: 'Studio', host: 'local' }]
   let directory = buildWorkflowCatalog(bots, [first])
   const reads: string[] = []
@@ -8678,7 +8837,7 @@ test('workflow catalog authorizes graph selection across both surfaces without g
           list: async () => directory,
           graph: async (id) =>
             ({
-              nodes: [id === first.id ? first : second],
+              nodes: [id === first.id ? first : id === chat.id ? chat : second],
               messages: [{ id: 'msg_' + id }]
             }) as unknown as Graph,
           message: async (id) => {
@@ -8715,6 +8874,12 @@ test('workflow catalog authorizes graph selection across both surfaces without g
     assert.deepEqual(await message(first.id), { ok: true, output: letter() })
     await message(second.id)
     assert.deepEqual(reads, ['msg_u1', 'msg_u2'])
+    directory = buildWorkflowCatalog(bots, [chat])
+    await worker.request('attendance.workflowCatalog')
+    assert.equal((await graph(chat.id)).status, 200)
+    assert.equal((await draft(chat.id)).status, 500)
+    assert.deepEqual(await message(second.id), { ok: true, output: letter() })
+    assert.equal((await message(chat.id)).output.body, 'msg_chain_a')
     assert.equal((await draft(first.id)).status, 500)
     assert.equal((await graph(first.id)).status, 500)
   } finally {

@@ -105,11 +105,11 @@ Edit or add a [local dictionary](src/locales.ts) against the English keys. Prese
 
 Open a workflow from a local segment card (Alt+↓) or the header. Orca’s official `orca.shell.openExternal` API opens the canvas in your default browser without new permissions. If the browser is unavailable, Orca opens its built-in editor. Cancelling the prompt stops the request. The Command Palette still opens the editor, where you can select **Open in browser ↗**.
 
-Use the collapsible list on the left to search by bot name, task title or number and filter for active tasks. If the current chat has no linked task, you can open the latest task directly.
+Search and filter items and chat collaboration chains in **Bots & workflows**. Chat chains include handoffs, questions and standalone worker dispatches. Drag nodes on the ComfyUI-style canvas or select **Auto-layout** to reset their positions.
 
 The local server starts on demand and listens only on `127.0.0.1`. The browser exchanges a single-use ticket for an `HttpOnly` cookie. After all browser canvases disconnect, the server shuts down after 15 minutes of inactivity.
 
-Pick a task, pan, zoom, inspect handoffs and compare messages. Read-only queries use item descriptions, comments, dispatches, commands and send receipts. Message bodies load on demand with common credentials masked before display. Task and pipeline drafts stay in local plugin storage and never change history or production runs. Keep sensitive information out of rule names.
+Pan, zoom, inspect handoffs and compare messages. Read-only queries use item descriptions, comments, dispatches, commands and send receipts. Message bodies load on demand with common credentials masked before display. Item and pipeline drafts stay in local plugin storage and never change history or production runs. Keep sensitive information out of rule names.
 
 Optional receipts go in `bot-attendance-receipts` under the Orca data directory. Use one object per JSON file or JSONL line. Provide `node` (item UID or dispatch ID) and `script`. Optional fields include `revision`, `args` (string[]), `exit` (integer), `result`, `rules` ([{name, result}]). `result` ∈ `passed | failed | unknown | notRun`.
 

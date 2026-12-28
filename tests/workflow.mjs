@@ -85,7 +85,16 @@ const directoryBots = [
   ['archive', 'Archive'],
   ['writing', '文案组']
 ].map(([id, name]) => ({ id, name, host: 'local' }))
+const chat = {
+  ...edit, number: 0, uid: '', id: 'chain_demo', kind: 'chat', role: 'chat', purpose: 'question',
+  title: '旁白音轨的交付格式', start: start - 60000, sid: 'thread', source: 'bot_requests'
+}
+const peer = { ...chat, id: 'peer', role: 'peer', purpose: undefined, owner: '声音组', sid: 'peer',
+  status: 'done', title: '核对采样率与响度' }
+const worker = { ...peer, id: 'worker', role: 'worker', owner: '704f5074-0000-4000-8000-000000000001',
+  sid: '704f5074-0000-4000-8000-000000000001', dispatch: 'dispatch_demo', title: '导出音轨预览' }
 const directoryItems = [
+  chat,
   edit,
   { ...audio, start: start - 8 * 60000 },
   prior,
@@ -136,7 +145,7 @@ const edges = messages.map((m) => ({
   to: m.to,
   id: m.id,
   mail: m.id,
-  kind: m.reply ? 'reply' : m.id === 'msg_2' ? 'rework' : 'handoff'
+  kind: m.reply ? 'reply' : m.id === 'msg_2' ? 'rework' : m.type
 }))
 const body =
   '请保留原始素材，独立导出一份预览。\n\n第一段旁白提前 2 帧。\n片尾转场改为 12 帧，保留环境声。\n\n```text\n<safe> <script>window.injected=true</script>\n```\nAuthorization: Bearer fake-secret\n\n' +
@@ -426,8 +435,8 @@ const nextCatalog = (page) =>
       res.url().endsWith('/api/rpc') && res.request().postDataJSON().name === 'attendance.workflowCatalog'
   )
 
-async function checkCatalogContrast(page, theme) {
-  const minimum = await page.locator('#catalog').evaluate((catalog) => {
+async function checkContrast(page, theme, selector) {
+  const { minimum, worst } = await page.locator(selector).evaluateAll((roots) => {
     // Resolve the actual theme and color-mix values into sRGB, including the selected row.
     const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
     function luminance(color) {
@@ -440,7 +449,9 @@ async function checkCatalogContrast(page, theme) {
       return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
     let minimum = Infinity
-    for (const el of catalog.querySelectorAll('*')) {
+    let worst = ''
+    for (const el of roots.flatMap((root) => [...root.querySelectorAll('*')])) {
+      if (!el.getClientRects().length) continue
       if (
         !el.matches('input') &&
         !Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim())
@@ -450,12 +461,135 @@ async function checkCatalogContrast(page, theme) {
       while (getComputedStyle(base).backgroundColor === 'rgba(0, 0, 0, 0)') base = base.parentElement
       const background = luminance(getComputedStyle(base).backgroundColor)
       const text = luminance(getComputedStyle(el, el.matches('input') ? '::placeholder' : null).color)
-      minimum = Math.min(minimum, (Math.max(background, text) + 0.05) / (Math.min(background, text) + 0.05))
+      const ratio = (Math.max(background, text) + 0.05) / (Math.min(background, text) + 0.05)
+      if (ratio < minimum) {
+        minimum = ratio
+        worst = el.tagName + '.' + el.className + ' ' + el.innerText?.slice(0, 24)
+      }
     }
-    return minimum
+    return { minimum, worst }
   })
-  assert.ok(minimum >= 4.5, theme + ' catalog contrast ' + minimum)
-  console.log('PASS minimum catalog text contrast', theme, minimum.toFixed(2))
+  assert.ok(Number.isFinite(minimum) && minimum >= 4.5, theme + ' ' + worst + ' contrast ' + minimum)
+  console.log('PASS minimum text contrast', selector, theme, minimum.toFixed(2))
+}
+
+async function checkSockets(page) {
+  const result = await page.evaluate(() => {
+    const center = (element) => {
+      const rect = element.getBoundingClientRect()
+      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+    }
+    const paths = Array.from(document.querySelectorAll('.cable'))
+    return paths.map((path, i) => {
+      const point = (length) => path.getPointAtLength(length).matrixTransform(path.getScreenCTM())
+      const out = center(document.querySelector('[data-out="' + i + '"]'))
+      const input = center(document.querySelector('[data-in="' + i + '"]'))
+      const start = point(0),
+        end = point(path.getTotalLength())
+      return [
+        Math.hypot(start.x - out.x, start.y - out.y),
+        Math.hypot(end.x - input.x, end.y - input.y),
+        Math.abs(point(1).y - start.y),
+        getComputedStyle(path).strokeDasharray
+      ]
+    })
+  })
+  assert.ok(
+    result.length && result.every(([a, b, dy]) => a < 0.6 && b < 0.6 && dy < 0.1),
+    JSON.stringify(result)
+  )
+  assert.ok(result.some((entry) => entry[3] !== 'none'))
+}
+
+async function checkStudio(page, theme) {
+  assert.equal((await page.locator('header').boundingBox()).height, 44)
+  assert.equal(await page.locator('#actions [data-action=code],#actions [data-action=draft]').count(), 0)
+  assert.ok(await page.isHidden('#filtersPanel'))
+  const card = page.locator('[data-action="node:u9001"]')
+  const initial = await card.boundingBox()
+  const start = await card.locator('.node-head').boundingBox()
+  const path = page.locator('path.cable').first()
+  const original = await path.getAttribute('d')
+  await checkSockets(page)
+  await card.evaluate((el) => {
+    window.dragged = el
+  })
+  await page.mouse.move(start.x + 30, start.y + 10)
+  await page.mouse.down()
+  await page.mouse.move(start.x + 72, start.y + 96, { steps: 8 })
+  assert.ok(await card.evaluate((el) => el === window.dragged))
+  const moved = await card.boundingBox()
+  const offset = () => card.evaluate((el) => [el.style.left, el.style.top])
+  const manual = await offset()
+  assert.ok(Math.abs(moved.x - initial.x - 42) < 1 && Math.abs(moved.y - initial.y - 86) < 1)
+  assert.notEqual(await path.getAttribute('d'), original)
+  await checkSockets(page)
+  await page.mouse.up()
+  assert.equal(await page.getAttribute('.node.selected', 'data-action'), 'node:u9003')
+  await page.click('#inspectorToggle')
+  assert.equal(await page.getAttribute('#inspectorToggle', 'aria-expanded'), 'false')
+  assert.ok(await page.isHidden('aside'))
+  await page.click('#inspectorToggle')
+  assert.ok(await page.isVisible('#inspector'))
+  assert.deepEqual(await offset(), manual)
+  await page.click('#tabs [data-action=inspector]')
+  assert.ok(await page.isHidden('aside'))
+  await page.click('#inspectorToggle')
+  await page.click('[data-action=relayout]')
+  assert.deepEqual(await card.boundingBox(), initial)
+  assert.equal(await path.getAttribute('d'), original)
+  await page.click('#filterToggle')
+  assert.equal(await page.locator('#filtersPanel select').count(), 4)
+  await page.selectOption('#task', 'u9001')
+  assert.equal(await page.locator('.node').count(), 1)
+  assert.equal(await page.innerText('#filterToggle b'), '1')
+  await page.keyboard.press('Escape')
+  assert.ok(await page.isHidden('#filtersPanel'))
+  await page.click('#filterToggle')
+  await page.click('[data-action=clearFilters]')
+  assert.equal(await page.locator('.node').count(), 4)
+  await page.click('#subject')
+  assert.ok(await page.isHidden('#filtersPanel'))
+  await page.click('[data-action="node:u9003"]')
+  await page.click('#filterToggle')
+  await checkContrast(page, theme, '#filtersPanel')
+  await page.screenshot({ path: join(dir, theme + '-filters.png') })
+  await page.click('#filterToggle')
+  await checkSockets(page)
+  console.log('PASS socket alignment, node drag, auto-layout, inspector and filters', theme)
+}
+
+async function checkChat(page, theme) {
+  await page.click('[data-action="catalogFilter:item"]')
+  assert.equal(await page.locator('.cat-chat').count(), 0)
+  assert.ok(await page.isVisible('.cat-number'))
+  await page.click('[data-action="catalogFilter:chat"]')
+  assert.equal(await page.locator('.cat-number').count(), 0)
+  assert.equal(await page.innerText('.cat-chat'), '提问')
+  await page.fill('#catalogSearch', '提问')
+  await page.click('[data-action="pick:chain_demo"]')
+  await page.waitForSelector('.node.chat.selected')
+  assert.doesNotMatch(await page.innerText('#subject'), /#0/)
+  assert.match(await page.innerText('.node.peer'), /协作者/)
+  assert.match(await page.innerText('.node.worker strong'), /子任务 · 704f5074/)
+  assert.match(await page.innerText('.node.chat'), /提问出/)
+  assert.match(await page.innerText('.node.peer'), /回复出/)
+  await page.fill('#catalogSearch', '')
+  await page.click('[data-action="catalogFilter:all"]')
+  await page.mouse.move(0, 0)
+  await checkSockets(page)
+  await checkContrast(page, theme, '#catalog, .node, #inspector, #tools')
+  await page.screenshot({ path: join(dir, theme + '-chat.png') })
+  await page.click('.node.worker')
+  const code = page.locator('#inspector code').first()
+  assert.equal(await code.innerText(), '704f5074…')
+  assert.equal(await code.getAttribute('title'), worker.sid)
+  await page.locator('#inspector .copy-id').first().click()
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), worker.sid)
+  await page.click('#tabs [data-action=draft]')
+  assert.match(await page.innerText('#draft'), /仅事项/)
+  assert.equal(await page.locator('#name').count(), 0)
+  console.log('PASS catalog source filters, read-only chat chain, short worker and ID copy', theme)
 }
 
 async function checkCatalog(page, theme) {
@@ -511,12 +645,16 @@ async function checkCatalog(page, theme) {
   await page.click('[data-action="catalogFilter:all"]')
   await select(edit.id, 9003)
   assert.equal(await page.locator('.node').count(), nodes.length)
+  await checkChat(page, theme)
+  await select(edit.id, 9003)
   const refresh = nextCatalog(page)
   await page.click('#catalogRefresh')
   assert.ok((await refresh).ok())
   await page.waitForSelector('#catalogRefresh:enabled')
   await page.mouse.move(0, 0)
-  await checkCatalogContrast(page, theme)
+  await checkContrast(page, theme, '#catalog')
+  await checkContrast(page, theme, '.node, #inspector, #tools')
+  await page.locator('#toast').waitFor({ state: 'hidden' })
   await page.screenshot({ path: '.dev/workflow-browser-catalog-' + theme + '.png' })
   await page.click('#catalogToggle')
   assert.ok(await page.isHidden('#catalog'))
@@ -545,8 +683,8 @@ async function checkEmptyChat(panel, page, theme) {
   await page.goto(url)
   await page.waitForSelector('#catalog .cat-item')
   const latest = page.locator('#picker [data-action="pick:u9003"]')
-  assert.match(await latest.innerText(), /打开最近任务/)
-  assert.equal(await page.innerText('#picker h2'), '未关联任务')
+  assert.match(await latest.innerText(), /打开最近工作流/)
+  assert.equal(await page.innerText('#picker h2'), '当前聊天未关联工作流')
   assert.match(await page.innerText('#picker p'), /可直接在左侧/)
   await latest.click()
   await page.locator('#subject').filter({ hasText: '9003' }).waitFor()
@@ -742,6 +880,15 @@ try {
         match: async (targets) => targets.map((t) => associate([edit, prior, audio], t)),
         list: async () => directory,
         graph: async (id) => {
+          if (id === chat.id) return {
+            selected: id, line: id, nodes: [chat, peer, worker], gaps: [], receiptDir: '',
+            edges: [
+              { id: 'msg_3', kind: 'question', from: chat.id, to: peer.id, mail: 'msg_3' },
+              { id: 'dispatch_demo', kind: 'dispatch', from: peer.id, to: worker.id },
+              { id: 'msg_5', kind: 'reply', from: peer.id, to: chat.id, mail: 'msg_5' }
+            ],
+            messages: [msg('msg_3', chat, peer, chat.title, 'question'), msg('msg_5', peer, chat, '确认', 'status', 'msg_3')]
+          }
           const linked = nodes.some((n) => n.id === id)
           return {
             selected: id,
@@ -810,7 +957,7 @@ try {
         .first()
         .click()
     const text = (selector) => canvas.locator(selector).innerText()
-    const draftActive = () => canvas.locator('#actions [data-action=draft]').getAttribute('aria-pressed')
+    const draftActive = () => canvas.locator('#tabs [data-action=draft]').getAttribute('aria-pressed')
     await panel.clock.setFixedTime(new Date(now))
     await panel.goto('https://test.local/panel.html')
     if (theme === 'dark') {
@@ -883,6 +1030,7 @@ try {
     assert.equal(await text('#tools [data-action=locate]'), '定位所选')
     assert.equal(await draftActive(), 'false')
     await shot(canvas, 'canvas')
+    await checkStudio(canvas, theme)
     const transform = () => canvas.locator('#world').evaluate((el) => el.style.transform)
     const before = await transform()
     await canvas.mouse.move(100, 230)
@@ -900,10 +1048,12 @@ try {
     await click('expand:u9003')
     assert.match(await text('.node.selected'), /收起/)
     await click('expand:u9003')
+    await click('filters')
     for (const id of ['task', 'line', 'session', 'run']) {
       await canvas.selectOption('#' + id, { index: 1 })
       await canvas.selectOption('#' + id, '')
     }
+    await click('filters')
     await click('node:u9003')
     await click('jump:u9003')
     assert.equal(jumps[0].chatId, 'studio')
@@ -911,6 +1061,7 @@ try {
     assert.equal(await draftActive(), 'false')
     for (const label of ['机器记录', 'Bot 自报', '未知', '未执行', '失败'])
       assert.match(await text('#inspector'), new RegExp(label))
+    await checkContrast(canvas, theme, '#inspector')
     await shot(canvas, 'code')
     await click('draft')
     assert.equal(await draftActive(), 'true')
@@ -932,16 +1083,24 @@ try {
     await click('simulate')
     assert.match(await text('#comparison'), /阻断/)
     assert.match(await text('#comparison'), /未知/)
+    await checkContrast(canvas, theme, '#inspector')
     await shot(canvas, 'draft')
     await canvas.selectOption('#scope', 'line')
     await canvas.waitForSelector('#name')
     await click('save')
     await canvas.waitForFunction(() => document.querySelectorAll('[data-action^="restore:"]').length === 1)
     assert.equal(store.size, 2)
+    await canvas.mouse.move(0, 0)
+    assert.ok(await canvas.isHidden('.edge [data-round]'))
+    await canvas.focus('[data-action="edge:msg_1"]')
+    await canvas.keyboard.press('Tab')
+    assert.ok(await canvas.isVisible('.edge-pop [data-action="prompt:msg_1"]:focus'))
+    await canvas.hover('[data-action="edge:msg_1"]')
     await canvas.locator('[data-round]').selectOption('msg_2')
     await canvas.waitForSelector('.edge [data-action="prompt:msg_2"]')
     await canvas.locator('[data-round]').selectOption('msg_1')
     await click('edge:msg_1')
+    await canvas.mouse.move(0, 0)
     assert.equal(await draftActive(), 'false')
     await canvas.locator('.edge [data-action="prompt:msg_1"]').click()
     await canvas.waitForSelector('#body')

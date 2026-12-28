@@ -80,7 +80,7 @@ export type RecordPart = {
 
 // A tick can advance a live interval while its lookup is still in flight. Keep
 // only display data for recent pieces, never the full task records.
-type LabelMatch = { basis: string; choices: { number: number; title: string }[] }
+type LabelMatch = { basis: string; choices: { number: number; title: string; kind?: 'item' | 'chat' }[] }
 export function workflowTipLabels() {
   const cache = new Map<string, { task: string; matched: boolean; inferred: boolean }>()
   let sequence = 0
@@ -121,7 +121,10 @@ export function workflowTipLabels() {
           if (request !== sequence) return
           matches.forEach(({ choices, basis }, i) => {
             const key = keys[offset + i]
-            const task = choices.length === 1 ? '#' + choices[0].number + ' ' + choices[0].title : ''
+            const choice = choices.length === 1 ? choices[0] : undefined
+            const task = choice
+              ? (choice.kind === 'chat' && !choice.number ? '' : '#' + choice.number + ' ') + choice.title
+              : ''
             cache.delete(key)
             cache.set(key, { task, matched: choices.length > 0, inferred: basis === 'time' })
           })

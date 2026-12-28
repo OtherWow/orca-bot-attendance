@@ -1,6 +1,7 @@
 import { createI18n, type Key } from './i18n.ts'
 import {
   isWorkflowActive,
+  workflowKind,
   subjective,
   simulate,
   validChecks,
@@ -46,8 +47,26 @@ const windowText = (c: Candidate) =>
   ' – ' +
   (c.end ? stamp(c.end) : '…') +
   (c.start && c.end ? ' · ' + ui.duration(Math.max(0, c.end - c.start)) : '')
-const dl = (pairs: [Key, string][]) =>
-  '<dl>' + pairs.map(([key, v]) => '<dt>' + t(key) + '</dt><dd>' + esc(v || '—') + '</dd>').join('') + '</dl>'
+function dl(pairs: [Key, string][], compact = false) {
+  return (
+    '<dl>' +
+    pairs
+      .map(([key, value]) => {
+        const identifier = compact && value && ['wfSession', 'wfTask', 'wfRun', 'wfDispatch'].includes(key)
+        const text = identifier
+          ? `<code title="${esc(value)}">${esc(short(value))}</code>` +
+            btn(
+              'copyId:' + value,
+              '⧉',
+              `class="copy-id" title="${t('wfCopy')}" aria-label="${t('wfCopy')} ${t(key)}"`
+            )
+          : esc(value || '—')
+        return '<dt>' + t(key) + '</dt><dd>' + text + '</dd>'
+      })
+      .join('') +
+    '</dl>'
+  )
+}
 const disabled = (flag: boolean) => (flag ? 'disabled' : '')
 const section = (k: Key, body: string) => '<h3>' + t(k) + '</h3>' + body
 const p = (text: string) => '<p>' + esc(text || '—') + '</p>'
@@ -72,6 +91,7 @@ const basis: Record<Match['basis'], Key> = {
 }
 const edgeLabels = {
   handoff: 'wfHandoff',
+  question: 'wfQuestion',
   reply: 'wfReply',
   dispatch: 'wfDispatch',
   rework: 'wfRework'
@@ -125,8 +145,22 @@ function state(n: NodeData) {
           : 'blue'
   )
 }
+const role = (n: Candidate) => n.role || (n.dispatch ? 'worker' : n.uid ? 'item' : 'peer')
+const workflowLabel = (n: Candidate) =>
+  workflowKind(n) === 'chat' ? t(n.purpose ? edgeLabels[n.purpose] : 'wfChat') : '#' + n.number
+const tags = { worker: 'wfWorker', peer: 'wfPeer', chat: 'wfChat', item: 'wfItem' } as const
 const task = (n: Candidate) =>
-  n.number ? '#' + n.number + ' · ' + t('wfItem') + ' v' + n.version : t('wfNoMatch')
+  role(n) === 'item'
+    ? '#' + n.number + ' · ' + t('wfItem') + ' v' + n.version
+    : n.purpose
+      ? workflowLabel(n)
+      : t(tags[role(n)])
+const short = (value: string) => (value.length > 14 ? value.slice(0, 8) + '…' : value)
+const owner = (n: Candidate) =>
+  role(n) === 'worker' &&
+  (n.owner === n.sid || n.owner === n.dispatch || /^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(n.owner))
+    ? t('wfWorker') + ' · ' + (n.owner || n.dispatch || '').slice(0, 8)
+    : n.owner
 let target: Match & WorkflowRevision = { basis: 'session', choices: [], epoch: '', seq: -1 },
   graph: Graph | undefined
 let current = '',
@@ -147,7 +181,13 @@ const botExpansion = new Map<string, boolean>()
 const searchExpansion = new Map<string, boolean>()
 let catalog: WorkflowCatalog | undefined
 let catalogOpen = inBrowser && innerWidth >= 860
-let activeOnly = false
+const catalogFilters: Record<string, Key> = {
+  all: 'wfCatalogAll',
+  active: 'wfCatalogActive',
+  item: 'wfCatalogItems',
+  chat: 'wfCatalogChats'
+}
+let catalogFilter = 'all'
 let catalogRequest = 0
 let choosing = false
 
@@ -169,9 +209,9 @@ function catalogLabels() {
   $('catalogFilter')
     .querySelectorAll('button')
     .forEach((button) => {
-      const active = button.dataset.action === 'catalogFilter:active'
-      button.textContent = t(active ? 'wfCatalogActive' : 'wfCatalogAll')
-      button.setAttribute('aria-pressed', String(active === activeOnly))
+      const mode = button.dataset.action!.split(':')[1]
+      button.textContent = t(catalogFilters[mode])
+      button.setAttribute('aria-pressed', String(mode === catalogFilter))
     })
 }
 
@@ -197,7 +237,7 @@ function catalogItem(item: Candidate, selected: boolean) {
   return `<button type="button" class="cat-item${selected ? ' active' : ''}" data-action="pick:${esc(item.id)}"
     aria-current="${selected}" title="${esc(item.title)}">
     <span class="cat-dot s-${esc(status)}" aria-hidden="true"></span>
-    <span class="cat-number">#${esc(item.number)}</span><span class="cut">${esc(item.title)}</span>
+    <span class="${workflowKind(item) === 'chat' ? 'cat-chat ' + item.purpose : 'cat-number'}">${esc(workflowLabel(item))}</span><span class="cut">${esc(item.title)}</span>
     <span class="cat-meta"><span>${t(states[status])}</span><time>${time}</time></span>
   </button>`
 }
@@ -210,20 +250,31 @@ function renderCatalog(resetScroll = false) {
   }
   const query = catalogSearch.value.trim().toLowerCase()
   const selected = graph && node(graph.selected)
+  const rootId = selected?.kind === 'chat' && selected.dispatch ? graph?.line : selected?.id
   const groups: string[] = []
   const empty: string[] = []
   for (const [index, bot] of catalog.bots.entries()) {
     const matchesBot = bot.name.toLowerCase().includes(query)
     if (!bot.total) {
-      if (!activeOnly && matchesBot)
+      if (catalogFilter === 'all' && matchesBot)
         empty.push(`<div class="cut" title="${esc(bot.name)}">${esc(bot.name)}</div>`)
       continue
     }
-    const rows = bot.items.filter(
-      (item) =>
-        (!activeOnly || isWorkflowActive(item.status)) &&
-        (matchesBot || ('#' + item.number).includes(query) || item.title.toLowerCase().includes(query))
-    )
+    const rows = bot.items.filter((item) => {
+      const kind = workflowKind(item)
+      if (
+        catalogFilter === 'active'
+          ? !isWorkflowActive(item.status)
+          : catalogFilter !== 'all' && catalogFilter !== kind
+      )
+        return false
+      return (
+        matchesBot ||
+        [workflowLabel(item), item.title, t(catalogFilters[kind])].some((label) =>
+          label.toLowerCase().includes(query)
+        )
+      )
+    })
     if (!rows.length) continue
     if (choosing && !botExpansion.has(bot.id) && (bot.active || index < 2)) botExpansion.set(bot.id, true)
     const open = groupOpen(bot.id)
@@ -235,7 +286,7 @@ function renderCatalog(resetScroll = false) {
         <strong class="cut" title="${esc(bot.name)}">${esc(bot.name)}</strong>${active}
         <span class="cat-total" title="${ui.t('wfCatalogTotal', { count: bot.total })}">${ui.number(bot.total)}</span>
       </button>
-      ${open ? rows.map((item) => catalogItem(item, item.id === selected?.id || item.id === selected?.uid)).join('') : ''}
+      ${open ? rows.map((item) => catalogItem(item, item.id === rootId || item.id === selected?.uid)).join('') : ''}
     </div>`)
   }
   if (empty.length) {
@@ -284,9 +335,9 @@ function emptyPicker() {
   let latest: Candidate | undefined
   for (const bot of catalog?.bots ?? [])
     for (const item of bot.items) if (!latest || item.start > latest.start) latest = item
-  const heading = '<h2>' + t('wfNoMatch') + '</h2>'
+  const heading = '<h2>' + t('wfUnlinked') + '</h2>'
   if (!latest) return heading + p(t('wfEmpty'))
-  const label = ui.t('wfCatalogOpenLatest', { task: '#' + latest.number + ' ' + latest.title })
+  const label = ui.t('wfCatalogOpenLatest', { task: workflowLabel(latest) + ' ' + latest.title })
   return (
     heading +
     p(t('wfCatalogPickHint')) +
@@ -295,11 +346,31 @@ function emptyPicker() {
   )
 }
 
-let filter = { task: '', session: '', run: '', line: '' }
+const emptyFilters = { task: '', session: '', run: '', line: '' }
+let filter = { ...emptyFilters }
+let inspectorOpen = true
+let layoutId = ''
+const filtersPanel = $('filtersPanel')
+function showFilters(open: boolean) {
+  filtersPanel.hidden = !open
+  const toggle = $('filterToggle')
+  toggle?.setAttribute('aria-expanded', String(open))
+  if (open) {
+    const anchor = innerWidth - toggle.getBoundingClientRect().right
+    filtersPanel.style.right = Math.max(8, Math.min(anchor, innerWidth - filtersPanel.offsetWidth - 8)) + 'px'
+  }
+}
+document.addEventListener('pointerdown', (event) => {
+  if (!filtersPanel.hidden && !(event.target as Element).closest('#filterToggle,#filtersPanel'))
+    showFilters(false)
+})
+
 function reset() {
   closeReader()
   choosing = false
+  showFilters(false)
   graph = undefined
+  $('subject').title = ''
   world.replaceChildren()
   aside.hidden = true
   for (const id of ['tools', 'legend', 'subject', 'actions', 'filters']) $(id).replaceChildren()
@@ -321,14 +392,13 @@ function renderPicker() {
         .map(
           (c, i) =>
             `<button data-action="choose:${i}"><strong>${esc(task(c))} · ${esc(c.title)}</strong>
-    <small>${t('wfRound')} ${target.choices.length - i} · ${esc(c.dispatch || c.sid)} · ${t(basis[target.basis])}</small><time>${windowText(c)}</time></button>`
+    <small>${t('wfRound')} ${target.choices.length - i} · ${esc(short(c.dispatch || c.sid))} · ${t(basis[target.basis])}</small><time>${windowText(c)}</time></button>`
         )
         .join('')
     : emptyPicker()
 }
 async function load(id: string) {
   const ticket = ++generation
-  // Removing the filters during loading can temporarily clamp the list's scroll range.
   const previousTop = catalogList.scrollTop
   reset()
   $('picker').textContent = t('wfLoading')
@@ -340,13 +410,18 @@ async function load(id: string) {
     const g: Graph = await new Response(stream).json()
     if (ticket !== generation) return
     graph = g
+    if (layoutId !== id) {
+      manualOffsets.clear()
+      expanded.clear()
+      layoutId = id
+    }
     current = id
     botExpansion.set(node(g.selected).bot, true)
     selectedEdge = ''
     tab = 'detail'
-    filter = { task: '', session: '', run: '', line: '' }
+    filter = { ...emptyFilters }
     $('picker').hidden = true
-    aside.hidden = false
+    aside.hidden = !inspectorOpen
     toolbar()
     renderCatalog()
     if (previousTop > loadingTop && catalogList.scrollTop === loadingTop) catalogList.scrollTop = previousTop
@@ -370,25 +445,36 @@ async function readTarget() {
   if (!result.picker && target.choices.length === 1) await load(target.choices[0].id)
   else choose()
 }
-function syncActions() {
-  $('actions').querySelectorAll<HTMLButtonElement>('[aria-pressed]').forEach((button) => {
-    button.setAttribute('aria-pressed', String(button.dataset.action === tab))
-  })
-}
 function toolbar() {
   if (!graph) return
   const g = graph,
-    nodes = g.nodes
-  const source = target.choices.some((choice) => choice.id === g.selected) ? target.basis : 'item'
+    nodes = g.nodes,
+    selected = node(g.selected)
+  const source = target.choices.some((choice) => choice.id === g.selected)
+    ? target.basis
+    : workflowKind(selected) === 'chat'
+      ? 'session'
+      : 'item'
   $('title').textContent = t('wfTitle')
-  $('subject').textContent = task(node(g.selected)) + '   /   ' + node(g.selected).title
+  $('subject').title = task(selected) + ' · ' + selected.title
+  $('subject').innerHTML =
+    pill(task(selected), workflowKind(selected) === 'chat' ? 'indigo' : 'blue') +
+    '<span class="cut">' +
+    esc(selected.title) +
+    '</span>'
+  const count = Object.values(filter).filter(Boolean).length
+  const label = t(inspectorOpen ? 'wfHideInspector' : 'wfShowInspector')
   $('actions').innerHTML =
+    `<button id="filterToggle" data-action="filters" aria-controls="filtersPanel" aria-expanded="${!filtersPanel.hidden}">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+        <path d="M1 3h14M3 8h10M6 13h4"/></svg>${t('wfFilters')}${count ? '<b>' + count + '</b>' : ''}</button>` +
+    btn('reload', '↻', `title="${t('wfReload')}" aria-label="${t('wfReload')}"`) +
+    `<button id="inspectorToggle" data-action="inspector" title="${label}" aria-label="${label}"
+      aria-expanded="${inspectorOpen}" aria-controls="drawer"><svg width="18" height="18" viewBox="0 0 20 20"
+      fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+      <rect x="1.75" y="2.75" width="16.5" height="14.5" rx="2.5"/><path d="M12.5 3v14"/></svg></button>` +
     (orca.shell?.openExternal ? btn('browser', t('wfOpenBrowser')) : '') +
-    (target.choices.length > 1 ? btn('choose', t('wfChoose')) : '') +
-    btn('reload', '↻', 'title="' + t('wfReload') + '"') +
-    btn('code', t('wfCode'), 'aria-pressed="false"') +
-    btn('draft', t('wfDraft'), 'aria-pressed="false"')
-  syncActions()
+    (target.choices.length > 1 ? btn('choose', t('wfChoose')) : '')
   const options = (entries: [string, string][], value: string) =>
     option('', t('wfAll')) +
     [...new Map(entries)]
@@ -397,9 +483,7 @@ function toolbar() {
       .join('')
   const lineIds = new Set([
     g.line,
-    ...nodes
-      .filter((n) => n.uid && g.edges.some((e) => e.from === n.id && e.kind !== 'reply'))
-      .map((n) => n.id)
+    ...nodes.filter((n) => g.edges.some((e) => e.from === n.id && e.kind !== 'reply')).map((n) => n.id)
   ])
   $('filters').innerHTML =
     sel(
@@ -422,7 +506,7 @@ function toolbar() {
       'session',
       'wfSession',
       options(
-        nodes.map((n) => [n.sid, n.owner + ' · ' + n.sid]),
+        nodes.map((n) => [n.sid, owner(n) + ' · ' + short(n.sid)]),
         filter.session
       )
     ) +
@@ -430,10 +514,11 @@ function toolbar() {
       'run',
       'wfRun',
       options(
-        nodes.filter((n) => n.uid).map((n) => [n.id, n.dispatch || task(n)]),
+        nodes.map((n) => [n.id, n.dispatch ? short(n.dispatch) : task(n) + ' · ' + owner(n)]),
         filter.run
       )
     ) +
+    btn('clearFilters', t('wfClear'), disabled(!count)) +
     pill(t(basis[source]), source === 'time' ? 'amber' : 'blue') +
     pill(t('wfRead')) +
     (g.gaps.length
@@ -444,22 +529,24 @@ function toolbar() {
     '<output id="zoom"></output>' +
     btn('plus', '＋') +
     btn('fit', t('wfFit')) +
-    btn('locate', t('wfMiddle'))
+    btn('locate', t('wfMiddle')) +
+    btn('relayout', t('wfLayout'))
   $('legend').innerHTML =
     pill(t('wfHandoff'), 'blue') +
-    pill(t('wfParallel'), 'green') +
-    pill(t('wfBlocked'), 'amber') +
-    pill(t('wfRework'), 'violet') +
+    pill(t('wfDispatch'), 'green') +
+    pill(t('wfQuestion') + ' / ' + t('wfRework'), 'violet') +
+    pill(t('wfReply'), 'amber') +
     '<small>' +
     t('wfMove') +
     '</small>'
 }
 $('filters').onchange = (event) => {
   const s = event.target as HTMLSelectElement
-  filter = { task: '', session: '', run: '', line: '', [s.id]: s.value }
+  filter = { ...filter, [s.id]: s.value }
   toolbar()
   draw()
   fit(true)
+  $(s.id).focus()
 }
 
 let x = 0,
@@ -467,28 +554,33 @@ let x = 0,
   zoom = 1,
   width = 0,
   height = 0
-const positions = new Map<string, { x: number; y: number }>(),
-  expanded = new Set<string>()
+type Point = { x: number; y: number }
+type Placement = Point & { el: HTMLElement; height: number }
+const positions = new Map<string, Placement>()
+const expanded = new Set<string>()
+const manualOffsets = new Map<string, { dx: number; dy: number }>()
+let left = 0,
+  top = 0
 const paint = () => {
-  world.style.transform = 'translate(' + x + 'px,' + y + 'px) scale(' + zoom + ')'
+  world.style.transform = `translate(${x}px,${y}px) scale(${zoom})`
   if ($('zoom')) $('zoom').textContent = Math.round(zoom * 100) + '%'
 }
 const center = () => {
   const pos = positions.get(current)
   if (!pos) return
-  x = view.clientWidth / 2 - (pos.x + 115) * zoom
-  y = view.clientHeight / 2 - (pos.y + 85) * zoom
+  x = view.clientWidth / 2 - (pos.x + 134) * zoom
+  y = view.clientHeight / 2 - (pos.y + pos.height / 2) * zoom
   paint()
 }
 function fit(initial = false) {
-  zoom = Math.max(0.015, Math.min(1.15, (view.clientWidth - 40) / width, (view.clientHeight - 128) / height))
+  zoom = Math.max(0.015, Math.min(1.15, (view.clientWidth - 48) / width, (view.clientHeight - 128) / height))
   if (initial && zoom < 0.45 && positions.has(current)) {
     zoom = 0.8
     center()
     return
   }
-  x = (view.clientWidth - width * zoom) / 2
-  y = (view.clientHeight - height * zoom) / 2
+  x = (view.clientWidth - width * zoom) / 2 - left * zoom
+  y = (view.clientHeight - height * zoom) / 2 - top * zoom
   paint()
 }
 function scale(factor: number, cx = view.clientWidth / 2, cy = view.clientHeight / 2) {
@@ -518,7 +610,10 @@ view.addEventListener(
 )
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !reader.hidden) closeReader()
-  else if (e.key === 'Escape' && catalogOpen && innerWidth < 860 && !catalogSearch.value) {
+  else if (e.key === 'Escape' && !filtersPanel.hidden) {
+    showFilters(false)
+    $('filterToggle').focus()
+  } else if (e.key === 'Escape' && catalogOpen && innerWidth < 860 && !catalogSearch.value) {
     setCatalogOpen(false)
     $('catalogToggle').focus()
   }
@@ -530,39 +625,72 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('keyup', (e) => {
   if (e.code === 'Space') space = false
 })
+let draggingNode:
+  | { id: string; start: Point; pos: Placement; dx: number; dy: number; moved: boolean }
+  | undefined
+let suppressClick = false
+function release() {
+  drag = undefined
+  draggingNode = undefined
+  view.classList.remove('drag')
+}
 window.addEventListener('blur', () => {
   space = false
-  drag = undefined
-  view.classList.remove('drag')
+  release()
 })
 view.onpointerdown = (e) => {
-  if (!graph || e.button !== 0 || (!space && (e.target as Element).closest('button,select,.node,#tools')))
+  const el = e.target as Element
+  suppressClick = false
+  if (!graph || !e.isPrimary || e.button !== 0 || el.closest('button,select,#tools,.edge,.cable')) return
+  const card = !space && el.closest<HTMLElement>('.node')
+  if (card) {
+    const id = card.dataset.action!.slice(5)
+    const offset = manualOffsets.get(id) || { dx: 0, dy: 0 }
+    draggingNode = {
+      id,
+      start: { x: e.clientX, y: e.clientY },
+      pos: { ...positions.get(id)! },
+      ...offset,
+      moved: false
+    }
+    card.setPointerCapture(e.pointerId)
     return
+  }
   view.setPointerCapture(e.pointerId)
   drag = { x: e.clientX - x, y: e.clientY - y }
   view.classList.add('drag')
 }
 view.onpointermove = (e) => {
-  if (drag) {
+  if (!e.isPrimary) return
+  if (draggingNode) {
+    const d = draggingNode
+    const mx = e.clientX - d.start.x,
+      my = e.clientY - d.start.y
+    if (!d.moved && Math.hypot(mx, my) <= 4) return
+    d.moved = suppressClick = true
+    view.classList.add('drag')
+    manualOffsets.set(d.id, { dx: d.dx + mx / zoom, dy: d.dy + my / zoom })
+    place(d.id, { ...d.pos, x: d.pos.x + mx / zoom, y: d.pos.y + my / zoom })
+    route()
+  } else if (drag) {
     x = e.clientX - drag.x
     y = e.clientY - drag.y
     paint()
   }
 }
-view.onlostpointercapture = () => {
-  drag = undefined
-  view.classList.remove('drag')
-}
+view.onlostpointercapture = release
+view.onpointercancel = release
+view.addEventListener(
+  'click',
+  (event) => {
+    if (suppressClick && event.detail) event.stopPropagation()
+    suppressClick = false
+  },
+  true
+)
 
 function subset(g: Graph) {
-  const matches = g.nodes.filter(
-    (n) =>
-      (!filter.task || n.uid === filter.task) &&
-      (!filter.session || n.sid === filter.session) &&
-      (!filter.run || n.id === filter.run) &&
-      (!filter.line || n.id === filter.line)
-  )
-  const ids = new Set(matches.map((n) => n.id))
+  const ids = new Set([filter.line])
   if (filter.line) {
     let prev = 0
     while (prev !== ids.size) {
@@ -570,20 +698,164 @@ function subset(g: Graph) {
       for (const e of g.edges) if (ids.has(e.from) && e.kind !== 'reply') ids.add(e.to)
     }
   }
-  return g.nodes.filter((n) => ids.has(n.id))
+  return g.nodes.filter(
+    (n) =>
+      (!filter.task || n.uid === filter.task) &&
+      (!filter.session || n.sid === filter.session) &&
+      (!filter.run || n.id === filter.run) &&
+      (!filter.line || ids.has(n.id))
+  )
+}
+type Cable = {
+  edge: Edge
+  output: Point
+  input: Point
+  path: SVGPathElement
+  control: HTMLElement
+  tone: string
+  dots: HTMLElement[]
+}
+let cables: Cable[] = []
+function place(id: string, pos: Placement) {
+  positions.set(id, pos)
+  pos.el.style.left = pos.x + 'px'
+  pos.el.style.top = pos.y + 'px'
+}
+
+// Only update geometry during a drag. Socket centers are measured once per layout.
+function route() {
+  const cards = [...positions.values()]
+  left = Math.min(...cards.map((p) => p.x))
+  top = Math.min(...cards.map((p) => p.y))
+  const ceiling = top
+  let right = Math.max(...cards.map((p) => p.x + 268))
+  const bottom = Math.max(...cards.map((p) => p.y + p.height))
+  let lane = 0
+  for (const { edge: e, output, input, path, control, tone, dots } of cables) {
+    const a = positions.get(e.from)!,
+      b = positions.get(e.to)!
+    const x1 = a.x + output.x,
+      y1 = a.y + output.y
+    const x2 = b.x + input.x,
+      y2 = b.y + input.y
+    const mx = (x1 + x2) / 2
+    let my = (y1 + y2) / 2
+    const back = e.kind === 'reply' || a.x >= b.x
+    let d = `M ${x1} ${y1} `
+    if (back) {
+      my = ceiling - 44 - lane++ * 36
+      const exit = x1 + 43,
+        enter = x2 - 43
+      // Leave and enter horizontally, with a separate lane above the cards for each return.
+      const outY = (y1 + my) / 2,
+        inY = (y2 + my) / 2
+      const span = (enter - exit) * 0.22
+      d +=
+        `C ${exit} ${y1} ${exit} ${outY + 26} ${exit} ${outY} ` +
+        `C ${exit} ${my} ${exit + span} ${my} ${mx} ${my} ` +
+        `C ${enter - span} ${my} ${enter} ${my} ${enter} ${inY} ` +
+        `C ${enter} ${inY + 26} ${enter} ${y2} ${x2} ${y2}`
+      left = Math.min(left, enter)
+      right = Math.max(right, exit)
+      top = Math.min(top, my - 14)
+    } else {
+      const bend = Math.max(68, Math.min(220, Math.abs(x2 - x1) * 0.48))
+      d += `C ${x1 + bend} ${y1}, ${x2 - bend} ${y2}, ${x2} ${y2}`
+    }
+    path.setAttribute('d', d)
+    path.classList.toggle('back', back)
+    const color = `var(--${back ? 'amber' : tone})`
+    path.style.stroke = color
+    for (const dot of dots) dot.style.color = color
+    control.style.left = mx + 'px'
+    control.style.top = my + 'px'
+  }
+  width = right - left
+  height = bottom - top
+}
+
+function edgePill(group: Edge[], e: Edge, kind: Edge['kind'], tone: string) {
+  const multi = group.length > 1
+  const more =
+    (e.mail ? btn('prompt:' + e.mail, t('wfPrompt')) : '') +
+    (multi
+      ? `<select aria-label="${t('wfRound')}" data-round>` +
+        group
+          .map((link, i) =>
+            option(
+              link.id,
+              t('wfRound') +
+                ' ' +
+                (i + 1) +
+                ' · ' +
+                (link.mail ? ui.clock(mail(link.mail).at) : t(edgeLabels[link.kind])),
+              link === e
+            )
+          )
+          .join('') +
+        '</select>'
+      : '')
+  return `<div class="edge ${e.id === selectedEdge ? 'is-selected' : ''}">
+    ${btn('edge:' + e.id, t(edgeLabels[kind]) + (multi ? ' ×' + group.length : ''), 'class="edge-pill ' + tone + '"')}
+    ${more ? '<div class="edge-pop">' + more + '</div>' : ''}</div>`
+}
+function card(n: NodeData, inputs: string[], outputs: string[]) {
+  const open = expanded.has(n.id),
+    name = owner(n)
+  const count = (side: 'from' | 'to') => graph!.edges.filter((e) => e[side] === n.id).length
+  const tag = role(n) === 'item' ? '#' + n.number : t(tags[role(n)])
+  const when = n.end && n.start ? ui.duration(Math.max(0, n.end - n.start)) : ui.clock(n.start)
+  return `<div tabindex="0" role="button" data-action="node:${esc(n.id)}"
+    class="node ${role(n)} ${n.id === current ? 'selected' : ''}">
+    <div class="node-head">
+      <i class="cat-dot s-${esc(n.status)}"></i><strong class="cut" title="${esc(name)}">${esc(name)}</strong>
+      <span class="tag">${esc(tag)}</span>${state(n)}
+    </div>
+    <div class="node-ports">
+      <div>${inputs.join('') || t('wfIn')}</div>
+      <div>${outputs.join('') || t('wfOut')}</div>
+    </div>
+    <div class="node-body">
+      <h3 title="${esc(n.title)}">${esc(n.title)}</h3>
+      <div class="node-widget">
+        <time title="${esc(windowText(n))}">${when}</time>
+        <span>${ui.t('wfCounts', { received: count('to'), sent: count('from') })}</span>
+        ${btn('expand:' + n.id, open ? '− ' + t('wfCollapse') : '＋ ' + t('wfExpand'), 'aria-expanded="' + open + '"')}
+      </div>
+      ${
+        open
+          ? `<div class="node-widget">${esc(windowText(n))}</div>
+        <div class="node-widget"><span class="cut">${esc(n.output || n.input || n.request || '—')}</span>
+        ${badge(n.evidence[0]?.source || 'unknown')}</div>`
+          : ''
+      }
+    </div></div>`
+}
+function socketOffset(dot: HTMLElement) {
+  const card = dot.closest('.node')!.getBoundingClientRect(),
+    rect = dot.getBoundingClientRect()
+  return { x: rect.left + rect.width / 2 - card.left, y: rect.top + rect.height / 2 - card.top }
 }
 function draw() {
   if (!graph) return
   const nodes = subset(graph),
     ids = new Set(nodes.map((n) => n.id))
-  if (!ids.has(current) && nodes.length) {
-    current = nodes[0].id
+  positions.clear()
+  cables = []
+  if (!nodes.length) {
+    world.innerHTML = '<div class="hint">' + t('wfCatalogNoResults') + '</div>'
+    width = 240
+    height = 60
+    left = top = 0
+    return
+  }
+  const edges = graph.edges.filter((e) => ids.has(e.from) && ids.has(e.to))
+  if (!ids.has(current) || (selectedEdge && !edges.some((e) => e.id === selectedEdge))) {
+    if (!ids.has(current)) current = nodes[0].id
     selectedEdge = ''
     inspect()
   }
-  const edges = graph.edges.filter((e) => ids.has(e.from) && ids.has(e.to))
   const links = edges.filter((e) => e.kind !== 'reply' && e.from !== e.to)
-  // Layer the forward graph. Back edges and replies use their own return arc.
   const level = new Map<string, number>()
   const visit = (id: string, d: number) => {
     if (level.has(id)) return
@@ -593,107 +865,72 @@ function draw() {
   for (const n of nodes) if (!links.some((e) => e.to === n.id)) visit(n.id, 0)
   for (const n of nodes) visit(n.id, 0)
   const layers = new Map<number, NodeData[]>()
+  const ports = new Map<string, { inputs: string[]; outputs: string[] }>()
   for (const n of nodes) {
     const d = level.get(n.id)!
     if (!layers.has(d)) layers.set(d, [])
     layers.get(d)!.push(n)
+    ports.set(n.id, { inputs: [], outputs: [] })
   }
-  const size = (n: NodeData) => (expanded.has(n.id) ? 284 : 172)
-  const stack = (list: NodeData[]) => list.reduce((h, n) => h + size(n) + 48, 0) - 48
-  positions.clear()
-  width = 230 + Math.max(0, layers.size - 1) * 390
-  height = Math.max(172, ...[...layers.values()].map(stack)) + 104
-  for (const [d, list] of layers) {
-    let top = (height - stack(list)) / 2
-    for (const n of list) {
-      positions.set(n.id, { x: d * 390, y: top })
-      top += size(n) + 48
-    }
-  }
-  let svg = '',
-    controls = ''
   const pairs = new Map<string, Edge[]>()
   for (const e of edges) {
-    const key = e.from + '|' + e.to
+    const key = JSON.stringify([e.from, e.to, e.kind === 'reply'])
     if (!pairs.has(key)) pairs.set(key, [])
     pairs.get(key)!.push(e)
   }
-  for (const group of pairs.values()) {
+  const groups = [...pairs.values()].map((group, index) => {
     const e = group.find((e) => e.id === selectedEdge) || group[0]
-    const hasRework = group.some((link) => link.kind === 'rework')
-    const a = positions.get(e.from)!,
-      b = positions.get(e.to)!
-    const parallel = new Set(links.filter((l) => l.from === e.from).map((l) => l.to)).size > 1
-    const back = a.x >= b.x
-    const color = hasRework ? 'violet' : back ? 'amber' : parallel ? 'green' : 'blue'
-    const x1 = a.x + (back ? 50 : 230),
-      y1 = a.y + (back ? 0 : 82)
-    const x2 = b.x + (back ? 180 : 0),
-      y2 = b.y + (back ? 0 : 82)
-    const mx = (x1 + x2) / 2,
-      my = back ? Math.min(y1, y2) - 46 : (y1 + y2) / 2
-    const path = back
-      ? `M${x1} ${y1} C${x1} ${my - 14} ${x2} ${my - 14} ${x2} ${y2}`
-      : `M${x1} ${y1} C${mx} ${y1} ${mx} ${y2} ${x2} ${y2}`
-    svg += `<path d="${path}" fill="none" stroke="var(--${color})" stroke-width="${selectedEdge === e.id ? 3 : 1.6}" ${back ? 'stroke-dasharray="6 4"' : ''} marker-end="url(#${color})"/>`
-    controls +=
-      `<div class="edge" style="left:${mx}px;top:${my}px">` +
-      btn(
-        'edge:' + e.id,
-        (parallel && !back ? t('wfParallel') + ' · ' : '') +
-          t(hasRework ? 'wfRework' : edgeLabels[e.kind]) +
-          (group.length > 1 ? ' ×' + group.length : ''),
-        'class="' + color + '"'
-      ) +
-      (e.mail ? btn('prompt:' + e.mail, t('wfPrompt')) : '') +
-      (group.length > 1
-        ? '<select aria-label="' +
-          t('wfRound') +
-          '" data-round>' +
-          group
-            .map((link, i) =>
-              option(
-                link.id,
-                t('wfRound') +
-                  ' ' +
-                  (i + 1) +
-                  ' · ' +
-                  (link.mail ? ui.clock(mail(link.mail).at) : t('wfDispatch')),
-                link === e
-              )
-            )
-            .join('') +
-          '</select>'
-        : '') +
-      '</div>'
-  }
-  const defs = ['amber', 'blue', 'green', 'violet']
-    .map(
-      (c) =>
-        `<marker id="${c}" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path fill="var(--${c})" d="M0 0L6 3L0 6Z"/></marker>`
-    )
-    .join('')
+    const kind = group.some((link) => link.kind === 'rework') ? 'rework' : e.kind
+    const tone =
+      kind === 'reply' ? 'amber' : kind === 'dispatch' ? 'green' : kind === 'handoff' ? 'blue' : 'violet'
+    function port(input: boolean) {
+      const label = ui.t(input ? 'wfPortIn' : 'wfPortOut', { kind: t(edgeLabels[kind]) })
+      return `<span class="port">${label}<i class="socket ${tone}" data-${input ? 'in' : 'out'}="${index}"></i></span>`
+    }
+    ports.get(e.from)!.outputs.push(port(false))
+    ports.get(e.to)!.inputs.push(port(true))
+    return { edge: e, tone, pill: edgePill(group, e, kind, tone) }
+  })
+  world.style.transform = 'none'
   world.innerHTML =
-    '<svg width="1" height="1"><defs>' +
-    defs +
-    '</defs>' +
-    svg +
+    '<svg width="1" height="1" aria-hidden="true">' +
+    groups.map(({ edge }) => `<path class="cable ${edge.id === selectedEdge ? 'selected' : ''}"/>`).join('') +
     '</svg>' +
-    controls +
-    nodes
-      .map((n) => {
-        const pos = positions.get(n.id)!,
-          open = expanded.has(n.id)
-        return `<div tabindex="0" role="button" data-action="node:${esc(n.id)}" class="node ${n.id === current ? 'selected' : ''}"
-      style="left:${pos.x}px;top:${pos.y}px;height:${size(n)}px">
-      <div class="row"><small class="cut">${esc(task(n))}</small><span class="push">${state(n)}</span></div>
-      <h3 title="${esc(n.title)}">${esc(n.title)}</h3>
-      <div class="row"><strong class="cut">${esc(n.owner)}</strong><small>${ui.clock(n.start)}</small></div>
-      ${open ? '<div class="dim">' + esc(windowText(n)) + '</div><div class="cut">' + esc(n.output || n.input || n.sid) + '</div><div>' + badge(n.evidence[0].source) + '</div>' : ''}
-      <footer><small>${t('wfReceived')} ${related(n.id).filter((m) => m.to === n.id).length} · ${t('wfSent')} ${related(n.id).filter((m) => m.from === n.id).length}</small>
-      ${btn('expand:' + n.id, open ? '− ' + t('wfCollapse') : '＋ ' + t('wfExpand'))}</footer></div>`
-      })
-      .join('')
+    groups.map((g) => g.pill).join('') +
+    nodes.map((n) => card(n, ports.get(n.id)!.inputs, ports.get(n.id)!.outputs)).join('')
+  const cards = world.querySelectorAll<HTMLElement>('.node')
+  const boxes = new Map(nodes.map((n, i) => [n.id, { el: cards[i], height: cards[i].offsetHeight }]))
+  const controls = world.querySelectorAll<HTMLElement>('.edge')
+  const paths = world.querySelectorAll<SVGPathElement>('path')
+  cables = groups.map(({ edge, tone }, i) => {
+    const control = controls[i],
+      path = paths[i]
+    path.onclick = () => void action('edge:' + edge.id).catch(() => notify())
+    control.onpointerenter = () => path.classList.add('hover')
+    control.onpointerleave = () => path.classList.remove('hover')
+    const input = world.querySelector<HTMLElement>(`[data-in="${i}"]`)!
+    const output = world.querySelector<HTMLElement>(`[data-out="${i}"]`)!
+    return {
+      edge,
+      tone,
+      path,
+      control,
+      dots: [input, output],
+      input: socketOffset(input),
+      output: socketOffset(output)
+    }
+  })
+  for (const [d, list] of layers) {
+    let y = -list.reduce((h, n) => h + boxes.get(n.id)!.height + 48, -48) / 2
+    for (const n of list) {
+      const box = boxes.get(n.id)!,
+        offset = manualOffsets.get(n.id)
+      place(n.id, { ...box, x: d * 414 + (offset?.dx || 0), y: y + (offset?.dy || 0) })
+      y += box.height + 48
+    }
+  }
+  route()
+  paint()
 }
 world.addEventListener('change', (event) => {
   const select = event.target as HTMLSelectElement
@@ -708,7 +945,7 @@ function messages(list: Mail[]) {
         (
           m
         ) => `<button class="message" data-action="prompt:${esc(m.id)}"><small>${stamp(m.at)} · ${esc(m.type)}</small>
-    <strong>${esc(node(m.from).owner)} → ${esc(node(m.to).owner)}</strong><span class="cut">${esc(m.subject || m.id)}</span></button>`
+    <strong>${esc(owner(node(m.from)))} → ${esc(owner(node(m.to)))}</strong><span class="cut">${esc(m.subject || m.id)}</span></button>`
       )
       .join('') || '—'
   )
@@ -728,23 +965,28 @@ function details(n: NodeData) {
       ? '<div class="panel">' +
         pill(t(edgeLabels[e.kind]), 'violet') +
         ' ' +
-        esc(node(e.from).owner) +
+        esc(owner(node(e.from))) +
         ' → ' +
-        esc(node(e.to).owner) +
+        esc(owner(node(e.to))) +
         messages(graph!.messages.filter((m) => m.from === e.from && m.to === e.to)) +
         '</div>'
       : '') +
-    dl([
-      ['wfOwner', n.owner],
-      ['wfWhen', windowText(n)],
-      ['wfSession', n.sid],
-      ['wfTask', n.task || n.uid],
-      ['wfRun', n.run || n.dispatch || 'v' + n.version]
-    ]) +
+    '<div class="panel">' +
+    dl(
+      [
+        ['wfOwner', owner(n)],
+        ['wfWhen', windowText(n)],
+        ['wfSession', n.sid],
+        ['wfTask', n.task || n.uid],
+        ['wfRun', n.run || 'v' + n.version],
+        ...(n.dispatch ? [['wfDispatch', n.dispatch] as [Key, string]] : [])
+      ],
+      true
+    ) +
     '<div class="row">' +
     jumpBtn(n) +
     (n.uid && graph!.selected !== n.id ? btn('open:' + n.id, t('wfView')) : '') +
-    '</div>' +
+    '</div></div>' +
     section(
       'wfRequest',
       p(n.request || request?.subject || n.title) +
@@ -758,7 +1000,16 @@ function details(n: NodeData) {
     ) +
     section('wfInput', p(n.input)) +
     section('wfOutput', p(n.output)) +
-    section('wfSource', p(n.source) + (e?.mail ? p('messages · ' + e.mail) : '')) +
+    section(
+      'wfSource',
+      [n.source, e?.mail ? 'messages · ' + e.mail : '']
+        .filter(Boolean)
+        .map((value) => {
+          const [table, id] = value.split(' · ')
+          return `<p title="${esc(value)}">${esc(table)}${id ? ' · ' + esc(short(id)) : ''}</p>`
+        })
+        .join('')
+    ) +
     section('wfReceived', messages(received)) +
     section('wfSent', messages(sent))
   )
@@ -812,15 +1063,15 @@ let edit: Edit | undefined
 const scopeId = () => (scope === 'task' ? current : graph!.line)
 function inspect() {
   if (!graph) return
-  syncActions()
   const n = node()
-  $('tabs').innerHTML = [
-    ['detail', 'wfDetail'],
-    ['code', 'wfCode'],
-    ['draft', 'wfDraft']
-  ]
-    .map(([name, label]) => btn(name, t(label as Key), 'aria-pressed="' + (tab === name) + '"'))
-    .join('')
+  $('tabs').innerHTML =
+    [
+      ['detail', 'wfDetail'],
+      ['code', 'wfCode'],
+      ['draft', 'wfDraft']
+    ]
+      .map(([name, label]) => btn(name, t(label as Key), 'aria-pressed="' + (tab === name) + '"'))
+      .join('') + btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
   inspector.innerHTML =
     '<div class="row">' +
     state(n) +
@@ -843,7 +1094,7 @@ async function startDraft() {
     key = scope + '.' + id
   edit = undefined
   if (!node(id)?.uid) {
-    $('draft').textContent = t('wfNoMatch')
+    $('draft').textContent = t('wfDraftItem')
     return
   }
   try {
@@ -1081,8 +1332,8 @@ async function read(id: string) {
     esc(m.subject || m.id) +
     '</h2>' +
     dl([
-      ['wfSender', a.owner],
-      ['wfReceiver', b.owner],
+      ['wfSender', owner(a)],
+      ['wfReceiver', owner(b)],
       ['wfWhen', stamp(m.at)],
       ['wfType', m.type],
       ['wfSubject', m.subject],
@@ -1099,10 +1350,10 @@ async function read(id: string) {
     p('orchestration.db / messages.id · ' + m.id + (m.reply ? ' ↩ ' + m.reply : '')) +
     '<div class="row">' +
     jumpBtn(a) +
-    esc(a.owner) +
+    esc(owner(a)) +
     '</div><div class="row">' +
     jumpBtn(b) +
-    esc(b.owner) +
+    esc(owner(b)) +
     '</div></div>' +
     '<div id="diff"></div>' +
     section('wfRaw', '<pre id="body" class="panel"></pre>') +
@@ -1172,14 +1423,13 @@ async function compare(before: Mail) {
       : '<p class="amber">' + t('wfDiffGap') + '</p>')
   el.scrollIntoView({ block: 'start' })
 }
-async function copy() {
-  const text = letter!.body
+async function copy(text: string) {
   try {
     await navigator.clipboard.writeText(text)
   } catch {
     const field = document.createElement('textarea')
     field.value = text
-    reader.append(field)
+    document.body.append(field)
     field.select()
     const ok = document.execCommand('copy')
     field.remove()
@@ -1193,7 +1443,7 @@ async function action(value: string) {
   if (name === 'catalog') return setCatalogOpen(!catalogOpen)
   if (name === 'catalogRefresh') return readCatalog(true)
   if (name === 'catalogFilter') {
-    activeOnly = id === 'active'
+    catalogFilter = id
     catalogLabels()
     return renderCatalog(true)
   }
@@ -1207,12 +1457,38 @@ async function action(value: string) {
     return load(id)
   }
   if (name === 'choose') return id ? load(target.choices[Number(id)].id) : choose()
+  if (name === 'filters') {
+    showFilters(filtersPanel.hidden)
+    if (!filtersPanel.hidden) $('line').focus()
+    return
+  }
+  if (name === 'inspector') {
+    inspectorOpen = !inspectorOpen
+    aside.hidden = !inspectorOpen
+    toolbar()
+    fit(true)
+    $('inspectorToggle').focus()
+    return
+  }
+  if (name === 'clearFilters') {
+    filter = { ...emptyFilters }
+    toolbar()
+    draw()
+    return fit(true)
+  }
+  if (name === 'relayout') {
+    manualOffsets.clear()
+    draw()
+    return fit()
+  }
   if (name === 'reload') return load(graph!.selected)
   if (name === 'open') return load(id)
   if (name === 'browser' && orca.shell?.openExternal) {
     const { id, uid, sid } = node(graph!.selected)
     const { url } = await orca.plugin.request('attendance.workflowBrowser', {
-      id, uid, sid,
+      id,
+      uid,
+      sid,
       theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
       locale: orca.locale
     })
@@ -1246,8 +1522,11 @@ async function action(value: string) {
     selectedEdge = name === 'edge' ? id : ''
     current = edge()?.to || id
     tab = 'detail'
+    const focused = world.contains(document.activeElement)
     draw()
     inspect()
+    if (focused)
+      world.querySelector<HTMLElement>(`[data-action="${CSS.escape(value)}"]`)?.focus({ preventScroll: true })
   }
   if (['code', 'detail', 'draft'].includes(name)) {
     tab = name
@@ -1271,7 +1550,8 @@ async function action(value: string) {
     const wide = reader.classList.toggle('wide')
     reader.querySelector('[data-action=wide]')!.textContent = t(wide ? 'wfNarrow' : 'wfWide')
   }
-  if (name === 'copy') await copy()
+  if (name === 'copy') await copy(letter!.body)
+  if (name === 'copyId') await copy(id)
   if (name === 'source') {
     $('source').hidden = !$('source').hidden
     $('source').scrollIntoView({ block: 'nearest' })
@@ -1308,10 +1588,13 @@ document.addEventListener('keydown', (e) => {
 orca.plugin.on('attendance.workflowChanged', () => void readTarget().catch(() => notify()))
 window.addEventListener('resize', () => {
   if (graph) fit(true)
+  if (!filtersPanel.hidden) showFilters(true)
 })
 orca.on?.('theme', ({ colorScheme }) => {
   if (orca.shell?.openExternal)
-    void orca.plugin.request('attendance.workflowAppearance', { theme: colorScheme, locale: orca.locale }).catch(() => {})
+    void orca.plugin
+      .request('attendance.workflowAppearance', { theme: colorScheme, locale: orca.locale })
+      .catch(() => {})
   if (ui.locale !== createI18n(orca.locale).locale) {
     ui = createI18n(orca.locale)
     document.documentElement.lang = ui.locale

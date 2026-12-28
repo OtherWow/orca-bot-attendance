@@ -13,6 +13,10 @@ export type Target = {
   end?: number
 }
 export type Candidate = {
+  kind?: 'item' | 'chat'
+  purpose?: 'handoff' | 'question' | 'dispatch'
+  role?: 'item' | 'chat' | 'worker' | 'peer'
+  rootKey?: string
   id: string
   uid: string
   number: number
@@ -41,6 +45,7 @@ export type WorkflowCatalogBot = {
 export type WorkflowCatalog = { bots: WorkflowCatalogBot[] }
 
 const activeOrder = ['working', 'needs_you', 'waiting']
+export const workflowKind = (item: Candidate) => (item.number > 0 || item.kind !== 'chat' ? 'item' : 'chat')
 export const isWorkflowActive = (status: string) => activeOrder.includes(status)
 function priority(item: Candidate) {
   const rank = activeOrder.indexOf(item.status)
@@ -117,7 +122,9 @@ export function associate(all: Candidate[], t: Target, periods: Period[] = []): 
   }
   if (sid && t.turn) {
     const links = periods.filter((p) => p.turn === t.turn)
-    const linked = choices.filter((c) => links.some((p) => p.id === c.id))
+    const linked = choices.filter(
+      (c) => links.some((p) => p.id === c.id) || (c.rootKey && sessionId(c.rootKey) === sid + ':' + t.turn)
+    )
     if (linked.length) return { basis: 'turn', choices: linked }
   }
   if (t.start && t.end && t.start <= t.end && !t.dispatch && !t.task && !t.id && !t.uid && !t.number) {
@@ -165,7 +172,7 @@ export type Edge = {
   id: string
   from: string
   to: string
-  kind: 'handoff' | 'rework' | 'dispatch' | 'reply'
+  kind: 'handoff' | 'question' | 'rework' | 'dispatch' | 'reply'
   mail?: string
 }
 export type Graph = {

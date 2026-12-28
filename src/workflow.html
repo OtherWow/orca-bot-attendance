@@ -24,7 +24,7 @@
       <strong id="subject"></strong>
       <div id="actions"></div>
     </header>
-    <nav id="filters"></nav>
+    <section id="filtersPanel" aria-labelledby="filterToggle" hidden><div id="filters"></div></section>
     <main>
       <section id="catalog" class="catalog" aria-labelledby="catalogTitle" hidden>
         <div class="cat-head">
@@ -46,6 +46,8 @@
           <div class="cat-filter" id="catalogFilter" role="group">
             <button type="button" data-action="catalogFilter:all" aria-pressed="true"></button>
             <button type="button" data-action="catalogFilter:active" aria-pressed="false"></button>
+            <button type="button" data-action="catalogFilter:item" aria-pressed="false"></button>
+            <button type="button" data-action="catalogFilter:chat" aria-pressed="false"></button>
           </div>
         </div>
         <div id="catalogList" class="cat-list"></div>
@@ -56,7 +58,7 @@
         <div id="legend"></div>
         <section id="picker" hidden></section>
       </section>
-      <aside hidden>
+      <aside id="drawer" hidden>
         <nav id="tabs"></nav>
         <article id="inspector"></article>
       </aside>

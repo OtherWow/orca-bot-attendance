@@ -105,13 +105,13 @@ orca plugin update otherwow.bot-attendance
 
 从本机时段卡片（Alt+↓）或顶栏打开工作流时，插件通过 Orca 官方的 `orca.shell.openExternal` 在系统默认浏览器中打开画布，无需新增权限。浏览器不可用时自动回退到 Orca 内置编辑器，取消确认则停止打开。命令面板仍打开内置编辑器，可点「浏览器打开 ↗」切换。
 
-左侧的 Bot 与任务列表可随时展开或收起。即使当前聊天没有关联任务，也能按 Bot 名称、任务标题或编号搜索，筛选进行中的任务，或直接打开最近的任务。
+左侧「Bot 与工作流」可搜索、筛选事项和聊天协作链。聊天中的交接、提问和独立派单也会出现在目录中。可在 ComfyUI 风格画布上拖动节点，点「自动排布」恢复布局。
 
 本机服务仅在请求打开浏览器时启动，只监听 `127.0.0.1`。浏览器用一次性票据换取 `HttpOnly` Cookie。所有画布断开连接且空闲 15 分钟后，服务自动关闭。
 
-选择具体任务后可拖动、缩放、检查交接和对照消息。只读查询事项描述、评论、派单及轮次中的命令和发送记录。按需加载本机消息正文，先遮蔽常见凭据再显示。任务和产线验证草稿版本保存在本机，不写回历史或生产流程。请勿在规则名中填写敏感信息。
+可缩放画布、检查交接和对照消息。只读查询事项描述、评论、派单及轮次中的命令和发送记录。按需加载本机消息正文，先遮蔽常见凭据再显示。事项和产线验证草稿版本保存在本机，不写回历史或生产流程。请勿在规则名中填写敏感信息。
 
-可选本机回执目录为 Orca 数据目录下的 `bot-attendance-receipts`。每个 JSON 文件或 JSONL 行写一个对象。必填 `node`（工单 UID 或派单 ID）与 `script`。可选`revision`, `args` (string[]), `exit` (integer), `result`, `rules` ([{name, result}]). `result` ∈ `passed | failed | unknown | notRun`.
+可选本机回执目录为 Orca 数据目录下的 `bot-attendance-receipts`。每个 JSON 文件或 JSONL 行写一个对象。必填 `node`（事项 UID 或派单 ID）与 `script`。可选`revision`, `args` (string[]), `exit` (integer), `result`, `rules` ([{name, result}]). `result` ∈ `passed | failed | unknown | notRun`.
 
 ## Contributors
 

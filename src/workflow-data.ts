@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { stat } from 'node:fs/promises'
 import { profileStateFile, querySqlite as readSqlite } from './source.ts'
@@ -133,11 +134,78 @@ type MailRow = Mail & { item: string; sender: string; receiver: string }
 type Details = { id: string; request: string; input: string; output: string }
 type EventRow = { id: string; event: number; text: string; kind: string }
 
+type DispatchRow = {
+  id: string
+  task_id: string
+  run_id: string
+  origin_ref: string
+  creator_dispatch_id: string
+  creator_orca_session_id: string
+  assignee_orca_session_id: string
+  retry_of_dispatch_id: string
+  follow_up_of_dispatch_id: string
+  for_message_id: string
+  status: string
+  title: string
+  start: number
+  end: number
+}
+type RequestRow = {
+  id: string
+  root: string
+  sender: string
+  receiver: string
+  purpose: 'question' | 'handoff'
+  awaiting: number
+  at: number
+  item: string
+  req: string
+  srcSid: string
+  dstSid: string
+  fromName: string
+  toName: string
+  subject: string
+  outcome: string
+  endedAt: number
+}
+const hash20 = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 20)
+const rework = (text: string) => /返修|退修|返工|重做|修訂|rework|revision|reject/i.test(text)
+function requestWindow(rows: RequestRow[]) {
+  const status = rows.some((r) => r.awaiting === 1 || !r.outcome)
+    ? 'working'
+    : rows.some((r) => r.outcome === 'unanswered')
+      ? 'waiting'
+      : 'done'
+  return {
+    status,
+    start: rows[0].at,
+    end: status === 'done' ? rows.reduce((end, r) => Math.max(end, r.endedAt || r.at), 0) : 0
+  }
+}
+function requestTitle(r: RequestRow) {
+  const first = r.req
+    .split(/\r?\n/)
+    .find((line) => line.trim())
+    ?.trim()
+  const fallback = r.toName
+    ? (r.purpose === 'question' ? '提问 · ' : '交接 · ') + r.toName
+    : clean(r.root, 12)
+  return clean(r.subject.trim() || first || fallback, 120)
+}
+function append<T>(map: Map<string, T[]>, key: string, row: T) {
+  if (!key) return
+  if (!map.has(key)) map.set(key, [])
+  map.get(key)!.push(row)
+}
+
 // SQLite commits can be visible in the WAL long before a checkpoint touches the database.
 async function databaseVersion(file: string) {
   const versions = await Promise.all(
     [file, file + '-wal'].map((path) =>
-      stat(path, { bigint: true }).then((s) => [s.ino, s.size, s.mtimeNs].join('/'), () => '')
+      stat(path, { bigint: true }).then(
+        (s) => [s.ino, s.size, s.mtimeNs].join('/'),
+        () => ''
+      )
     )
   )
   return versions.join(':')
@@ -207,60 +275,255 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
      SELECT j.workspace_id workspace, coalesce(r.record_json->>'$.location.executionHostId',r.record_json->>'$.hostId') host
      FROM journal_chat_state j JOIN agent_session_records r USING(session_id) WHERE j.session_id=?`,
       [id]
-    )
+    ).catch(() => [])
     return record &&
       !remote(record.host) &&
       record.workspace === (ctx?.workspaceId || workspace.activeWorkspaceKey || workspace.activeWorktreeId)
       ? id
       : ''
   }
+  async function orchestration(gaps: string[]) {
+    // Keep the schema probe in the dispatch read, including when the table is empty.
+    // Older databases lack creator_orca_session_id and for_message_id.
+    const schema = `SELECT group_concat(name) tables FROM sqlite_schema WHERE type='table'
+      AND name IN ('messages','bot_requests','bot_request_outcomes','peer_mail_messages','runs',
+        'message_dispatch_provenance')`
+    const rows = await querySqlite<DispatchRow & { tables: string }>(
+      orch,
+      `
+      SELECT s.tables,d.*,t.task_title title,unixepoch(d.dispatched_at)*1000 start,
+        coalesce(unixepoch(d.completed_at)*1000,0) end
+      FROM (${schema}) s LEFT JOIN dispatch_contexts d
+        ON d.host_scope IS NULL OR d.host_scope->>'$.kind'='local'
+      LEFT JOIN tasks t ON t.id=d.task_id ORDER BY d.dispatched_at,d.id`
+    ).catch(async () => {
+      gaps.push('dispatch_contexts')
+      return querySqlite<DispatchRow & { tables: string }>(orch, schema).catch(() => [])
+    })
+    const tables = new Set(rows[0]?.tables?.split(','))
+    const dispatches = rows.filter((d) => d.id)
+    for (const d of dispatches) {
+      d.title = clean(d.title)
+      d.creator_orca_session_id = sessionId(d.creator_orca_session_id || '')
+      d.assignee_orca_session_id = sessionId(d.assignee_orca_session_id || '')
+    }
+    const hasMail = tables.has('messages'),
+      outcomes = tables.has('bot_request_outcomes')
+    const localMail = (id: string) =>
+      tables.has('peer_mail_messages')
+        ? `NOT EXISTS(SELECT 1 FROM peer_mail_messages pm WHERE pm.message_id=${id})`
+        : '1'
+    const requests = tables.has('bot_requests')
+      ? await querySqlite<RequestRow>(
+          orch,
+          `
+      SELECT b.message_id id,b.root_key root,b.from_bot_id sender,b.to_bot_id receiver,
+        b.purpose,b.awaiting,unixepoch(b.created_at)*1000 at,b.record->>'$.item' item,
+        b.record->>'$.request' req,b.record->>'$.group.sourceSessionId' srcSid,
+        b.record->>'$.group.targetSessionId' dstSid,b.record->>'$.fromBotName' fromName,
+        b.record->>'$.toBotName' toName,${hasMail ? 'm.subject' : 'NULL'} subject,
+        ${outcomes ? 'o.outcome,unixepoch(o.ended_at)*1000' : 'NULL outcome,NULL'} endedAt
+      FROM bot_requests b
+      ${hasMail ? 'LEFT JOIN messages m ON m.id=b.message_id' : ''}
+      ${outcomes ? 'LEFT JOIN bot_request_outcomes o ON o.message_id=b.message_id' : ''}
+      WHERE b.purpose IN ('handoff','question') AND ${localMail('b.message_id')}
+      ORDER BY b.created_at,b.depth,b.message_id`
+        ).catch(() => [])
+      : []
+    const groups = new Map<string, RequestRow[]>()
+    for (const r of requests) {
+      r.req = clean(r.req, 400)
+      r.subject = clean(r.subject, 512)
+      r.fromName = clean(r.fromName)
+      r.toName = clean(r.toName)
+      r.srcSid = sessionId(r.srcSid || '')
+      r.dstSid = sessionId(r.dstSid || '')
+      append(groups, r.root, r)
+    }
+    return { tables, dispatches, groups, requests, localMail }
+  }
+
   async function catalog(profileFile?: string) {
     const gaps: string[] = []
-    const [{ bots }, raw, dispatches] = await Promise.all([
+    const [{ bots }, raw, history] = await Promise.all([
       profile(profileFile),
       querySqlite<Candidate>(
         bot,
         `SELECT uid id,uid,number,title,owner_bot_id bot,chat_id sid,
-      created_at start,coalesce(closed_at,0) end,status,version FROM items ORDER BY created_at DESC`
-      ),
-      querySqlite<Candidate>(
-        orch,
-        `SELECT d.id id,d.id dispatch,d.task_id task,d.run_id run,
-      d.assignee_orca_session_id sid,substr(d.origin_ref,10) uid,d.creator_dispatch_id parent,
-      coalesce(d.retry_of_dispatch_id,d.follow_up_of_dispatch_id) retry,d.status status,t.task_title title,
-      unixepoch(d.dispatched_at)*1000 start,coalesce(unixepoch(d.completed_at)*1000,0) end
-      FROM dispatch_contexts d JOIN tasks t ON t.id=d.task_id
-      WHERE d.origin_ref LIKE 'bot-item:%' AND (d.host_scope IS NULL OR d.host_scope->>'$.kind'='local')`
+        created_at start,coalesce(closed_at,0) end,status,version FROM items ORDER BY created_at DESC`
       ).catch(() => {
-        gaps.push('dispatch_contexts')
+        gaps.push('items')
         return []
-      })
+      }),
+      orchestration(gaps)
     ])
-    const owners = new Map(bots.filter((b) => b.host === 'local').map((b) => [b.id, b.name]))
-    const items = raw
-      .filter((r) => owners.has(r.bot))
-      .map((r) => ({
+    const { dispatches, groups, tables } = history
+    const local = bots.filter((b) => b.host === 'local')
+    const owners = new Map(local.map((b) => [b.id, b.name]))
+    const sessions = new Map<string, string[]>()
+    const items: Candidate[] = []
+    for (const r of raw) {
+      if (!owners.has(r.bot)) continue
+      const sid = sessionId(r.sid || '')
+      append(sessions, sid, r.bot)
+      items.push({
         ...r,
+        kind: 'item',
+        role: 'item',
         title: clean(r.title),
-        sid: sessionId(r.sid || ''),
+        sid,
         owner: owners.get(r.bot)!,
         bot: 'local/' + r.bot
-      }))
-    const byId = new Map(items.map((i) => [i.id, i]))
-    for (const d of dispatches) {
-      const base = byId.get(d.uid)
-      if (!base) continue
-      const item = {
-        ...base,
-        ...d,
-        title: clean(d.title) || base.title,
-        owner: sessionId(d.sid || '') || d.dispatch!,
-        sid: sessionId(d.sid || ''),
-        parent: d.parent || base.id
-      }
-      items.push(item)
+      })
     }
-    return { items, bots, gaps }
+    const byId = new Map(items.map((i) => [i.id, i]))
+    const itemFor = (d: DispatchRow) =>
+      d.origin_ref?.startsWith('bot-item:') ? byId.get(d.origin_ref.slice(9)) : undefined
+    const itemMail = new Map<string, Candidate>()
+    for (const d of dispatches) {
+      const item = itemFor(d)
+      if (item && d.for_message_id) itemMail.set(d.for_message_id, item)
+    }
+    const chainMail = new Map<string, Candidate>()
+    const participants = new Map<string, Candidate[]>()
+    for (const [rootKey, rows] of groups) {
+      const first = rows[0]
+      const linked = rows.map((r) => byId.get(r.item) || itemMail.get(r.id)).find(Boolean)
+      if (linked) {
+        for (const r of rows) chainMail.set(r.id, linked)
+        continue
+      }
+      const owner = owners.has(first.sender) ? first.sender : first.receiver
+      if (!owners.has(owner)) continue
+      const chain: Candidate = {
+        id: 'chain_' + hash20(rootKey),
+        uid: '',
+        number: 0,
+        version: 1,
+        kind: 'chat',
+        role: 'chat',
+        rootKey,
+        purpose: rows.some((r) => r.purpose === 'handoff') ? 'handoff' : 'question',
+        bot: 'local/' + owner,
+        owner: owners.get(owner)!,
+        title: requestTitle(first),
+        sid: first.srcSid || sessionId(rootKey).split(':')[0],
+        ...requestWindow(rows)
+      }
+      items.push(chain)
+      for (const r of rows) chainMail.set(r.id, chain)
+      for (const sid of unique([chain.sid, ...rows.flatMap((r) => [r.srcSid, r.dstSid])]))
+        append(participants, sid, chain)
+    }
+
+    const contexts = new Map(dispatches.map((d) => [d.id, d]))
+    const roots = dispatches.filter(
+      (d) => !itemFor(d) && !contexts.has(d.creator_dispatch_id) && !chainMail.has(d.for_message_id)
+    )
+    const runs = new Map<string, string>()
+    if (roots.length && tables.has('runs')) {
+      const coordinators = await querySqlite<{ id: string; sid: string }>(
+        orch,
+        `SELECT id,coordinator_orca_session_id sid FROM runs WHERE id IN (SELECT value FROM json_each(?))`,
+        [JSON.stringify(unique(roots.map((d) => d.run_id)))]
+      ).catch(() => [])
+      for (const r of coordinators) if (r.sid) runs.set(r.id, sessionId(r.sid))
+    }
+    const unknown = unique(
+      roots.flatMap((d) => [d.creator_orca_session_id, runs.get(d.run_id) || ''])
+    ).filter((sid) => !sessions.has(sid))
+    if (unknown.length) {
+      const records = await querySqlite<{ sid: string; workspace: string }>(
+        agent,
+        `
+        SELECT session_id sid,record_json->>'$.location.workspaceId' workspace FROM agent_session_records
+        WHERE session_id IN (SELECT value FROM json_each(?))
+          AND coalesce(record_json->>'$.location.executionHostId',record_json->>'$.hostId','local')='local'`,
+        [JSON.stringify(unknown)]
+      ).catch(() => [])
+      for (const r of records)
+        for (const b of local) if (r.workspace && b.workspace === r.workspace) append(sessions, r.sid, b.id)
+    }
+    const wrappers = new Map<string, Candidate>()
+    const workerRoots = new Map<string, Candidate>()
+    const resolving = new Set<string>()
+    function rootFor(d: DispatchRow): Candidate | undefined {
+      if (workerRoots.has(d.id)) return workerRoots.get(d.id)
+      if (resolving.has(d.id)) return
+      resolving.add(d.id)
+      const parent = contexts.get(d.creator_dispatch_id)
+      const coordinator = runs.get(d.run_id) || ''
+      const sid = d.creator_orca_session_id || coordinator
+      let base = itemFor(d) || (parent && rootFor(parent)) || chainMail.get(d.for_message_id)
+      if (!base && !parent && sid) {
+        // An explicit message or parent wins. Never guess between overlapping chains.
+        const windows = (participants.get(sid) || []).filter(
+          (c) => c.start <= d.start && (!c.end || c.end >= d.start)
+        )
+        if (!d.for_message_id && windows.length === 1) base = windows[0]
+        const owner = one(sessions.get(sid) || []) || one(sessions.get(coordinator) || [])
+        if (!base && owner) {
+          const key = sid + '|' + (d.run_id || d.id)
+          base = wrappers.get(key)
+          if (!base) {
+            base = {
+              id: 'chat_' + hash20(key),
+              uid: '',
+              number: 0,
+              version: 1,
+              kind: 'chat',
+              role: 'chat',
+              purpose: 'dispatch',
+              sid,
+              bot: 'local/' + owner,
+              owner: owners.get(owner)!,
+              title: clean(d.title, 120),
+              start: d.start,
+              end: 0,
+              status: 'done',
+              run: d.run_id
+            }
+            wrappers.set(key, base)
+            items.push(base)
+          }
+        }
+      }
+      if (base) workerRoots.set(d.id, base)
+      return base
+    }
+    for (const d of dispatches) rootFor(d)
+    for (const d of dispatches) {
+      const base = workerRoots.get(d.id)
+      if (!base) continue
+      if (base.purpose === 'dispatch') {
+        base.start = Math.min(base.start, d.start)
+        if (!d.end && !/done|failed|completed|cancel/.test(d.status))
+          base.status = d.status === 'waiting' && base.status !== 'working' ? 'waiting' : 'working'
+        base.end = base.status === 'done' ? Math.max(base.end, d.end || d.start) : 0
+      }
+      const sid = d.assignee_orca_session_id
+      items.push({
+        id: d.id,
+        dispatch: d.id,
+        role: 'worker',
+        kind: base.kind,
+        uid: base.uid,
+        number: base.number,
+        version: base.version,
+        bot: base.bot,
+        owner: sid || d.id,
+        sid,
+        task: d.task_id,
+        run: d.run_id,
+        retry: d.retry_of_dispatch_id || d.follow_up_of_dispatch_id,
+        status: d.status,
+        title: d.title || base.title,
+        start: d.start,
+        end: d.end,
+        parent: workerRoots.get(d.creator_dispatch_id) === base ? d.creator_dispatch_id : base.id
+      })
+    }
+    return { items, bots, gaps, history, participants, workerRoots, contexts }
   }
   async function journal(sids: string[], items: Candidate[], tools: boolean, gaps: string[]) {
     if (!sids.length) return indexTurns([], [])
@@ -292,12 +555,14 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
   }
   // Keep just one short-lived catalog and journal across adjacent label batches.
   // New turns invalidate their journal without forcing another directory scan.
-  let recent: {
-    at: number
-    stamp: string
-    catalog: ReturnType<typeof catalog>
-    journal?: { key: string; value: ReturnType<typeof journal> }
-  } | undefined
+  let recent:
+    | {
+        at: number
+        stamp: string
+        catalog: ReturnType<typeof catalog>
+        journal?: { key: string; value: ReturnType<typeof journal> }
+      }
+    | undefined
   async function cachedCatalog() {
     const db = await profileStateFile(root)
     if (!db) throw Error('profile')
@@ -321,14 +586,26 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     return buildWorkflowCatalog(bots, items)
   }
   async function match(targets: Target[]) {
-    const [{ index, items, gaps }, turns] = await Promise.all([cachedCatalog(), databaseVersion(agent)])
+    const [{ index, items, participants, gaps }, turns] = await Promise.all([
+      cachedCatalog(),
+      databaseVersion(agent)
+    ])
     try {
-      const sids = unique(targets.filter((t) => t.start || t.turn).map((t) => sessionId(t.sid || t.chatId))).sort()
+      const sids = unique(
+        targets.filter((t) => t.start || t.turn).map((t) => sessionId(t.sid || t.chatId))
+      ).sort()
       const key = JSON.stringify([turns, sids])
       if (index.journal?.key !== key) index.journal = { key, value: journal(sids, items, false, gaps) }
       const { periods } = await index.journal.value
       if (gaps.length && recent === index) recent = undefined
-      return targets.map((t) => associate(items, t, periods))
+      return targets.map((t) => {
+        const sid = sessionId(t.sid || t.chatId)
+        const peers = participants.get(sid)?.filter((c) => c.sid !== sid) || []
+        if (!peers.length) return associate(items, t, periods)
+        const aliases = peers.map((c) => ({ ...c, sid }))
+        const match = associate([...items, ...aliases], t, periods)
+        return { ...match, choices: match.choices.map((c) => peers.find((p) => p.id === c.id) || c) }
+      })
     } catch (error) {
       if (recent === index) recent = undefined
       throw error
@@ -348,29 +625,222 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     }
   }
 
+  async function taskDetails(tasks: string[]) {
+    if (!tasks.length) return []
+    return querySqlite<Details>(
+      orch,
+      `SELECT id,spec request,deps input,result output
+      FROM tasks WHERE id IN (SELECT value FROM json_each(?))`,
+      [JSON.stringify(tasks)]
+    ).catch(() => [])
+  }
+  type Catalog = Awaited<ReturnType<typeof catalog>>
+  async function chatGraph(data: Catalog, selected: string, root: Candidate): Promise<Graph> {
+    const { history, items, bots, gaps, workerRoots, contexts } = data
+    const { groups, tables, localMail } = history
+    const rows = groups.get(root.rootKey || '') || []
+    const workers = items.filter((w) => workerRoots.get(w.id) === root)
+    const workerIds = workers.map((w) => w.id)
+    const dispatchMail = new Map<string, string>()
+    for (const w of workers) {
+      const message = contexts.get(w.id)?.for_message_id
+      if (message) dispatchMail.set(message, w.id)
+    }
+    const ids = unique([...rows.map((r) => r.id), ...dispatchMail.keys()])
+    const provenance = tables.has('message_dispatch_provenance')
+    const dispatch = provenance
+      ? "coalesce(p.dispatch_id,m.payload->>'$.dispatchId')"
+      : "m.payload->>'$.dispatchId'"
+    const [mail, tasks, files] = await Promise.all([
+      tables.has('messages')
+        ? querySqlite<Mail>(
+            orch,
+            `
+        SELECT m.id,m.type,m.subject,coalesce(m.reply_to,'') reply,unixepoch(m.created_at)*1000 at,
+          m.run_id run,${dispatch} dispatch,coalesce(${provenance ? 'p.task_id,' : ''}m.payload->>'$.taskId','') task
+        FROM messages m
+        ${provenance ? 'LEFT JOIN message_dispatch_provenance p ON p.message_id=m.id' : ''}
+        WHERE ${localMail('m.id')} AND (m.id IN (SELECT value FROM json_each(?))
+          OR m.reply_to IN (SELECT value FROM json_each(?))
+          OR ${dispatch} IN (SELECT value FROM json_each(?)))
+        ORDER BY m.created_at,m.sequence`,
+            [JSON.stringify(ids), JSON.stringify(ids), JSON.stringify(workerIds)]
+          ).catch(() => {
+            gaps.push('messages')
+            return []
+          })
+        : [],
+      taskDetails(unique(workers.map((n) => n.task || ''))),
+      receipts(receiptDir)
+    ])
+    if (files.rejected) gaps.push('JSON × ' + files.rejected)
+    const nodes: NodeData[] = [],
+      edges: Edge[] = [],
+      messages: Mail[] = []
+    function add(n: Candidate, source: string, request = '', detail?: Details) {
+      const evidence = files.records.filter((r) => r.id === n.id).map((r) => r.evidence)
+      if (!evidence.length) evidence.push({ source: 'unknown', ref: '—', result: 'unknown', rules: [] })
+      nodes.push({
+        ...n,
+        source,
+        evidence,
+        request: clean(detail?.request || request, 1600),
+        input: clean(detail?.input, 750),
+        output: clean(detail?.output, 750)
+      })
+    }
+    add(root, rows.length ? 'bot_requests' : 'dispatch_contexts', rows[0]?.req)
+    const sender = rows[0]?.sender
+    const botNode = (id: string) => (id === sender || !id ? root.id : root.id + '_b_' + id)
+    const directory = new Map(bots.filter((b) => b.host === 'local').map((b) => [b.id, b.name]))
+    const participants = unique(rows.flatMap((r) => [r.sender, r.receiver]))
+    for (const id of participants) {
+      if (id === sender) continue
+      const incoming = rows.filter((r) => r.receiver === id)
+      const first = incoming[0] || rows.find((r) => r.sender === id)!
+      const outgoing = rows.find((r) => r.sender === id)
+      add(
+        {
+          id: botNode(id),
+          uid: '',
+          number: 0,
+          version: 1,
+          kind: 'chat',
+          role: 'peer',
+          bot: directory.has(id) ? 'local/' + id : '',
+          owner: directory.get(id) || incoming[0]?.toName || outgoing?.fromName || clean(id),
+          sid: incoming.find((r) => r.dstSid)?.dstSid || outgoing?.srcSid || '',
+          title: requestTitle(first),
+          ...requestWindow(incoming.length ? incoming : [first])
+        },
+        'bot_requests · ' + first.id,
+        incoming[0]?.req
+      )
+    }
+    const hops = new Map<string, Edge>()
+    const index = new Map(mail.map((m) => [m.id, m]))
+    for (const r of rows) {
+      const hop: Edge = {
+        id: r.id,
+        from: botNode(r.sender),
+        to: botNode(r.receiver),
+        kind: rework(r.subject + ' ' + r.req) ? 'rework' : r.purpose,
+        ...(index.has(r.id) && { mail: r.id })
+      }
+      hops.set(r.id, hop)
+      edges.push(hop)
+    }
+    const byWorker = new Map<string, Candidate>()
+    for (const w of workers) {
+      const d = contexts.get(w.id)!
+      const hop = hops.get(d.for_message_id)
+      if (w.parent === root.id) {
+        const creator = d.creator_orca_session_id
+        w.parent =
+          (creator && nodes.find((n) => n.role !== 'worker' && n.sid === creator)?.id) || hop?.to || root.id
+      }
+      add(
+        w,
+        'dispatch_contexts · ' + w.id,
+        '',
+        tasks.find((t) => t.id === w.task)
+      )
+      byWorker.set(w.id, w)
+      const retry = w.retry && workerIds.includes(w.retry)
+      edges.push({
+        id: w.id,
+        from: retry ? w.retry! : w.parent!,
+        to: w.id,
+        kind: retry ? 'rework' : 'dispatch'
+      })
+    }
+    for (const m of mail) {
+      const reply = hops.get(m.reply)
+      const context = m.dispatch || dispatchMail.get(m.id) || dispatchMail.get(m.reply)
+      const worker = context && byWorker.get(context)
+      let edge = hops.get(m.id)
+      if (!edge && reply && m.type !== 'worker_done') {
+        edge = { id: m.id, from: reply.to, to: reply.from, kind: 'reply', mail: m.id }
+        edges.push(edge)
+      } else if (!edge && worker && (!m.task || worker.task === m.task) && (!m.run || worker.run === m.run)) {
+        const done = m.type === 'worker_done'
+        edge = {
+          id: m.id,
+          from: done ? worker.id : worker.parent!,
+          to: done ? worker.parent! : worker.id,
+          kind: done ? 'reply' : 'dispatch',
+          mail: m.id
+        }
+        if (done) edges.push(edge)
+        else {
+          const link = edges.find((e) => e.id === worker.id)
+          if (link && !link.mail) link.mail = m.id
+          else edges.push(edge)
+        }
+      }
+      if (edge)
+        messages.push({
+          ...m,
+          from: edge.from,
+          to: edge.to,
+          subject: clean(m.subject, 512),
+          root: root.id,
+          dispatch: m.dispatch || '',
+          task: m.task || '',
+          run: m.run || ''
+        })
+    }
+    return { selected, nodes, edges, messages, line: root.id, gaps, receiptDir }
+  }
+
   async function graph(selected: string): Promise<Graph> {
-    const { items, bots, gaps } = await catalog()
+    const data = await catalog()
+    const { items, bots, gaps, history, workerRoots } = data
     const byId = new Map<string, Candidate & { source?: string }>(items.map((i) => [i.id, i]))
     const current = byId.get(selected)
     if (!current) throw Error('Unavailable')
+    if (current.kind === 'chat') return chatGraph(data, selected, workerRoots.get(selected) || current)
+    const { tables, requests, localMail } = history
+    const purposes = new Map(requests.map((r) => [r.id, r.purpose]))
+    const provenance = tables.has('message_dispatch_provenance')
+    const hasRuns = tables.has('runs')
+    const hasHandle = history.dispatches.some((d) => Object.hasOwn(d, 'assignee_handle'))
+    const dispatch = provenance
+      ? "coalesce(p.dispatch_id,m.payload->>'$.dispatchId')"
+      : "m.payload->>'$.dispatchId'"
+    const handle = (side: 'from' | 'to') => {
+      const field = 'm.' + side + '_handle'
+      const session = hasHandle
+        ? `CASE WHEN ${field}=d.assignee_handle THEN d.assignee_orca_session_id END,`
+        : ''
+      const coordinator = hasRuns ? (side === 'from' ? 'fr' : 'tr') + '.coordinator_orca_session_id,' : ''
+      return `coalesce(${session}${coordinator}${field},'')`
+    }
     const directory = new Map(bots.filter((b) => b.host === 'local').map((b) => [b.id, b]))
     const [mail, events, files] = await Promise.all([
       querySqlite<MailRow>(
         orch,
         `SELECT m.id, m.type, m.subject, coalesce(m.reply_to,'') reply, unixepoch(m.created_at)*1000 at,
-       coalesce(CASE WHEN m.from_handle=d.assignee_handle THEN d.assignee_orca_session_id END,
-          fr.coordinator_orca_session_id,m.from_handle) "from",
-       coalesce(CASE WHEN m.to_handle=d.assignee_handle THEN d.assignee_orca_session_id END,
-          tr.coordinator_orca_session_id,m.to_handle) "to",
-       m.run_id run,coalesce(p.dispatch_id,m.payload->>'$.dispatchId','') dispatch,
-       coalesce(p.task_id,m.payload->>'$.taskId','') task,coalesce(b.root_key,'') root,
-       b.from_bot_id sender,b.to_bot_id receiver,b.record->>'$.item' item
-       FROM messages m LEFT JOIN bot_requests b ON b.message_id=m.id
-       LEFT JOIN message_dispatch_provenance p ON p.message_id=m.id
-       LEFT JOIN dispatch_contexts d ON d.id=coalesce(p.dispatch_id,m.payload->>'$.dispatchId')
-       LEFT JOIN runs fr ON m.from_handle='run:'||fr.id
-       LEFT JOIN runs tr ON m.to_handle='run:'||tr.id
-       WHERE NOT EXISTS(SELECT 1 FROM peer_mail_messages pm WHERE pm.message_id=m.id)
+       ${handle('from')} "from",${handle('to')} "to",
+       m.run_id run,coalesce(${dispatch},'') dispatch,
+       coalesce(${provenance ? 'p.task_id,' : ''}m.payload->>'$.taskId','') task,
+       ${
+         tables.has('bot_requests')
+           ? `coalesce(b.root_key,'') root,b.from_bot_id sender,b.to_bot_id receiver,
+         b.record->>'$.item' item`
+           : "'' root,NULL sender,NULL receiver,NULL item"
+       }
+       FROM messages m
+       ${tables.has('bot_requests') ? 'LEFT JOIN bot_requests b ON b.message_id=m.id' : ''}
+       ${provenance ? 'LEFT JOIN message_dispatch_provenance p ON p.message_id=m.id' : ''}
+       ${hasHandle ? `LEFT JOIN dispatch_contexts d ON d.id=${dispatch}` : ''}
+       ${
+         hasRuns
+           ? `LEFT JOIN runs fr ON m.from_handle='run:'||fr.id
+         LEFT JOIN runs tr ON m.to_handle='run:'||tr.id`
+           : ''
+       }
+       WHERE ${localMail('m.id')}
        ORDER BY m.created_at,m.sequence`
       ).catch(() => {
         gaps.push('messages')
@@ -410,7 +880,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     const endpoint = (m: MailRow, from: boolean) => {
       const sid = from ? m.from : m.to
       const ctx = byId.get(m.dispatch)
-      if (ctx && (!m.task || ctx.task === m.task) && ctx.run === m.run) {
+      if (ctx?.uid && (!m.task || ctx.task === m.task) && ctx.run === m.run) {
         if (ctx.sid && ctx.sid === sid) return ctx.id
         if (ctx.parent && byId.get(ctx.parent)?.sid === sid) return ctx.parent
       }
@@ -529,7 +999,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       ids.add(from)
       ids.add(to)
       const { sender, receiver, item, ...meta } = m
-      messages.push({ ...meta, from, to, subject: clean(m.subject, 512) })
+      messages.push({ ...meta, from, to, root: m.root && hash20(m.root), subject: clean(m.subject, 512) })
       edges.push({
         id: m.id,
         from,
@@ -538,9 +1008,9 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         kind:
           m.reply || m.type === 'worker_done'
             ? 'reply'
-            : /返修|退修|返工|重做|修訂|rework|revision|reject/i.test(m.subject + ' ' + byId.get(to)?.title)
+            : rework(m.subject + ' ' + byId.get(to)?.title)
               ? 'rework'
-              : 'handoff'
+              : purposes.get(m.id) || (m.type === 'question' ? 'question' : 'handoff')
       })
     }
     // Worker dispatches have immutable task specs and may lack a mail body.
@@ -577,15 +1047,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       itemIds
     )
     const tasks = unique([...ids].map((id) => byId.get(id)!.task || ''))
-    if (tasks.length)
-      details.push(
-        ...(await querySqlite<Details>(
-          orch,
-          `SELECT id, spec request, deps input,result output
-     FROM tasks WHERE id IN (${placeholders(tasks)})`,
-          tasks
-        ))
-      )
+    details.push(...(await taskDetails(tasks)))
     const nodes = [...ids].map((id): NodeData => {
       const base = byId.get(id)!
       const detail = details.find((d) => d.id === (base.task || id))
@@ -604,6 +1066,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       if (!evidence.length) evidence.push({ source: 'unknown', ref: '—', result: 'unknown', rules: [] })
       return {
         ...base,
+        role: base.dispatch ? 'worker' : base.uid ? 'item' : 'peer',
         request: clean(detail?.request, 1600),
         input: clean(detail?.input, 750),
         output: clean(detail?.output || notes.at(-1)?.text, 750),
