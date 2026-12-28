@@ -107,13 +107,15 @@ Open a workflow from a local segment card (Alt+↓) or the header. Orca’s offi
 
 In **Bots & workflows**, numbered entries are items. **Chats** lists conversations with handoffs, questions or worker assignments. After 24 hours, unanswered requests without an explicit waiting flag leave the **Active** list but remain in the history.
 
-**Processing history** shows each recorded turn that updated the item, in time order. Multiple updates in one turn appear together. A **Shared** turn includes time spent on other items. Select a round to see its actions and status changes. For items with assignments or messages, switch between **Collaboration** and **Processing history**.
+**Execution flow** opens first. It shows who asked a question, handed off work or assigned a worker, in time order. Open **Prompt** or **Reply** to read a delivery. Compare prompts between repeated calls to the same Bot. **Steps** lists the receiving turn’s tools, scripts, inline code, Lint, tests and individual results. Select a repeated lookup or script on the right to locate its calls. Review the inputs and versions before automating a repeated operation.
+
+**Direct links only** hides calls connected solely by a common thread or a shared turn. **Collaboration** maps participants. The **Item log** keeps status changes and updates together by turn. Shared turns include time spent on other items. Missing records are marked explicitly. A CI lookup or a Bot report cannot establish that Lint passed.
 
 Select a node for details. **Summary** appears when the node has additional information. Select a link or its label to switch rounds by time and see the sender, recipient and outcome. The panel indicates when only a summary remains. Drag nodes to reposition them, select **Fit all** to see the whole graph or **Auto-layout** to reset positions.
 
 The local server starts on demand and listens only on `127.0.0.1`. The browser exchanges a single-use ticket for an `HttpOnly` cookie. After all browser canvases disconnect, the server shuts down after 15 minutes of inactivity.
 
-Read-only queries use item descriptions, comments, dispatches, commands and send receipts. Select **View message** or a message card to load the local message body with common credentials masked before display. Rule drafts for the current node or workflow root stay in local plugin storage and never change history or production runs. Keep sensitive information out of rule names.
+Read-only queries link local items, dispatches, request IDs and structured delivery metadata. Opening a message loads only the authorized Bot message or its delivered text, with common credentials masked. Missing originals are labelled as summary only or unavailable. Steps omit command arguments and terminal output. Rule drafts for the current node or workflow root stay in local plugin storage and never change history or production runs. Keep sensitive information out of rule names.
 
 Optional receipts go in `bot-attendance-receipts` under the Orca data directory. Use one object per JSON file or JSONL line. Provide `node` (item UID or dispatch ID) and `script`. Optional fields include `revision`, `args` (string[]), `exit` (integer), `result`, `rules` ([{name, result}]). `result` ∈ `passed | failed | unknown | notRun`.
 

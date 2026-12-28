@@ -4,6 +4,7 @@ import { stat } from 'node:fs/promises'
 import { profileStateFile, querySqlite as readSqlite } from './source.ts'
 import { orcaDataDir } from './entry.ts'
 import { clean, commandEvidence, letter, receipts, reported } from './workflow-evidence.ts'
+import { attachExecution, type TurnBinding } from './workflow-trace.ts'
 import {
   associate,
   buildWorkflowCatalog,
@@ -67,6 +68,7 @@ export async function focusedChat(
 
 type TurnRow = {
   sid: string
+  input?: string
   epoch?: string
   ordinal?: number
   state?: string
@@ -77,11 +79,12 @@ type TurnRow = {
   at: number
   end: number
   code: number | null
-  output: string
 }
 type Journal = {
   periods: Period[]
   history: ItemTurn[]
+  bindings: TurnBinding[]
+  foreignTurns: Set<string>
   received: Map<string, string>
   sent: Map<string, string>
   commands: Map<string, Evidence[]>
@@ -129,14 +132,23 @@ function itemTurn(turn: TurnRow, notes: ItemNote[], shared: boolean): ItemTurn {
 }
 // Join by the session, journal epoch and turn ID. Only project the selected
 // item's structured actions, never the text of a conversation or a note.
-export function indexTurns(rows: TurnRow[], items: Candidate[], selected?: string): Journal {
+export function indexTurns(
+  rows: TurnRow[],
+  items: Candidate[],
+  selected?: string,
+  requests: Pick<RequestRow, 'id' | 'sender' | 'root' | 'item'>[] = []
+): Journal {
   const periods: Period[] = [],
     history: ItemTurn[] = [],
+    bindings: TurnBinding[] = [],
     received = new Map<string, string>(),
     sent = new Map<string, string>(),
     commands = new Map<string, Evidence[]>()
   const turns = new Map<string, TurnRow[]>()
   const known = new Map(items.map((i) => [i.id, i]))
+  const foreignTurns = new Set<string>()
+  const outgoing = new Map<string, typeof requests>()
+  for (const r of requests) if (r.root) append(outgoing, sessionId(r.root), r)
   for (const r of rows) {
     const key = JSON.stringify([r.sid, r.epoch, r.turn])
     if (!r.turn) continue
@@ -155,9 +167,20 @@ export function indexTurns(rows: TurnRow[], items: Candidate[], selected?: strin
       .sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0))
       .flatMap((r): ItemNote[] => JSON.parse(r.value || '[]'))
     const ids = unique(notes.map((note) => note.uid))
+    if (selected && ids.length && !ids.includes(selected))
+      foreignTurns.add(JSON.stringify([turn.sid, String(turn.epoch ?? ''), turn.turn]))
     // A turn can update several items. Its time and per-item actions are
     // attributable to each, but its mail and commands are not.
-    if (selected && known.get(selected)?.sid === turn.sid && ids.includes(selected))
+    if (selected && known.get(selected)?.sid === turn.sid && ids.includes(selected)) {
+      bindings.push({
+        sid: turn.sid,
+        epoch: turn.epoch ?? '',
+        tid: turn.turn,
+        input: turn.input || '',
+        at: turn.at || 0,
+        end: turn.end || 0,
+        shared: ids.length > 1
+      })
       history.push(
         itemTurn(
           turn,
@@ -165,16 +188,20 @@ export function indexTurns(rows: TurnRow[], items: Candidate[], selected?: strin
           ids.length > 1
         )
       )
+    }
     const id = ids.length === 1 ? ids[0] : undefined
     if (!id || known.get(id)?.sid !== turn.sid) continue
     periods.push({ id, turn: turn.id, start: turn.at, end: turn.end || 0 })
+    const sender = known.get(id)!.bot.replace(/^local\//, '')
+    for (const input of unique([turn.input || '', turn.id])) {
+      for (const r of outgoing.get(turn.sid + ':' + input) || [])
+        if (r.sender === sender && (!r.item || r.item === id)) link(sent, r.id, id)
+    }
     for (const r of group) {
       if (r.kind === 'turn') {
         for (const m of JSON.parse(r.value || '[]')) if (m?.messageId) link(received, m.messageId, id)
       }
       if (r.kind !== 'tool-call' || !r.value) continue
-      if (/\borca(?:\.exe)?\s+orchestration\s+(send|reply|ask)\b/i.test(r.value))
-        for (const m of (r.output || '').matchAll(/(?:^|\n)messageId=(msg_[\w-]+)/g)) link(sent, m[1], id)
       const e = commandEvidence(r.value, r.code, 'journal_items · ' + r.at)
       if (e) {
         if (!commands.has(id)) commands.set(id, [])
@@ -183,7 +210,8 @@ export function indexTurns(rows: TurnRow[], items: Candidate[], selected?: strin
     }
   }
   history.sort((a, b) => a.start - b.start || a.end - b.end)
-  return { periods, history, received, sent, commands }
+  bindings.sort((a, b) => a.at - b.at || a.end - b.end)
+  return { periods, history, bindings, foreignTurns, received, sent, commands }
 }
 type MailRow = Mail & { item: string; sender: string; receiver: string }
 type Details = { id: string; request: string; input: string; output: string }
@@ -207,6 +235,7 @@ type DispatchRow = {
 }
 type RequestRow = {
   id: string
+  depth?: number
   root: string
   sender: string
   receiver: string
@@ -384,7 +413,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
           orch,
           `
       SELECT b.message_id id,b.root_key root,b.from_bot_id sender,b.to_bot_id receiver,
-        b.purpose,b.awaiting,unixepoch(b.created_at)*1000 at,b.record->>'$.item' item,
+        b.purpose,b.awaiting,b.depth,unixepoch(b.created_at)*1000 at,b.record->>'$.item' item,
         b.record->>'$.request' req,b.record->>'$.group.sourceSessionId' srcSid,
         b.record->>'$.group.targetSessionId' dstSid,b.record->>'$.fromBotName' fromName,
         b.record->>'$.toBotName' toName,${hasMail ? 'm.subject' : 'NULL'} subject,
@@ -597,7 +626,8 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     items: Candidate[],
     tools: boolean,
     gaps: string[],
-    selected?: string
+    selected?: string,
+    requests: RequestRow[] = []
   ) {
     if (!sids.length) return indexTurns([], [])
     const list = placeholders(sids)
@@ -605,15 +635,15 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       agent,
       `
      SELECT j.session_id sid, j.item_id turn, j.kind, j.epoch||'/'||j.ordinal id,
-        j.epoch, j.ordinal, j.payload_json->>'$.body.state' state,
+        j.epoch, j.ordinal, j.payload_json->>'$.body.state' state, j.payload_json->>'$.body.userItemId' input,
         (SELECT json_group_array(json_object('messageId',inbox.value->>'$.messageId'))
           FROM json_each(u.payload_json,'$.body.from.orchestration.messages') inbox) value,
         coalesce(j.payload_json->>'$.body.startedAt',j.payload_json->>'$.observedAt') at,
-        j.payload_json->>'$.body.completedAt' end,null code,null output
+        j.payload_json->>'$.body.completedAt' end,null code
      FROM journal_items j LEFT JOIN journal_items u ON j.session_id=u.session_id AND j.epoch=u.epoch
         AND u.item_id=j.payload_json->>'$.body.userItemId' AND u.hidden=0
      WHERE j.session_id IN (${list}) AND j.kind='turn' AND j.hidden=0
-     UNION ALL SELECT session_id,turn_item_id,kind,item_id,epoch,ordinal,NULL,
+     UNION ALL SELECT session_id,turn_item_id,kind,item_id,epoch,ordinal,NULL,NULL,
         CASE WHEN kind='bot-item-note' THEN
           (SELECT json_group_array(json_object('uid',note.value->>'$.uid',
             'event',CASE WHEN note.value->>'$.event'='linked' AND EXISTS(
@@ -621,15 +651,14 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
             ) THEN 'automation' ELSE note.value->>'$.event' END,
             'to',note.value->>'$.to')) FROM json_each(payload_json,'$.body.entries') note)
           ELSE substr(payload_json->>'$.body.input.command',1,4096) END,
-        payload_json->>'$.observedAt',null,payload_json->>'$.body.exitCode',
-        substr(payload_json->>'$.body.output.head',1,1024)
+        payload_json->>'$.observedAt',null,payload_json->>'$.body.exitCode'
      FROM journal_items WHERE session_id IN (${list}) AND hidden=0 AND kind IN ('bot-item-note'${tools ? ",'tool-call'" : ''})`,
       [...sids, ...sids]
     ).catch(() => {
       gaps.push('journal_items')
       return []
     })
-    return indexTurns(rows, items, selected)
+    return indexTurns(rows, items, selected, requests)
   }
   // Keep just one short-lived catalog and journal across adjacent label batches.
   // New turns invalidate their journal without forcing another directory scan.
@@ -887,7 +916,32 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     const byId = new Map<string, Candidate & { source?: string }>(items.map((i) => [i.id, i]))
     const current = byId.get(selected)
     if (!current) throw Error('Unavailable')
-    if (current.kind === 'chat') return chatGraph(data, selected, workerRoots.get(selected) || current)
+    const withTrace = async (g: Graph, root: Candidate, journal?: Journal) => {
+      try {
+        return await attachExecution(g, {
+          query: querySqlite,
+          agent,
+          bot,
+          orch,
+          bots,
+          requests: history.requests,
+          bindings: journal?.bindings || [],
+          foreignTurns: journal?.foreignTurns,
+          workers: items.filter((i) => i.dispatch),
+          workerMail: new Map(history.dispatches.map((d) => [d.id, d.for_message_id])),
+          message,
+          root
+        })
+      } catch {
+        g.gaps.push('execution')
+        g.trace = { entries: [], gaps: true, reported: 0 }
+        return g
+      }
+    }
+    if (current.kind === 'chat') {
+      const root = workerRoots.get(selected) || current
+      return withTrace(await chatGraph(data, selected, root), root)
+    }
     const { tables, requests, localMail } = history
     const purposes = new Map(requests.map((r) => [r.id, r.purpose]))
     const provenance = tables.has('message_dispatch_provenance')
@@ -960,7 +1014,8 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       items,
       true,
       gaps,
-      current.role === 'item' ? selected : undefined
+      current.role === 'item' ? selected : undefined,
+      requests
     )
     const raw = mail.filter(
       (m) => (!m.sender || directory.has(m.sender)) && (!m.receiver || directory.has(m.receiver))
@@ -1013,8 +1068,9 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       (s) => s !== current.sid && items.some((i) => i.sid === s)
     )
     // Load selected and nearby turns only. Larger histories stay navigable by
-    // their recorded endpoints, without reading every tool output on the machine.
-    if (other.length) journals.push(await journal(other, items, other.length <= 24, gaps))
+    // their recorded endpoints, without scanning every session on the machine.
+    if (other.length)
+      journals.push(await journal(other, items, other.length <= 24, gaps, undefined, requests))
     if (other.length > 24) gaps.push('journal_items · tool-call / ' + current.owner)
     const endpoints = new Map<string, [string, string]>()
     for (const m of pool) endpoints.set(m.id, [endpoint(m, true), endpoint(m, false)])
@@ -1189,7 +1245,11 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       ancestors.add(next)
       line = next
     }
-    return { selected, nodes, edges, messages, line, gaps, receiptDir, turns: main.history }
+    return withTrace(
+      { selected, nodes, edges, messages, line, gaps, receiptDir, turns: main.history },
+      current,
+      main
+    )
   }
   return { focus, match, graph, message, list }
 }

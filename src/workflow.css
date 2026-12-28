@@ -1363,3 +1363,333 @@ mark.current {
     display: none;
   }
 }
+
+/* Execution flow. Only the relationship and history views use a zoomed world. */
+#viewport.show-flow {
+  display: flex;
+  flex-direction: column;
+  touch-action: auto;
+  cursor: auto;
+}
+.show-flow #world,
+.show-flow #tools {
+  display: none;
+}
+.show-flow #legend {
+  position: static;
+  flex: none;
+  max-width: none;
+  padding: 10px 16px;
+  background: var(--sheet);
+  border-bottom: 1px solid var(--line);
+}
+.view-switch {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.show-flow .view-switch {
+  border: none;
+  padding: 0;
+}
+.show-flow #legend small {
+  margin-left: auto;
+  background: transparent;
+}
+#flow {
+  flex: 1;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  padding: 18px clamp(12px, 4cqw, 52px) 42px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.flow-wrap {
+  max-width: 890px;
+  margin: auto;
+}
+.flow-wrap button,
+.view-switch button {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.flow-head,
+.flow-head > div,
+.flow-filters,
+.flow-actions,
+.flow-bar,
+.flow-route,
+.flow-chips,
+.flow-marker,
+.flow-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.flow-head {
+  justify-content: space-between;
+  gap: 10px;
+}
+.flow-head strong {
+  font-size: 17px;
+}
+.flow-head small {
+  margin-left: 6px;
+}
+.flow-filters {
+  gap: 5px;
+  margin: 12px 0 16px;
+}
+.flow-head button,
+.flow-filters button,
+.flow-actions button {
+  padding: 5px 10px;
+  font-size: 12px;
+}
+.flow-filters button:not([aria-pressed='true']) {
+  background: var(--widget);
+  color: var(--muted);
+}
+.flow-track,
+.flow-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.flow-track {
+  padding-left: 25px;
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.flow-track:not(:empty)::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 18px;
+  bottom: 14px;
+  width: 1px;
+  background: color-mix(in srgb, var(--blue) 44%, var(--line));
+}
+.flow-track li {
+  position: relative;
+}
+.flow-item::before,
+.flow-marker::before,
+.flow-day::before {
+  content: '';
+  position: absolute;
+  top: 16px;
+  left: -25px;
+  width: 8px;
+  height: 8px;
+  border: 1.5px solid var(--blue);
+  background: var(--widget);
+  border-radius: 50%;
+  box-shadow: 0 0 0 3px var(--bg);
+}
+.flow-day::before,
+.flow-marker::before {
+  width: 5px;
+  height: 5px;
+  left: -23px;
+  top: 50%;
+  transform: translateY(-50%);
+  background: var(--muted);
+  border-color: var(--muted);
+}
+.flow-marker,
+.flow-day {
+  gap: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.flow-marker time,
+.flow-marker span,
+.flow-day span {
+  background: var(--bg);
+  padding: 1px 3px;
+  border-radius: 3px;
+}
+.flow-item {
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  box-shadow: 0 3px 8px var(--shadow);
+}
+.flow-item:is(:hover, :focus-within) {
+  border-color: color-mix(in srgb, var(--blue) 55%, var(--line));
+}
+.flow-item[aria-current='true'] {
+  border-color: var(--blue);
+}
+.flow-item[aria-current='true']::before {
+  background: var(--blue);
+}
+.flow-bar {
+  font-size: 12px;
+  color: var(--muted);
+  background: var(--widget);
+  border-radius: 10px 10px 0 0;
+  padding: 8px 15px;
+  gap: 5px 10px;
+}
+.flow-time:not(:empty) {
+  margin-right: auto;
+}
+.flow-open {
+  display: grid;
+  gap: 8px;
+  width: 100%;
+  text-align: start;
+  border: none;
+  padding: 10px 15px;
+  background: transparent;
+}
+.flow-open:hover .flow-route strong {
+  color: var(--blue);
+}
+.flow-route {
+  gap: 8px;
+  font-size: 15px;
+  line-height: 1.45;
+}
+.flow-subject {
+  color: var(--fg);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.flow-line .pill,
+.flow-item .pill {
+  max-width: 100%;
+  white-space: normal;
+}
+.flow-chips .pill {
+  background: var(--widget);
+}
+.flow-actions {
+  gap: 7px;
+}
+.flow-item .flow-actions {
+  padding: 0 15px 12px;
+}
+.flow-actions .flow-more {
+  margin-left: auto;
+  color: var(--blue);
+  border-color: transparent;
+}
+.flow-review {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.flow-advice {
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.flow-advice h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.flow-advice p {
+  color: var(--muted);
+  margin: 6px 0 0;
+  font-size: 12px;
+}
+.flow-stat {
+  display: flex;
+  width: 100%;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 4px;
+  text-align: left;
+  background: var(--widget);
+  border-radius: 6px;
+}
+.flow-stat > span:last-child {
+  margin-left: auto;
+  flex: none;
+  color: var(--blue);
+}
+.flow-stat > span:first-child,
+.flow-line strong {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+}
+.op-label {
+  font: 12px/1.5 var(--orca-font-family, system-ui, 'Microsoft YaHei', sans-serif);
+  color: var(--muted);
+  margin-right: 5px;
+}
+.flow-stat small {
+  display: block;
+  font-family: var(--orca-font-family, system-ui, 'Microsoft YaHei', sans-serif);
+  margin-top: 2px;
+}
+main:has(.flow-review):has(#drawer:not([hidden])) .flow-analysis-toggle {
+  display: none;
+}
+.flow-steps {
+  font-variant-numeric: tabular-nums;
+}
+.flow-steps li {
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.flow-line {
+  gap: 6px;
+  font-size: 12px;
+}
+.flow-line + .flow-line {
+  margin-top: 5px;
+}
+.flow-line time,
+.flow-seq {
+  color: var(--muted);
+}
+.flow-line > :last-child:not(:first-child) {
+  margin-left: auto;
+}
+.flow-detail .flow-actions {
+  margin-top: 12px;
+}
+@container (width < 520px) {
+  .show-flow #legend {
+    padding: 6px 8px;
+  }
+  .view-switch button {
+    padding: 4px 6px;
+  }
+  #flow {
+    padding: 12px 9px 28px;
+  }
+  .flow-head strong {
+    font-size: 15px;
+  }
+  .flow-head small {
+    margin-left: 0;
+  }
+  .flow-track {
+    padding-left: 0;
+  }
+  .flow-track::before,
+  .flow-track li::before {
+    display: none;
+  }
+  .flow-bar,
+  .flow-open,
+  .flow-item .flow-actions {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .flow-head button,
+  .flow-actions button,
+  .flow-filters button {
+    padding: 5px 7px;
+  }
+}

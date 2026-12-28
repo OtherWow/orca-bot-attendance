@@ -19,6 +19,7 @@ import {
   type Letter,
   type Version
 } from './workflow-model.ts'
+import { traceReaders } from './workflow-trace.ts'
 
 type DraftRequest = { scope: 'task' | 'line'; id: string; checks?: Check[]; base?: number }
 type Appearance = { theme?: 'light' | 'dark'; locale?: string }
@@ -64,6 +65,7 @@ export function workflowHandlers(
   let allowed = new Set<string>(),
     scopes = new Set<string>()
   let graphSeq = 0
+  let prompts: ReturnType<typeof traceReaders>
   let catalogIds = new Set<string>()
   let catalogSeq = 0
   const loadCatalog = async () => {
@@ -97,6 +99,7 @@ export function workflowHandlers(
     target = { ...publicMatch(result), epoch, seq: ticket }
     graphSeq++
     allowed.clear()
+    prompts = undefined
     scopes.clear()
     return { epoch, seq: ticket }
   }
@@ -153,8 +156,11 @@ export function workflowHandlers(
     if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id))
       throw Error('scope')
     const ticket = ++graphSeq
+    allowed.clear()
+    prompts = undefined
     const graph = await data.graph(id)
     if (ticket === graphSeq) {
+      prompts = traceReaders(graph)
       allowed = new Set(graph.messages.map((m) => m.id))
       scopes = new Set(graph.nodes.filter((n) => n.uid).map((n) => n.id))
     }
@@ -166,7 +172,16 @@ export function workflowHandlers(
       'base64'
     )
   }
-  const message = ({ id }: { id: string }) => (allowed.has(id) ? data.message(id) : letter())
+  const message = async ({ id }: { id: string }) => {
+    const ticket = graphSeq
+    const read = prompts?.get(id)
+    const result = read
+      ? await read().catch(() => letter())
+      : allowed.has(id)
+        ? await data.message(id)
+        : letter()
+    return ticket === graphSeq ? result : letter()
+  }
   const write = (input: DraftRequest) => {
     const pending = writes.then(() => draft(input))
     writes = pending.then(
@@ -211,6 +226,9 @@ export function workflowHandlers(
     orca.panels.handle('attendance.workflowDraft', write)
   ]
   return () => {
+    graphSeq++
+    allowed.clear()
+    prompts = undefined
     server.dispose()
     handlers.forEach((h) => h.dispose())
   }

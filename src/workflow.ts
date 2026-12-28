@@ -1,4 +1,5 @@
 import { createI18n, type Key } from './i18n.ts'
+import { executionView, initialFlow } from './workflow-flow.ts'
 import {
   isWorkflowActive,
   workflowKind,
@@ -25,6 +26,7 @@ import {
 
 const $ = (id: string) => document.getElementById(id)!
 const view = $('viewport'),
+  flow = $('flow'),
   world = $('world'),
   inspector = $('inspector'),
   reader = $('reader')
@@ -181,12 +183,16 @@ let current = '',
 let turnPageSize = 9,
   stackedTurns = false,
   historyMode = false,
+  flowMode = false,
+  flowItem = false,
+  selection = initialFlow(),
   selectedTurn = -1,
   turnPage = 0
 const node = (id = current) => graph!.nodes.find((n) => n.id === id)!
 const mail = (id: string) => graph!.messages.find((m) => m.id === id)!
 const edge = () => graph!.edges.find((e) => e.id === selectedEdge)
 const related = (id: string) => graph!.messages.filter((m) => m.to === id || m.from === id)
+const flowView = () => executionView(graph!, ui, selection, { esc, btn, pill, stamp, state })
 
 const catalogList = $('catalogList')
 const catalogSearch = $('catalogSearch') as HTMLInputElement
@@ -382,6 +388,11 @@ document.addEventListener('pointerdown', (event) => {
 
 function reset() {
   closeReader()
+  flow.hidden = true
+  flowMode = flowItem = false
+  view.classList.remove('show-flow')
+  flow.replaceChildren()
+  selection = initialFlow()
   turnLinks = []
   choosing = false
   showFilters(false)
@@ -432,7 +443,8 @@ async function load(id: string) {
       layoutId = id
     }
     current = id
-    historyMode = Boolean(g.turns?.length && g.nodes.length === 1)
+    flowMode = !!g.trace
+    historyMode = !flowMode && Boolean(g.turns?.length && g.nodes.length === 1)
     selectedTurn = -1
     turnPage = Math.max(0, (g.turns?.length || 0) - turnPageSize)
     botExpansion.set(node(g.selected).bot, true)
@@ -563,7 +575,7 @@ function toolbar() {
     tool('fit', 'wfFit', 'M3 7V3h4m6 0h4v4M3 13v4h4m6 0h4v-4M7 8h6v4H7z') +
     tool('locate', 'wfMiddle', 'M10 1v4m0 10v4M1 10h4m10 0h4M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0M9 10h2') +
     tool('relayout', 'wfLayout', 'M2 8h5v4H2zM13 3h5v4h-5zM13 13h5v4h-5zM7 10h3m3-5h-3v10h3')
-  $('filterToggle').hidden = historyMode
+  $('filterToggle').hidden = historyMode || flowMode
   renderLegend()
   $('line').title = t('wfFilterDescendants')
 }
@@ -617,6 +629,11 @@ function center(limit = 1) {
   paint()
 }
 function fit(initial = false) {
+  if (flowMode) {
+    fittedWidth = view.clientWidth
+    fittedHeight = view.clientHeight
+    return
+  }
   if (resizeTurns()) draw()
   const area = canvasArea()
   zoom = Math.max(0.015, Math.min(1, (area.width - 16) / width, area.height / height))
@@ -637,7 +654,7 @@ let drag: { x: number; y: number } | undefined,
 view.addEventListener(
   'wheel',
   (e) => {
-    if (!graph) return
+    if (!graph || flowMode) return
     if ((e.target as Element).closest('.node-preview, #tools')) return
     e.preventDefault()
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
@@ -660,7 +677,11 @@ window.addEventListener('keydown', (e) => {
     setCatalogOpen(false)
     $('catalogToggle').focus()
   }
-  if (e.code === 'Space' && !(e.target as Element).closest('input,button,select,[role=button]')) {
+  if (
+    !flowMode &&
+    e.code === 'Space' &&
+    !(e.target as Element).closest('input,button,select,[role=button]')
+  ) {
     space = true
     e.preventDefault()
   }
@@ -686,6 +707,7 @@ view.onpointerdown = (e) => {
   suppressClick = false
   if (
     !graph ||
+    flowMode ||
     !e.isPrimary ||
     e.button !== 0 ||
     el.closest('button,select,#tools,.edge,.cable,.cable-hit,.node-preview')
@@ -896,8 +918,11 @@ const roundNumber = (number: number) => ui.t('wfRoundNumber', { number })
 const roundRoute = (e: Edge) => owner(node(e.from)) + ' → ' + owner(node(e.to))
 function edgePill(group: Edge[], e: Edge) {
   const active = e.id === selectedEdge
+  const paired = graph!.trace?.entries.some((x) => x.edge === e.id && x.returnEdge)
   const label =
-    t(edgeLabels[e.kind]) + (group.length > 1 ? ' · ' + (group.indexOf(e) + 1) + '/' + group.length : '')
+    t(edgeLabels[e.kind]) +
+    (paired ? ' ↔ ' + t('wfReply') : '') +
+    (group.length > 1 ? ' · ' + (group.indexOf(e) + 1) + '/' + group.length : '')
   const hint = ui.t('wfOpenRound', { route: roundRoute(e) })
   return `<div class="edge ${active ? 'is-selected' : ''}">
     ${btn(
@@ -1037,10 +1062,16 @@ function resizeTurns() {
 function renderLegend() {
   const g = graph!
   const total = g.turns?.length || 0
+  const switcher = (name: string, label: string, on: boolean) => btn(name, label, `aria-pressed="${on}"`)
   const modes =
-    total && g.nodes.length > 1
-      ? `<div class="view-switch">${btn('relations', t('wfRelations'), `aria-pressed="${!historyMode}"`)}
-        ${btn('history', turnCount(), `aria-pressed="${historyMode}"`)}</div>`
+    g.trace || (total && g.nodes.length > 1)
+      ? '<div class="view-switch">' +
+        (g.trace ? switcher('flow', t('wfFlow'), flowMode) : '') +
+        (g.nodes.length > 1 ? switcher('relations', t('wfRelations'), !historyMode && !flowMode) : '') +
+        (total
+          ? switcher('history', g.trace ? ui.t('wfItemLog', { count: total }) : turnCount(), historyMode)
+          : '') +
+        '</div>'
       : ''
   const end = pageEnd(total)
   const paging =
@@ -1051,7 +1082,12 @@ function renderLegend() {
         ${btn('later', '›', `aria-label="${t('wfLaterTurns')}" title="${t('wfLaterTurns')}" ${disabled(end === total)}`)}
       </div>`
       : ''
-  $('legend').innerHTML = modes + paging + '<small>' + t(historyMode ? 'wfTurnHint' : 'wfMove') + '</small>'
+  $('legend').innerHTML =
+    modes +
+    paging +
+    '<small>' +
+    t(flowMode ? 'wfCallsHint' : historyMode ? 'wfTurnHint' : 'wfMove') +
+    '</small>'
 }
 
 type TurnLink = { key: string; path: SVGPathElement; hit: SVGPathElement; end: Point }
@@ -1185,6 +1221,16 @@ function draw() {
   if (!graph) return
   positions.clear()
   cables = []
+  view.classList.toggle('show-flow', flowMode)
+  flow.hidden = !flowMode
+  if (flowMode) {
+    world.replaceChildren()
+    turnLinks = []
+    view.style.removeProperty('--cell')
+    view.style.removeProperty('background-position')
+    flow.innerHTML = flowView().canvas()
+    return
+  }
   if (historyMode) return drawTurns(graph.turns!)
   const nodes = subset(graph),
     ids = new Set(nodes.map((n) => n.id))
@@ -1203,7 +1249,10 @@ function draw() {
     return
   }
   const noResults = world.querySelector('.no-nodes')
-  const edges = graph.edges.filter((e) => ids.has(e.from) && ids.has(e.to))
+  // A verified reply belongs on the same connection as its request. Each
+  // round remains individually selectable in the inspector.
+  const paired = new Set(graph.trace?.entries.filter((e) => e.edge && e.returnEdge).map((e) => e.returnEdge))
+  const edges = graph.edges.filter((e) => ids.has(e.from) && ids.has(e.to) && !paired.has(e.id))
   if (noResults || !ids.has(current) || (selectedEdge && !edges.some((e) => e.id === selectedEdge))) {
     if (!ids.has(current)) current = nodes[0].id
     selectedEdge = ''
@@ -1299,12 +1348,13 @@ function draw() {
       output: socketOffset(output)
     }
   })
+  const columnGap = Math.max(142, ...cables.map((c) => c.labelWidth + 40))
   for (const [d, list] of layers) {
     let y = -list.reduce((h, n) => h + boxes.get(n.id)!.height + 48, -48) / 2
     for (const n of list) {
       const box = boxes.get(n.id)!,
         offset = manualOffsets.get(n.id)
-      place(n.id, { ...box, x: d * (box.width + 142) + (offset?.dx || 0), y: y + (offset?.dy || 0) })
+      place(n.id, { ...box, x: d * (box.width + columnGap) + (offset?.dx || 0), y: y + (offset?.dy || 0) })
       y += box.height + 48
     }
   }
@@ -1337,6 +1387,9 @@ function roundDetails(e: Edge) {
   const summary = roundSummary(e)
   const time = roundTime(e)
   const original = linkedMail(e)
+  const traceIndex =
+    graph!.trace?.entries.findIndex((entry) => entry.edge === e.id || entry.returnEdge === e.id) ?? -1
+  const entry = graph!.trace?.entries[traceIndex]
   const different = original?.subject && original.subject !== summary && !summary.startsWith(original.subject)
   const multi = group.length > 1
   const options = multi
@@ -1376,9 +1429,14 @@ function roundDetails(e: Edge) {
       ${different ? '<strong>' + esc(original.subject) + '</strong>' : ''}
       ${summary ? p(summary) : ''}
       ${
-        original
-          ? btn('prompt:' + original.id, t('wfPrompt'), 'class="accent"')
-          : '<small>' + t(summary ? 'wfNoOriginal' : 'wfNoMessage') + '</small>'
+        entry && (entry.prompt || entry.reply)
+          ? '<div class="flow-actions">' +
+            flowView().prompts(entry, traceIndex) +
+            btn('showStep:' + traceIndex, t('wfCallDetail') + ' ›') +
+            '</div>'
+          : original
+            ? btn('prompt:' + original.id, t('wfPrompt'), 'class="accent"')
+            : '<small>' + t(summary ? 'wfNoOriginal' : 'wfNoMessage') + '</small>'
       }
     </section>${rows}
     <div class="endpoints">${[...new Set([e.from, e.to])]
@@ -1416,6 +1474,18 @@ function details(n: NodeData) {
         ]
       : [['wfWhen', windowText(n)]]
   const meta = ids.some(([, v]) => v) || n.source
+  const traceLinks = new Set(graph!.edges.filter((e) => e.from === n.id || e.to === n.id).map((e) => e.id))
+  const calls = graph!.trace?.entries
+    .flatMap((e, i) =>
+      e.edge && traceLinks.has(e.edge)
+        ? [
+            `<button class="message" data-action="showStep:${i}"><small>${stamp(e.at)}</small>
+      <strong>${esc(e.from || t('wfWorker'))} → ${esc(e.to || t('wfWorker'))}</strong>
+      <span class="cut">${esc(e.subject || t('wfCallDetail'))} ›</span></button>`
+          ]
+        : []
+    )
+    .join('')
   return (
     '<div class="node-info">' +
     dl([['wfOwner', name], ...times]) +
@@ -1430,6 +1500,7 @@ function details(n: NodeData) {
     (upstream && downstream ? btn('delta:' + downstream.id, t('wfDelta'), 'class="compare"') : '') +
     (n.input && !['[]', '{}'].includes(n.input.trim()) ? section('wfInput', p(n.input)) : '') +
     (n.output && n.output !== request ? section('wfOutput', p(n.output)) : '') +
+    (calls ? section('wfFlow', calls) : '') +
     (received.length ? section('wfReceived', messages(received)) : '') +
     (sent.length ? section('wfSent', messages(sent)) : '') +
     (meta
@@ -1493,6 +1564,17 @@ function inspect() {
   const n = node()
   const selected = edge()
   const close = btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
+  if (flowMode && !flowItem) {
+    const entry = graph.trace!.entries[selection.index]
+    const display = flowView()
+    $('tabs').innerHTML =
+      (entry
+        ? btn('analysis', '‹ ' + t('wfAnalysisBack')) + '<strong>' + t('wfCallDetail') + '</strong>'
+        : '<strong>' + t('wfAnalysis') + '</strong>') + close
+    inspector.innerHTML = entry ? display.detail(entry, selection.index) : display.overview()
+    inspector.scrollTop = 0
+    return
+  }
   if (selectedTurn >= 0 && historyMode) return inspectTurn(graph.turns!, close)
   if (selected && tab === 'detail') {
     $('tabs').innerHTML = '<strong>' + t('wfConversation') + '</strong>' + close
@@ -1505,7 +1587,9 @@ function inspect() {
   if (n.uid || n.evidence.some((entry) => entry.source !== 'unknown')) tabs.push(['code', 'wfCode'])
   if (n.uid) tabs.push(['draft', 'wfDraft'])
   $('tabs').innerHTML =
-    tabs.map(([name, label]) => btn(name, t(label), 'aria-pressed="' + (tab === name) + '"')).join('') + close
+    (flowMode ? btn('analysis', '‹ ' + t('wfAnalysisBack')) : '') +
+    tabs.map(([name, label]) => btn(name, t(label), 'aria-pressed="' + (tab === name) + '"')).join('') +
+    close
   inspector.innerHTML =
     '<div class="row">' +
     state(n) +
@@ -1718,6 +1802,101 @@ const stateKeys = {
   summary: 'wfSummary',
   unavailable: 'wfMissing'
 } as const
+const origins = {
+  delivery: 'wfDeliveredCopy',
+  mail: 'wfMailCopy',
+  task: 'wfTaskCopy',
+  request: 'wfSummaryCopy'
+} as const
+function readerTools(result: Letter, title: Key) {
+  return (
+    '<nav><strong>' +
+    t(title) +
+    '</strong>' +
+    pill(t(stateKeys[result.state]), result.state === 'complete' ? 'green' : 'amber') +
+    pill(ui.t('wfMasked', { count: result.redacted }), result.redacted ? 'amber' : 'dim') +
+    btn('wide', t(reader.classList.contains('wide') ? 'wfNarrow' : 'wfWide'), 'class="push"') +
+    btn('close', '×', 'aria-label="' + t('wfClose') + '"') +
+    '</nav>'
+  )
+}
+function readerSearch(result: Letter) {
+  return (
+    '<nav><input id="search" placeholder="' +
+    t('wfSearch') +
+    '"><output id="count">0 / 0</output>' +
+    btn('up', '↑') +
+    btn('down', '↓') +
+    btn('copy', t('wfCopy'), disabled(!result.body)) +
+    '</nav>'
+  )
+}
+async function readTrace(index: number, side: 'prompt' | 'reply') {
+  const entries = graph?.trace?.entries
+  const e = entries?.[index]
+  const id = e?.[side]
+  if (!e || !id || !entries) return
+  const ticket = ++readerTicket
+  active = undefined
+  letter = undefined
+  reader.hidden = false
+  reader.innerHTML =
+    '<nav>' + t('wfLoading') + btn('close', '×', 'class="push" aria-label="' + t('wfClose') + '"') + '</nav>'
+  const result = await orca.plugin.request('attendance.workflowMessage', { id }).catch(() => ({
+    state: 'unavailable' as const,
+    body: '',
+    attachments: [],
+    redacted: 0,
+    origin: undefined
+  }))
+  if (ticket !== readerTicket) return
+  letter = result
+  const prompt = side === 'prompt'
+  const title = prompt && e.kind !== 'reply' ? 'wfCallPrompt' : 'wfReply'
+  const prior =
+    prompt && e.route && e.at
+      ? entries
+          .slice(0, index)
+          .reduce(
+            (previous, p, i) =>
+              p.route === e.route &&
+              p.kind === e.kind &&
+              p.prompt &&
+              p.at > 0 &&
+              p.at < e.at &&
+              (!selection.direct || !p.association || p.association === 'direct')
+                ? i
+                : previous,
+            -1
+          )
+      : -1
+  const titleRoute = flowView().route(e, !prompt)
+  const nav =
+    (e.prompt
+      ? btn(
+          'letter:' + index + ':prompt',
+          t(e.kind === 'reply' ? 'wfReply' : 'wfCallPrompt'),
+          `aria-pressed="${prompt}"`
+        )
+      : '') +
+    (e.reply ? btn('letter:' + index + ':reply', t('wfReply'), `aria-pressed="${!prompt}"`) : '') +
+    (prior >= 0 ? btn('compareTrace:' + prior + ':' + index, t('wfTraceCompare')) : '')
+  reader.innerHTML =
+    readerTools(result, title) +
+    ((e.prompt && e.reply) || prior >= 0 ? '<nav>' + nav + '</nav>' : '') +
+    readerSearch(result) +
+    '<article><h2>' +
+    esc(titleRoute) +
+    '</h2>' +
+    dl([
+      ['wfType', t(title)],
+      ['wfWhen', (prompt ? e.at : e.end) ? stamp((prompt ? e.at : e.end)!) : ''],
+      ['wfSource', result.origin ? t(origins[result.origin]) : ''],
+      ['wfFiles', result.attachments.join(' · ')]
+    ]) +
+    '<div id="diff"></div><pre id="body" class="panel"></pre></article>'
+  bindReader(result)
+}
 async function read(id: string) {
   const ticket = ++readerTicket
   active = mail(id)
@@ -1738,14 +1917,7 @@ async function read(id: string) {
   const a = node(m.from),
     b = node(m.to)
   reader.innerHTML =
-    '<nav><strong>' +
-    t('wfReader') +
-    '</strong>' +
-    pill(t(stateKeys[result.state]), result.state === 'complete' ? 'green' : 'amber') +
-    pill(ui.t('wfMasked', { count: result.redacted }), result.redacted ? 'amber' : 'dim') +
-    btn('wide', t(reader.classList.contains('wide') ? 'wfNarrow' : 'wfWide'), 'class="push"') +
-    btn('close', '×', 'aria-label="' + t('wfClose') + '"') +
-    '</nav>' +
+    readerTools(result, 'wfReader') +
     '<nav>' +
     btn('previous', t('wfPrev'), disabled(index < 1)) +
     (index + 1) +
@@ -1755,13 +1927,7 @@ async function read(id: string) {
     btn('compare', t('wfCompare'), disabled(!previousRound(graph!, m))) +
     btn('source', t('wfLocate')) +
     '</nav>' +
-    '<nav><input id="search" placeholder="' +
-    t('wfSearch') +
-    '"><output id="count">0 / 0</output>' +
-    btn('up', '↑') +
-    btn('down', '↓') +
-    btn('copy', t('wfCopy'), disabled(!result.body)) +
-    '</nav>' +
+    readerSearch(result) +
     '<article><h2>' +
     esc(m.subject || messageType(m)) +
     '</h2>' +
@@ -1791,6 +1957,10 @@ async function read(id: string) {
     '<div id="diff"></div>' +
     section('wfRaw', '<pre id="body" class="panel"></pre>') +
     '</article>'
+  bindReader(result)
+}
+function bindReader(result: Letter) {
+  markIndex = 0
   $('body').textContent = result.body || t(stateKeys[result.state])
   $('search').oninput = () => {
     markIndex = 0
@@ -1829,13 +1999,16 @@ function search() {
   $('count').textContent = (count ? markIndex + 1 : 0) + ' / ' + count
 }
 async function compare(before: Mail) {
-  const ticket = readerTicket
   if (!before || !active) return
-  const prev = await orca.plugin.request('attendance.workflowMessage', { id: before.id })
+  return compareText(before.id, before.id + ' → ' + active.id)
+}
+async function compareText(id: string, caption: string) {
+  const ticket = readerTicket
+  const prev = await orca.plugin.request('attendance.workflowMessage', { id })
   if (ticket !== readerTicket) return
   const el = $('diff')
   el.innerHTML =
-    section('wfDelta', p(before.id + ' → ' + active.id)) +
+    section('wfDelta', p(caption)) +
     (prev.state === 'complete' && letter?.state === 'complete'
       ? '<small>' +
         ui.t('wfMasked', { count: prev.redacted + letter.redacted }) +
@@ -1890,12 +2063,76 @@ async function action(value: string) {
     return load(id)
   }
   if (name === 'choose') return id ? load(target.choices[Number(id)].id) : choose()
-  if (name === 'history' || name === 'relations' || name === 'earlier' || name === 'later') {
+  if (name === 'letter') return readTrace(Number(args[0]), args[1] === 'reply' ? 'reply' : 'prompt')
+  if (name === 'compareTrace') {
+    const [before, after] = args.map((n) => graph!.trace!.entries[Number(n)])
+    if (before.prompt && before.route && before.route === after.route)
+      return compareText(before.prompt, stamp(before.at) + ' → ' + stamp(after.at))
+    return
+  }
+  if (name === 'traceTurn') {
+    const round = graph?.trace?.entries[Number(id)]?.round
+    if (round) {
+      await action('history')
+      await action('turn:' + (round - 1))
+    }
+    return
+  }
+  if (name === 'showStep') {
+    selection = initialFlow()
+    await action('flow')
+    await action('step:' + id)
+    flow.querySelector<HTMLElement>('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
+    return
+  }
+  if (name === 'step' || name === 'analysis' || name === 'traceItem' || name === 'traceEvidence') {
+    if (!flowMode || !graph) return
+    const fromKeyboard = document.activeElement?.matches(':focus-visible')
+    flowItem = name === 'traceItem' || name === 'traceEvidence'
+    current = graph.selected
+    tab = name === 'traceEvidence' ? 'code' : 'detail'
+    selection.index = name === 'step' ? Number(id) : -1
+    const opening = !inspectorOpen
+    inspectorOpen = true
+    if (catalogOpen && innerWidth < 1100) setCatalogOpen(false)
+    aside.hidden = false
+    if (opening) toolbar()
+    for (const el of Array.from(flow.querySelectorAll<HTMLElement>('[data-step]')))
+      el.setAttribute('aria-current', String(Number(el.dataset.step) === selection.index))
+    inspect()
+    if (opening && name === 'step')
+      flow.querySelector<HTMLElement>('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
+    if (fromKeyboard) $('tabs').querySelector('button')?.focus({ preventScroll: true })
+    return
+  }
+  if (name === 'flowFilter' || name === 'scope') {
+    if (!flowMode) return
+    if (name === 'scope') selection.direct = !selection.direct
+    selection.filter = name === 'scope' || selection.filter === id ? 'all' : id
+    const keepStep = name === 'flowFilter' && id === 'all' && inspector.contains(document.activeElement)
+    if (!keepStep) selection.index = -1
+    flowItem = false
+    draw()
+    if (!keepStep) flow.scrollTop = 0
+    else flow.querySelector<HTMLElement>('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
+    inspect()
+    flow.querySelector<HTMLElement>('.flow-filters button[aria-pressed=true]')?.focus({ preventScroll: true })
+    return
+  }
+  if (
+    name === 'flow' ||
+    name === 'history' ||
+    name === 'relations' ||
+    name === 'earlier' ||
+    name === 'later'
+  ) {
     const g = graph!
-    const total = g.turns!.length
+    const total = g.turns?.length || 0
     if (name === 'earlier') turnPage = pageStart(total, turnPage - 1)
     if (name === 'later') turnPage = pageEnd(total)
-    historyMode = name !== 'relations'
+    flowMode = name === 'flow'
+    flowItem = false
+    historyMode = !flowMode && name !== 'relations'
     showFilters(false)
     selectedTurn = -1
     current = g.selected
@@ -1988,6 +2225,10 @@ async function action(value: string) {
     }
   }
   if (name === 'node' || name === 'edge' || name === 'turn') {
+    if (flowMode) {
+      flowMode = flowItem = false
+      toolbar()
+    }
     const focused = document.activeElement as HTMLElement | null
     const roundSelect = focused?.matches('[data-round]')
     const keyboardEdge = focused?.matches('.edge-pill:focus-visible')

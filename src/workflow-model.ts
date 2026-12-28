@@ -187,10 +187,48 @@ export type ItemTurn = {
   events: ('made' | 'commented' | 'edited' | 'linked' | 'automation' | 'status')[]
   status?: string
 }
+export type TraceStep = {
+  kind: 'lint' | 'test' | 'check' | 'lookup' | 'script' | 'inline' | 'tool' | 'other'
+  name: string
+  at: number
+  result: Result
+  exit?: number
+  receipt?: boolean
+  compound?: boolean
+  rules?: Evidence['rules']
+}
+export type TraceEntry = {
+  kind: Edge['kind'] | 'local' | 'automation' | 'feedback' | 'receipt'
+  from: string
+  to: string
+  at: number
+  end?: number
+  group?: number
+  edge?: string
+  returnEdge?: string
+  route?: number
+  worker?: number
+  parentWorker?: number
+  depth?: number
+  association?: 'chain' | 'shared' | 'direct'
+  round?: number
+  subject?: string
+  prompt?: string
+  reply?: string
+  outcome?: string
+  steps: TraceStep[]
+  incomplete?: boolean
+}
+export type ExecutionTrace = {
+  entries: TraceEntry[]
+  gaps: boolean
+  reported: number
+}
 export type Graph = {
   selected: string
   nodes: NodeData[]
   turns?: ItemTurn[]
+  trace?: ExecutionTrace
   edges: Edge[]
   messages: Mail[]
   line: string
@@ -198,6 +236,7 @@ export type Graph = {
   receiptDir: string
 }
 export type Letter = {
+  origin?: 'delivery' | 'mail' | 'request' | 'task'
   body: string
   attachments: string[]
   redacted: number

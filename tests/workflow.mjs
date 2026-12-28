@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
 import { findChrome } from './chrome.mjs'
+import { checkExecution } from './workflow-trace.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
 import { workflowServer } from '../src/workflow-server.ts'
@@ -1558,6 +1559,7 @@ try {
     }
     console.log('PASS workflow', theme)
   }
+  await checkExecution(browser, dir, checkContrast)
 } finally {
   await browser.close()
 }

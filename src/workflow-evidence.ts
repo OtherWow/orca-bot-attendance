@@ -1,6 +1,6 @@
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import type { Evidence, Letter, Result } from './workflow-model.ts'
+import type { Evidence, Letter, Result, TraceStep } from './workflow-model.ts'
 
 // Apply before any clipping. Redact multi-line secrets even if the end was lost.
 export function redact(text: string) {
@@ -229,5 +229,151 @@ export function reported(note: string, ref: string): Evidence {
       : /未执行|未執行|not run/i.test(note)
         ? 'notRun'
         : 'unknown'
+  }
+}
+
+// Recognize the executable, never words in a prompt, an argument or a log.
+// Only fixed labels and safe file basenames may leave the worker.
+const linters = new Set([
+  'eslint',
+  'stylelint',
+  'pylint',
+  'flake8',
+  'golangci-lint',
+  'shellcheck',
+  'markdownlint',
+  'yamllint',
+  'hadolint',
+  'ktlint',
+  'oxlint',
+  'lint'
+])
+const testTools = new Set(['pytest', 'vitest', 'jest', 'mocha', 'playwright', 'phpunit'])
+const checks = new Set(['tsc', 'mypy', 'pyright', 'checkstyle', 'prettier'])
+const visibleTools = new Set([
+  'read_file',
+  'write_file',
+  'apply_patch',
+  'edit_file',
+  'list_dir',
+  'search_files',
+  'view_file',
+  'grep_search',
+  'view_file_outline',
+  'read',
+  'write',
+  'edit',
+  'web_search',
+  'web_fetch'
+])
+type TraceKind = TraceStep['kind']
+function classify(command: string, toolName: string): [TraceKind, string] | undefined {
+  const line = command.trim()
+  if (!line) {
+    const tool = toolName.toLowerCase()
+    return visibleTools.has(tool) ? ['tool', tool] : ['other', '']
+  }
+  const token = /^(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))(?:\s|$)/
+  const first = token.exec(line)
+  const fileName = (s: string) => s.replaceAll('\\', '/').split('/').pop() || ''
+  const tool = fileName(first?.[1] || first?.[2] || first?.[3] || '')
+    .replace(/\.(?:cmd|exe)$/i, '')
+    .toLowerCase()
+  const tail = first ? line.slice(first[0].length).trimStart() : ''
+  const lang = /^(?:python[\d.]*|py|node|deno|bun|pwsh|powershell|bash|sh|zsh|ruby|perl)$/i.test(tool)
+  if (lang && /^(?:-c|-e|--eval|-command|-encodedcommand|-)(?:\s|$)|^<</i.test(tail)) return ['inline', tool]
+  // A compound command's exit belongs to the shell, not its component checks.
+  const shell = line.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, '_')
+  if (/[\r\n;&|`<>]|\$\(|["']/.test(shell) || !first) return ['other', '']
+  const args = tail.match(/"[^"]*"|'[^']*'|[^\s]+/g)?.map((x) => x.replace(/^['"]|['"]$/g, '')) || []
+  const [a = '', b = '', c = ''] = args
+  if (args.some((x) => x === '--version' || x === '--help') || ['-h', '-V'].includes(a)) return ['other', '']
+  if (tool === 'orca' && (a === 'orchestration' || a === 'automations' || (a === 'bot' && b === 'item')))
+    return
+  if (tool === 'gh') {
+    if (a === 'pr' && ['checks', 'view', 'diff', 'list', 'status'].includes(b))
+      return ['lookup', 'gh pr ' + b]
+    if (a === 'run' && ['list', 'view', 'watch'].includes(b)) return ['lookup', 'gh run ' + b]
+    if (a === 'api') return ['tool', 'gh api']
+    return ['tool', 'gh']
+  }
+  if (tool === 'git' && ['status', 'diff', 'log', 'show', 'rev-parse', 'ls-files'].includes(a))
+    return ['lookup', 'git ' + a]
+  if (
+    tool === 'git' ||
+    ['rg', 'grep', 'cat', 'sed', 'jq', 'curl', 'ls', 'find', 'head', 'tail', 'wc', 'diff'].includes(tool)
+  )
+    return ['tool', tool]
+  if (tool === 'orca' && a === 'plugin' && ['check', 'validate', 'test'].includes(b))
+    return [b === 'test' ? 'test' : 'check', 'orca plugin ' + b]
+  if (tool === 'ruff' && a === 'check') return ['lint', 'ruff check']
+  if (tool === 'deno' && a === 'lint') return ['lint', 'deno lint']
+  if (tool === 'biome' && (a === 'lint' || a === 'check'))
+    return [a === 'lint' ? 'lint' : 'check', 'biome ' + a]
+  if (tool === 'cargo' && a === 'clippy') return ['lint', 'cargo clippy']
+  if (
+    ['go', 'dotnet', 'cargo', 'node', 'deno', 'bun', 'mvn', 'gradle', 'gradlew'].includes(tool) &&
+    (a === 'test' || a === '--test')
+  )
+    return ['test', tool + ' ' + a]
+  if (['npm', 'pnpm', 'yarn', 'bun', 'npx'].includes(tool)) {
+    const prefix = ['run', 'run-script', 'exec', 'dlx'].includes(a)
+    const sub = prefix ? b : a
+    const label = tool + ' ' + (prefix ? a + ' ' : '') + sub
+    if (/^lint(?::[a-z0-9-]{1,18})?$/.test(sub) || linters.has(sub)) return ['lint', label]
+    if (/^test(?::[a-z0-9-]{1,18})?$/.test(sub) || testTools.has(sub)) return ['test', label]
+    if (checks.has(sub) || ['check', 'typecheck', 'type-check'].includes(sub)) return ['check', label]
+    if (prefix && ['build', 'compile', 'format', 'generate', 'bundle'].includes(sub)) return ['script', label]
+  }
+  if (/^p(?:ython[\d.]*|y)$/.test(tool) && a === '-m') {
+    if (linters.has(b) || (b === 'ruff' && c === 'check'))
+      return ['lint', tool + ' -m ' + b + (b === 'ruff' ? ' check' : '')]
+    if (testTools.has(b) || b === 'unittest') return ['test', tool + ' -m ' + b]
+    if (checks.has(b)) return ['check', tool + ' -m ' + b]
+  }
+  if (linters.has(tool)) return ['lint', tool]
+  if (testTools.has(tool)) return ['test', tool]
+  if (checks.has(tool)) return ['check', tool]
+  const path = lang
+    ? a === 'run' || a === '-File' || a === '-file'
+      ? b
+      : a
+    : first[1] || first[2] || first[3] || ''
+  const script = fileName(path)
+  if (/^[\p{L}\d_.-]{1,72}\.(?:py|[cm]?[jt]s|sh|ps1|rb|pl)$/iu.test(script) && label(script))
+    return ['script', script]
+  return ['other', '']
+}
+export function traceStep(
+  command: string,
+  tool: string,
+  exit: number | null,
+  at: number
+): TraceStep | undefined {
+  const match = classify(command, tool)
+  if (!match) return
+  const [kind, name] = match
+  const code = typeof exit === 'number' && Number.isSafeInteger(exit) ? exit : undefined
+  return {
+    kind,
+    name,
+    at: at || 0,
+    exit: code,
+    compound: (kind === 'other' && /[\r\n;&|<>]/.test(command)) || undefined,
+    result: code === undefined ? 'unknown' : code === 0 ? 'passed' : 'failed'
+  }
+}
+export function traceReceipt(e: Evidence): TraceStep {
+  const script = e.script || ''
+  const [kind, name] = classify(script, '') || ['other', '']
+  const base = script.split(/[\\/]/).at(-1) || ''
+  return {
+    kind: kind !== 'other' ? kind : 'script',
+    name: name || (/^[\p{L}\d_.-]+$/u.test(base) && label(base) ? base : ''),
+    at: 0,
+    result: e.result,
+    exit: e.exit,
+    receipt: true,
+    rules: e.rules
   }
 }
