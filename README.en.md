@@ -4,13 +4,15 @@
 
 See when bots worked, what they are doing and how much time they have logged today on local and paired Orca hosts. Each bot has one row covering its main chat, subchats, group chats and dispatched tasks whose ownership can be verified.
 
-## What’s new in v1.6.2
+## What’s new in v1.6.3
 
-Turn on **Overview** under **Customize** to see **Active**, **Needs you** and **Unread** together. The overview starts collapsed and the timeline starts expanded. Collapse the timeline independently to make more room for the lists.
+Use **Gantt | Topology** in the board toolbar to switch between today’s work history and a live view of bots with activity or open tasks. Each bot has its own swimlane. Follow **Bot → Tasks → Workers** to see who’s handling each task. Active chats connect directly to the bot. Timers update every second. Choose **Horizontal** for a wide window or **Vertical** for a narrow sidebar.
 
-When you choose **Go to** and the full list of live sessions has no matching direct chat, the plugin can try to reopen the closed local tab if permissions allow. If it opens the bot’s home workspace instead, you’ll see a notice. Window navigation is local only. This release adds no permissions.
+Hover over a node or focus it with Tab to highlight its upstream and downstream connections. Click a bot to see its last 30 days of work. Click a local task, worker or chat to jump to its window. For a worker running in a project worktree, the plugin first tries to focus the session in that worktree.
 
-The panel scrolls as needed when you expand or collapse either section with the keyboard. After a resize or when preferences load or sync, a visible toggle may move out of view. If it still has keyboard focus, the panel tries to scroll it back into view. Navigation notices no longer cover the focused button in the details drawer. A successful jump clears the previous navigation notice.
+**Overview** now groups **Active**, **Needs you** and **Unread** in one card. The status badges and **Expand** or **Collapse** button stay at the top. **Customize** moved to the board toolbar and stays available when the chart is collapsed. In Gantt, hover over a bot’s name or focus it with Tab to see up to three compact rows of live activity. Click a local activity to jump to its window.
+
+The plugin keeps the task titles, session names and links it reads for these views in memory only. It never writes them to `storage.json`. This release adds no permissions.
 
 ## Interface language
 
@@ -26,17 +28,17 @@ The marketplace name and description, sidebar entry, editor title, command and i
 
 Requires Orca 1.4.311 or later on **macOS** or **Windows**. The plugin uses Node.js’s built-in `node:sqlite` for read-only queries and processes results in memory. No separate `sqlite3` or `jq` installation is needed.
 
-Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.6.2 from GitHub. Omit `@v1.6.2` to install the latest stable release.
+Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.6.3 from GitHub. Omit `@v1.6.3` to install the latest stable release.
 
 ```sh
-orca plugin install OtherWow/orca-bot-attendance@v1.6.2
+orca plugin install OtherWow/orca-bot-attendance@v1.6.3
 ```
 
 If Orca requests approval, read [Permissions and privacy](#permissions-and-privacy) and review the prompt.
 
 The current version is in the lower right. The plugin queries GitHub tags only when you choose **Check for updates** or **Check again**. There is no background polling for releases. For community marketplace or Git installations, choose **Update to v…** to let Orca update the plugin. The dialog shows the current step, elapsed time and progress during checks and installation. If the marketplace version still trails GitHub, the plugin refreshes the community catalog (about 30–60 seconds) and retries once. This requires no extra plugin permissions. Review any access changes manually in Orca.
 
-To update from v1.6.1 to v1.6.2, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
+To update from v1.6.2 to v1.6.3, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
 
 ```sh
 orca plugin list
@@ -60,7 +62,7 @@ Expand the overview to see **Active**, **Needs you** and **Unread** side by side
 - **Segment details.** Hover, touch or focus with Tab to see start, end and duration per segment. Concurrent intervals under the pointer are highlighted. Gaps and blocked time are excluded. Click a merged bar and choose **View all** for the full breakdown.
 - **Member profiles.** Hover over a name or focus it with Tab to see the full name, host, model, role description, groups and live duration. Selecting a group limits totals to that group.
 - **History and incomplete records.** Click a name for the last 30 days of work and today’s total. Click **Incomplete** to inspect missing start or end times and gaps.
-- **Customize and filter.** Search, filter by group, host or status, choose a sort order and toggle **Overview**, **Timeline**, **Needs you**, **Shading** and **Merge nearby**. Preferences are local and shared across views. A group selection counts only that group’s work. The × next to Customize clears filters and restores the default sort.
+- **Customize and filter.** Use **Customize** in the board toolbar to search, filter by folder, group, host or status, choose a sort order and toggle **Overview**, **Timeline**, **Needs you**, **Shading** and **Merge nearby**. Preferences are local and shared across views. A group selection counts only that group’s work. The × next to Customize clears filters and restores the default sort.
 - **Paired hosts** are discovered from saved Orca environments. The panel shows the host name, or the first eight characters of its ID when unnamed. Hosts omitted from the local aggregate are queried separately. Remote terminal subtask heartbeats, queued refreshes on events and brief disconnect handling help reduce gaps.
 - **One-way host sync.** Changing the host scope in Orca’s left Bots sidebar updates this panel and the status bar. The plugin reads the choice from `profile-state.db`. Changes or resets in the right panel leave the left sidebar alone and persist until you change the host on the left again.
 
@@ -85,11 +87,11 @@ The status bar follows the saved host selection. Search, folder, group and statu
 | `trusted-worker` | Runs in a separate Node.js process with the local access of your system account. Approve only code you trust. |
 | `agent:read` | Receives `agent.status.changed` and reads live workspace sessions to update status, timing and exact tab targeting. |
 | `storage:own` | Saves work records, filters, ignored items and display preferences in local plugin storage. |
-| `workspace:write` | The plugin calls `workspace.open` or `terminal.focus` to switch local windows only when you click Go to or Open window. If the full list of live sessions has no matching direct chat, the plugin may use the local chat ID to open or focus its tab and fall back to the bot’s home workspace if needed. |
+| `workspace:write` | The plugin calls `workspace.open` or `terminal.focus` to switch local windows only when you choose Go to or Open window, select a local task, worker or chat in Topology, or select a local activity on a member profile. If the full list of live sessions has no matching direct chat, the plugin may use the local chat ID to open or focus its tab and fall back to the bot’s home workspace if needed. |
 
 Each entry in `orca-plugin.json`’s `capabilities` array accepts only `kind`. Orca rejects additional fields, so the table explains their uses.
 
-- Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), `conversationName` (up to 80 characters), view timestamps and task ownership metadata. Item titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. The plugin does not read item descriptions, comments or conversation bodies. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
+- Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), task and worker titles and `conversationName` (up to 80 characters each), view timestamps and task ownership metadata. Titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. The plugin does not read item descriptions, comments or conversation bodies. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
 - The read-only `orca bot list --json` command supplies the public role description (`specialty`, up to 240 characters). Other fields taken from this command are identifiers, names, hosts, agent types and pause status. The plugin does not read memory files or save chat lists or associations from this command.
 - The plugin does not read, open, change or delete project files, collect message bodies, terminal output or credentials, call models or modify bots or paired hosts.
 - Local plugin storage holds work records, filters including search text, ignored and read markers, card width and display preferences. It retains up to 1,800 records and 600 blocked intervals from the last 30 days. The first standalone launch creates an empty document for Orca in `~/Library/Application Support/Bot 工作面板/` on macOS or `%APPDATA%\Bot 工作面板\` on Windows. The document contains no work records.

@@ -2,6 +2,7 @@
 // stable across revisions. Submission and requested timestamps are NOT starts.
 import {
   applyDirectory,
+  buildSessionMeta,
   knownOutside,
   assemble,
   outcome,
@@ -28,6 +29,7 @@ import {
   type NeedRecord,
   type Point,
   type Session,
+  type SessionMeta,
   type Span,
   type UnreadReply
 } from './model.ts'
@@ -273,43 +275,63 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   ]
   if (data.members) b.groups = [...sample.groups, ...b.groups.filter((g) => g.host !== 'local')]
   const links = new Map((data.members ?? []).map((m) => [m.sid, m]))
-  const found = new Set<string>()
+  const groupFor = (sid: string, bot: string) => {
+    const m = sid ? links.get(sid) : undefined
+    return m && (m.former || 'local/' + m.bot === bot)
+      ? 'local/' + m.gid
+      : sid.startsWith('bot-group-member-')
+        ? '?'
+        : ''
+  }
+  const found = new Map<string, LocalTurn>()
+  const rejected = new Set<string>()
   for (const t of [...data.turns].sort((a, b) => a.start - b.start)) {
     const bot = sample.bots.find((v) => v.workspace === t.workspace)
     if (!bot || !/^(bot-group-member-)?[a-f0-9-]{36}$/i.test(t.sid)) continue
-    const m = links.get(t.parent || t.sid)
-    const group =
-      m && (m.former || 'local/' + m.bot === bot.id)
-        ? 'local/' + m.gid
-        : (t.parent || t.sid).startsWith('bot-group-member-')
-          ? '?'
-          : ''
+    const group = groupFor(t.parent || t.sid, bot.id)
     const ok = applyTurn(b, { bot: bot.id, sid: t.sid, group, ...(t.parent ? { worker: true } : {}) }, t, now)
-    if (!t.end && ok) found.add(t.sid)
+    if (!t.end && ok) found.set(t.sid, t)
     if (!ok) {
+      rejected.add(t.sid)
       b.bots.find((v) => v.id === bot.id)!.ok = false
       warnings.push('部分本机会话状态待核实')
     }
   }
-  for (const s of b.sessions) if (local(s.bot) && s.state !== 'done' && !found.has(s.sid)) s.lost = true
+  const runningSids = new Set(found.keys())
+  const sessionMeta: Record<string, SessionMeta> = {}
+  for (const s of b.sessions) {
+    if (!local(s.bot) || s.state === 'done') continue
+    const turn = found.get(s.sid)
+    // An omitted incremental row can retain its last observation, never extend it.
+    const omitted =
+      !turn && data.incremental && !rejected.has(s.sid) && names.has(s.bot) && now - s.seen <= LOCAL_TTL
+    if (!turn && !omitted) s.lost = true
+    if (s.lost) continue
+    runningSids.add(s.sid)
+    const meta = buildSessionMeta(s, turn, data, omitted ? b.sessionMeta?.[s.sid] : undefined)
+    if (meta) sessionMeta[s.sid] = meta
+  }
+  if (Object.keys(sessionMeta).length) b.sessionMeta = sessionMeta
+  else delete b.sessionMeta
+  const botIds = new Set(b.bots.filter((v) => v.host === 'local').map((v) => v.id))
+  if (Array.isArray(data.activeItems)) {
+    b.activeItems = []
+    for (const { botId, ...item } of data.activeItems) {
+      const bot = 'local/' + botId
+      if (!botIds.has(bot) || !item.uid) continue
+      b.activeItems.push({ ...item, bot, group: groupFor(item.chatId, bot) })
+    }
+  }
   if (Array.isArray(data.needsYou)) {
-    const botIds = new Set(b.bots.filter((v) => v.host === 'local').map((v) => v.id))
     const nextNeeds: NeedRecord[] = []
     for (const item of data.needsYou) {
       const botId = 'local/' + item.botId
       if (!botIds.has(botId)) continue
-      const m = item.chatId ? links.get(item.chatId) : undefined
-      const group =
-        m && (m.former || 'local/' + m.bot === botId)
-          ? 'local/' + m.gid
-          : item.chatId.startsWith('bot-group-member-')
-            ? '?'
-            : ''
       nextNeeds.push({
         uid: item.uid,
         number: item.number,
         bot: botId,
-        group,
+        group: groupFor(item.chatId, botId),
         chatId: item.chatId,
         ...(item.title ? { title: item.title } : {}),
         start: item.start,
@@ -320,10 +342,6 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
     b.needsYou = nextNeeds
   }
   if (data.sessionAcks) {
-    const runningSids = new Set<string>(found)
-    for (const s of b.sessions) {
-      if (local(s.bot) && s.state !== 'done' && !s.lost) runningSids.add(s.sid)
-    }
     b.unreadReplies = computeUnreadReplies(
       data.turns,
       sample.bots,

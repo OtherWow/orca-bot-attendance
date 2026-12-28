@@ -1,4 +1,12 @@
 import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleReport } from './i18n.ts'
+import {
+  buildBotTopology,
+  buildGlobalTopology,
+  layoutGlobalTopology,
+  type BotTopology,
+  type TopoEdge,
+  type TopoNode
+} from './topology.ts'
 import type { PluginPanelEvents } from 'orca'
 import {
   activeNeeds,
@@ -49,6 +57,9 @@ import {
 } from './timeline.ts'
 const icons: Record<string, string> = {
   bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
+  topology: 'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3',
+  worker: 'M6 7v10M6 15c0-6 12 0 12-8M9 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  chat: 'M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3M8 9h8M8 13h5',
   search: 'M17 17l5 5M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
   down: 'M7 10l5 5 5-5',
   close: 'M6 6l12 12M18 6L6 18'
@@ -123,7 +134,8 @@ const day = (n: number) => ui.date(n, false)
 const displayHost = (h: string) => hostName(h, book.hostNames, ui)
 const state = $<HTMLSelectElement>('state')
 const chart = $('chart'),
-  viewport = $('viewport')
+  viewport = $('viewport'),
+  topoView = $('topoView')
 let visibleRows: Row[] = []
 let previousScope = ''
 let reviewing = false
@@ -336,6 +348,7 @@ function renderOverviewBoard(
   barBtn.setAttribute('aria-label', ovLabel)
   const barLabel = barBtn.querySelector<HTMLElement>('.ov-toggle-label')
   if (barLabel) barLabel.textContent = t(showOverviewBoard ? 'collapse' : 'expand')
+  $('ovBody').hidden = !showOverviewBoard
   if (!showOverviewBoard) return
   const workingRows = items
     .filter((r) => r.active.length > 0)
@@ -416,6 +429,9 @@ function renderOverviewBoard(
   )
 
   const unreadList = localScope ? currentUnreadReplies : []
+  $('ovWorkingCount').textContent = ui.number(workingRows.length)
+  $('ovNeedsCount').textContent = ui.number(activeNeedList.length)
+  $('ovUnreadCount').textContent = ui.number(unreadList.length)
   const unreadAllBtn =
     unreadList.length > 1
       ? `<button type="button" class="pop-link" data-dismiss-all-replies="${unreadVersion}">${t('readAll')}</button>`
@@ -771,7 +787,7 @@ function renderPanel() {
   currentScopeFilter = {
     host: origin || undefined,
     group: group.value || undefined,
-    botIds: q || folder.value ? new Set(items.map((r) => r.bot.id)) : undefined
+    botIds: q || folder.value || state.value !== 'all' ? new Set(shown.map((r) => r.bot.id)) : undefined
   }
   currentScopedNeeds = scopedNeeds(book, ignoredNeeds, now, currentScopeFilter)
   currentActiveNeeds = activeNeeds(book, ignoredNeeds, now, currentScopeFilter)
@@ -818,7 +834,7 @@ function renderPanel() {
   const toggleNeedsBtn = $<HTMLButtonElement>('toggleNeeds')
   toggleNeedsBtn.hidden = !localScope || !(book.needsYou?.length ?? 0)
   toggleNeedsBtn.setAttribute('aria-checked', String(showNeedsYou))
-  const summary = activity(book, items, now, {
+  const summary = activity(book, shown, now, {
     ui,
     host: origin,
     pending: book.peerPending,
@@ -890,10 +906,19 @@ function renderPanel() {
   tlBarBtn.setAttribute('aria-label', tlLabel)
   const tlBarLabel = tlBarBtn.querySelector<HTMLElement>('.ov-toggle-label')
   if (tlBarLabel) tlBarLabel.textContent = t(showTimeline ? 'collapse' : 'expand')
-  viewport.hidden = !showTimeline
-  renderOverviewBoard(items, localScope, summary)
-  $('empty').hidden = !showTimeline || shown.length > 0
-  if (showTimeline && !shown.length) {
+  const gantt = showTimeline && viewMode.value === 'gantt'
+  const topology = showTimeline && viewMode.value === 'topology'
+  viewport.hidden = !gantt
+  topoView.hidden = !topology
+  for (const el of ganttControls) el.hidden = !gantt
+  topoControls.hidden = !topology
+  for (const btn of viewButtons)
+    btn.setAttribute('aria-pressed', String(btn.dataset.switchView === viewMode.value))
+  const flow = topoDir.value === 'LR' ? '⇄ ' + t('topoDirLR') : '⇅ ' + t('topoDirTB')
+  if (dirButton.textContent !== flow) dirButton.textContent = flow
+  renderOverviewBoard(shown, localScope, summary)
+  $('empty').hidden = !gantt || shown.length > 0
+  if (gantt && !shown.length) {
     $('empty').textContent =
       incomplete && !list.length
         ? t('peerNoRoster')
@@ -909,9 +934,14 @@ function renderPanel() {
         })
       )
   }
-  if (showTimeline) draw(shown)
+  if (!topology && topoView.dataset.topoSig) {
+    topoView.replaceChildren()
+    delete topoView.dataset.topoSig
+  }
+  if (gantt) draw(shown)
   else {
     clearProbe()
+    if (topology) renderTopology(shown)
     if (interactiveMode !== 'needs-pill' && interactiveMode !== 'unread-pill') dismiss()
   }
   if (tipCloseTimer === 0) {
@@ -922,7 +952,7 @@ function renderPanel() {
       if (!showOverviewBoard) showUnreadPillTip(pinned, !languageChanged)
       else dismiss()
     } else if (interactiveMode === 'needs-seg') {
-      const btn = showTimeline
+      const btn = gantt
         ? Array.from(chart.querySelectorAll<HTMLButtonElement>('.ny-target')).find(
             (b) => b.dataset.nyKey === activeNeedSegKey
           )
@@ -1011,6 +1041,49 @@ const MIN_POPOVER_WIDTH = 300
 const MAX_POPOVER_WIDTH = 760
 let showOverviewBoard = false
 let showTimeline = true
+
+// Serialize writes per control so a late storage read cannot undo a newer click.
+function boardPreference<T extends string>(key: string, initial: T, alternate: T) {
+  let value = initial
+  let revision = 0
+  let writes = Promise.resolve()
+  function apply(next: T) {
+    if (value === next) return
+    value = next
+    dismiss()
+    clearProbe()
+    render()
+  }
+  return {
+    key,
+    get value() { return value },
+    set(next: T) {
+      revision++
+      apply(next)
+      if (orca.storage)
+        writes = writes.then(() => orca.storage.set(key, next)).catch(() => toast('prefsFailed'))
+    },
+    async read() {
+      const current = ++revision
+      try {
+        await writes
+        const saved = await orca.storage.get(key)
+        if (current === revision) apply(saved === alternate ? alternate : initial)
+      } catch { /* retain the current local choice */ }
+    }
+  }
+}
+const ganttControls = Array.from(document.querySelectorAll<HTMLElement>('#tools .legend, #tools .range, .history-hint, .explain'))
+const topoControls = document.querySelector<HTMLElement>('.topo-bar-meta')!
+const viewButtons = Array.from($('viewSwitch').querySelectorAll('button'))
+const dirButton = $('topoDirBtn')
+const viewMode = boardPreference('panel.viewMode', 'gantt', 'topology')
+const topoDir = boardPreference('panel.topoDir', 'LR', 'TB')
+dirButton.onclick = () => topoDir.set(topoDir.value === 'LR' ? 'TB' : 'LR')
+$('viewSwitch').onclick = (event) => {
+  const next = (event.target as Element).closest('button')?.dataset.switchView
+  if (next === 'gantt' || next === 'topology') viewMode.set(next)
+}
 let showNeedsYou = true
 let showConcurrencyDepth = true
 let groupByFolder = false
@@ -1762,7 +1835,162 @@ function memberActivity(r: Row) {
   const to = last.end ? tipClock(last.end) : t('lastConfirmed', { time: tipClock(last.until) })
   return t(today.length === 1 ? 'oneActivity' : 'recentActivity', { count: today.length, from, to })
 }
-function memberCard(r: Row) {
+const topoStatuses = {
+  working: 'topoStatusWorking',
+  needs_you: 'topoStatusNeedsYou',
+  waiting: 'topoStatusWaiting',
+  blocked: 'topoStatusBlocked'
+} as const
+const topoTiers = { bot: 'topoTierBot', tasks: 'topoTierTasks', exec: 'topoTierExec' } as const
+function branchTime(since: number) {
+  if (!since) return '—'
+  const ms = Math.max(0, now - since)
+  return ms < 3600_000 ? duration(ms).slice(3) : duration(ms)
+}
+type Branch = Exclude<TopoNode, { kind: 'bot' }>
+function jumpAttrs(jump: Branch['jump']) {
+  if (!jump) return ''
+  return jump.kind === 'group'
+    ? `type="button" data-jump-kind="group" data-jump-group="${esc(jump.groupId)}"`
+    : `type="button" data-jump-kind="chat" data-jump-bot="${esc(jump.botId)}" data-jump-chat="${esc(jump.chatId)}"`
+}
+function branchTag(node: Branch) {
+  if (node.kind === 'task') return '#' + node.number
+  return t(node.kind === 'worker' ? 'topoWorker' : node.grouped ? 'topoGroupChat' : 'topoChatTag')
+}
+function branchTimer(node: Branch) {
+  return node.kind === 'task'
+    ? ''
+    : `<time class="topo-elapsed" data-topo-since="${node.since}">${branchTime(node.since)}</time>`
+}
+function tickBranches(container: HTMLElement) {
+  container.querySelectorAll<HTMLElement>('[data-topo-since]').forEach((el) => {
+    const value = branchTime(Number(el.dataset.topoSince))
+    if (el.textContent !== value) el.textContent = value
+  })
+}
+function renderLiveList(topo: BotTopology, signature: string) {
+  // Show a task and its running branches before filling spare rows with pending work.
+  const all = [...topo.tasks.slice(0, 1), ...topo.execs, ...topo.tasks.slice(1)]
+  const rows = all.slice(0, 3).map((node) => {
+    const tag = node.jump ? 'button' : 'div'
+    const type = branchTag(node)
+    const label = t(topoStatuses[node.status])
+    const name = type === node.name ? label : node.name
+    const trailing =
+      node.kind !== 'task' && node.status === 'working'
+        ? branchTimer(node)
+        : node.name === type
+          ? ''
+          : `<span>${label}</span>`
+    return `<${tag} class="profile-live-row" ${jumpAttrs(node.jump)} data-status="${node.status}" title="${esc(node.name + ' · ' + label)}">
+      <b class="dot"></b><span class="live-tag">${esc(type)}</span><span class="live-name">${esc(name)}</span>${trailing}
+    </${tag}>`
+  })
+  const count = all.length + topo.overflowTasks + topo.overflowExecs - rows.length
+  const more = count
+    ? `<button type="button" class="live-more" data-switch-view="topology">${t('topoMoreInGraph', { count })}</button>`
+    : ''
+  return `<div class="profile-live-list" data-topo-sig="${esc(signature)}">${rows.join('')}${more}</div>`
+}
+function topoNode(node: TopoNode, style: string) {
+  const root = node.kind === 'bot'
+  const task = node.kind === 'task'
+  const status = root ? node.state : node.status
+  const label = root ? labelText(status) : t(topoStatuses[node.status])
+  const attrs = root ? `type="button" data-open-bot="${esc(node.botId)}"` : jumpAttrs(node.jump)
+  const tag = attrs ? 'button' : 'div'
+  const prefix = task
+    ? node.name === '#' + node.number
+      ? ''
+      : `<span class="topo-number">${esc(branchTag(node))}</span>`
+    : icon(node.kind)
+  const detail = root
+    ? label + (node.activeCount > 1 ? ' ×' + ui.number(node.activeCount) : '')
+    : task || status !== 'working'
+      ? label
+      : branchTag(node)
+  const timer = root ? '' : branchTimer(node)
+  const host = task ? 'local' : node.host
+  const badge =
+    host === 'local'
+      ? ''
+      : `<span class="topo-host" title="${esc(displayHost(host))}">${esc(hostName(host, book.hostNames, ui, true))}</span>`
+  const more =
+    root && node.more ? `<span class="topo-more">${t('topoMore', { count: node.more })}</span>` : ''
+  const title = [node.name, label, !root && node.jump && t('topoJumpHint')].filter(Boolean).join(' · ')
+  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"
+    data-status="${esc(status)}" style="${style}" title="${esc(title)}">
+    <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
+    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${badge}${more}${timer}</span>
+  </${tag}>`
+}
+function topoEdge(edge: TopoEdge, index: number) {
+  const { from, to, d, kind, working, x1, y1 } = edge
+  const id = 'topo-path-' + index
+  const marker = kind === 'owns' ? ' marker-end="url(#topo-arrow)"' : ''
+  const pulse =
+    working && (kind === 'chat' || kind === 'executes')
+      ? `<circle class="topo-pulse" r="2"><animateMotion dur="${kind === 'chat' ? 3.6 : 2.4}s" begin="-${index * 0.7}s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`
+      : ''
+  return `<g class="topo-edge-group topo-${kind}${working ? '' : ' paused'}" data-from="${from}" data-to="${to}">
+    <path id="${id}" d="${d}"${marker}/><circle r="2" cx="${x1}" cy="${y1}"/>${pulse}</g>`
+}
+function renderTopology(rows: Row[]) {
+  const graph = buildGlobalTopology(rows, book, group.value, now, ui)
+  const direction = topoDir.value
+  const containerWidth = topoView.clientWidth
+  const signature = JSON.stringify([
+    graph,
+    ui.locale,
+    book.hostNames,
+    direction,
+    direction === 'TB' ? containerWidth : 0
+  ])
+  if (topoView.dataset.topoSig === signature) return tickBranches(topoView)
+  topoView.dataset.topoSig = signature
+  $('topoSummary').textContent = [
+    ui.count('topoSummaryBot', 'topoSummaryBots', graph.lanes.length),
+    ui.count('topoSummaryTask', 'topoSummaryTasks', graph.tasks),
+    t('topoSummaryExecs', { count: graph.execs })
+  ].join(' · ')
+  $('topoSummary').title = $('topoSummary').textContent || ''
+  if (!graph.lanes.length) {
+    topoView.innerHTML = `<div class="topo-empty">${icon('topology')}<strong>${t('topoEmptyTitle')}</strong>
+      <span>${t('topoEmptyHint')}</span><button type="button" data-switch-view="gantt">${t('topoSwitchToGantt')}</button></div>`
+    return
+  }
+  const { width, height, headers, nodes, edges, dividers } = layoutGlobalTopology(
+    graph,
+    direction,
+    containerWidth
+  )
+  const position = (x: number, y: number, w: number) => `left:${x}px;top:${y}px;width:${w}px`
+  const labels = headers.map(
+    ({ tier, x, y, w }) => `<span class="topo-tier" style="${position(x, y, w)}">${t(topoTiers[tier])}</span>`
+  )
+  const focused = topoView.querySelector<HTMLElement>('button:focus')
+  topoView.innerHTML = `<div class="topo-stage" data-direction="${direction}" style="width:${width}px;height:${height}px">
+    ${labels.join('')}
+    ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
+    <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
+      <defs><marker id="topo-arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+        <path d="M0 0 L5 3 L0 6 Z" stroke="none" fill="currentColor"/></marker></defs>
+      ${edges.map(topoEdge).join('')}
+    </svg>
+    ${nodes.map((n) => topoNode(n, position(n.x, n.y, n.w) + ';height:' + n.h + 'px')).join('')}
+  </div>`
+  if (focused) {
+    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat']
+    const replacement = Array.from(topoView.querySelectorAll('button')).find((el) =>
+      keys.every((key) => el.dataset[key] === focused.dataset[key])
+    )
+    const next = replacement ?? topoView
+    next.focus({ preventScroll: true })
+  }
+}
+
+function memberCard(r: Row, liveList: string) {
   const { bot } = r
   const model = [bot.model, bot.effort && '(' + bot.effort + ')'].filter(Boolean).join(' ')
   const environment = [displayHost(bot.host), agentName(bot.agent), model].filter(Boolean).join(' · ')
@@ -1791,6 +2019,7 @@ function memberCard(r: Row) {
       <div><small>${t('todayTime')}</small><time class="profile-today" data-profile-bot="${esc(bot.id)}">${esc(duration(r.today))}</time></div>
       <div><small>${t('activeTime')}</small><time class="profile-elapsed">${r.timed.length ? esc(duration(r.elapsed)) : '—'}</time></div>
     </div>
+    ${liveList}
     <p class="profile-activity">${esc(notes.join(' · '))}</p>
     ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
     <div class="profile-foot"><small class="profile-hint">${t('historyPrompt')}</small>${jumpAction}</div>`
@@ -1826,7 +2055,10 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
     allParts.hidden = true
     button.setAttribute('aria-describedby', 'tipText')
   }
+  const topo = buildBotTopology(row, book, group.value, now, ui)
+  const nextSig = topo ? JSON.stringify([topo, ui.locale]) : undefined
   if (fromTick && !tip.hidden && hotMember === button) {
+    const topoEl = tip.querySelector<HTMLElement>('.profile-live-list')
     const todayEl = tip.querySelector<HTMLElement>('.profile-today')
     const elapsedEl = tip.querySelector<HTMLElement>('.profile-elapsed')
     const stateEl = tip.querySelector<HTMLElement>('.profile-badges .state')
@@ -1834,7 +2066,13 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
     const nextElapsed = row.timed.length ? duration(row.elapsed) : '—'
     const nextState =
       labelText(row.state) + (row.active.length > 1 ? ' ×' + ui.number(row.active.length) : '')
-    if (todayEl?.dataset.profileBot === row.bot.id && elapsedEl && stateEl?.textContent === nextState) {
+    if (
+      todayEl?.dataset.profileBot === row.bot.id &&
+      elapsedEl &&
+      stateEl?.textContent === nextState &&
+      topoEl?.dataset.topoSig === nextSig
+    ) {
+      if (topoEl) tickBranches(topoEl)
       if (todayEl.textContent !== nextToday) todayEl.textContent = nextToday
       if (elapsedEl.textContent !== nextElapsed) elapsedEl.textContent = nextElapsed
       return placeMemberCard(button)
@@ -1842,7 +2080,8 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
   }
   $('tipText').setAttribute('role', 'group')
   $('tipText').setAttribute('aria-label', row.bot.name)
-  updateActions($('tipText'), memberCard(row))
+  const liveList = topo ? renderLiveList(topo, nextSig!) : ''
+  updateActions($('tipText'), memberCard(row, liveList))
   tip.hidden = false
   if (changed) $('tipText').scrollTop = 0
   placeMemberCard(button)
@@ -2034,6 +2273,7 @@ function folderTrack({ id, name, color, rows }: FolderSection, rail: string) {
   )
 }
 function draw(rows: Row[]) {
+  if (viewport.hidden) return
   const vw = viewport.clientWidth
   const member = vw < 450 ? Math.max(78, Math.min(108, Math.round(vw * 0.29))) : vw < 850 ? 126 : 155
   const visible = vw - member - (vw < 510 ? 9 : 16)
@@ -2490,6 +2730,48 @@ tip.addEventListener('pointerenter', cancelDismiss)
 tip.addEventListener('pointerleave', () => {
   if (!pinned && interactiveMode) scheduleDismiss()
 })
+function highlightTopology(node: HTMLElement | null) {
+  const stage = topoView.querySelector<HTMLElement>('.topo-stage')
+  if (!stage) return
+  const edges = Array.from(stage.querySelectorAll<SVGGElement>('.topo-edge-group'))
+  const id = node?.dataset.topoId
+  const active = new Set<string>()
+  if (id) {
+    // Traverse each direction separately so reaching the Bot never activates siblings.
+    for (const upstream of [true, false]) {
+      const queue = [id]
+      for (const current of queue) {
+        active.add(current)
+        for (const { dataset: e } of edges) {
+          if ((upstream ? e.to : e.from) === current) queue.push((upstream ? e.from : e.to)!)
+        }
+      }
+    }
+  }
+  stage.classList.toggle('has-topo-focus', !!id)
+  stage
+    .querySelectorAll<HTMLElement>('[data-topo-id]')
+    .forEach((el) => el.classList.toggle('is-topo-active', active.has(el.dataset.topoId!)))
+  for (const edge of edges)
+    edge.classList.toggle('is-topo-active', active.has(edge.dataset.from!) && active.has(edge.dataset.to!))
+}
+const topologyNode = (target: EventTarget | null) =>
+  target instanceof Element ? target.closest<HTMLElement>('.topo-node[data-topo-id]') : null
+function topologyFocus(e: PointerEvent | FocusEvent) {
+  const node = topologyNode(e.target)
+  const related = topologyNode(e.relatedTarget)
+  if (node === related) return
+  if (e.type === 'pointerover' || e.type === 'focusin') {
+    if (node) highlightTopology(node)
+  } else if (!related) {
+    const selector = e.type === 'pointerout' ? ':focus-visible' : ':hover'
+    highlightTopology(topoView.querySelector<HTMLElement>('.topo-node' + selector))
+  }
+}
+topoView.addEventListener('pointerover', topologyFocus)
+topoView.addEventListener('pointerout', topologyFocus)
+topoView.addEventListener('focusin', topologyFocus)
+topoView.addEventListener('focusout', topologyFocus)
 const needsPillEl = $<HTMLButtonElement>('needsPill')
 const unreadPillEl = $<HTMLButtonElement>('unreadPill')
 needsPillEl.addEventListener('pointerenter', (e) => {
@@ -2525,7 +2807,7 @@ unreadPillEl.onclick = (e) => {
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot]'
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot],[data-switch-view]'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
@@ -2554,6 +2836,11 @@ function handleInteractiveAction(e: MouseEvent) {
   // Recheck at activation, including assistive clicks without key events.
   // A real pointer can also hit a visible edge of a partly clipped button.
   if (!e.detail && !centerHit(el)) return true
+  if (el.dataset.switchView === 'gantt' || el.dataset.switchView === 'topology') {
+    viewMode.set(el.dataset.switchView)
+    $('viewSwitch').querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()
+    return true
+  }
   if (el.dataset.openNeedsDrawer) {
     openNeedsDrawer()
     return true
@@ -2598,7 +2885,9 @@ tip.onclick = (e) => {
   void handleInteractiveAction(e)
   if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
 }
-$('overviewBoard').onclick = (e) => {
+$('overviewBoard').onclick = openBoardAction
+topoView.onclick = openBoardAction
+function openBoardAction(e: MouseEvent) {
   if (handleInteractiveAction(e)) return
   const botBtn = (e.target as Element).closest<HTMLButtonElement>('[data-open-bot]')
   if (botBtn?.dataset.openBot) {
@@ -3103,6 +3392,8 @@ async function sync(manual = false, open = false) {
     // Do not disguise an offline copy as a live response.
     try {
       const saved = await unpack(await orca.storage.get('attendance.v1'))
+      delete saved.activeItems
+      delete saved.sessionMeta
       if (n === revision && saved.at >= book.at) book = saved
     } catch {
       /* preserve last good view */
@@ -3134,6 +3425,9 @@ orca.document?.onDidChange(scheduleLayout)
 new ResizeObserver(() => {
   if (showTimeline && viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
+new ResizeObserver(() => {
+  if (!topoView.hidden && topoDir.value === 'TB') renderTopology(visibleRows)
+}).observe(topoView)
 window.addEventListener('resize', () => {
   scheduleLayout()
   checkToggleResize()
@@ -3384,6 +3678,8 @@ orca.on?.('theme', () => {
   if (refreshLanguage()) void sync()
 })
 if (orca.storage) {
+  void viewMode.read()
+  void topoDir.read()
   void readRange()
   void readFilters()
   void readShowOverview()
@@ -3396,6 +3692,8 @@ if (orca.storage) {
   void readDismissedReplies()
   orca.storage.onDidChange?.(({ key }) => {
     if (key === preference) void readPreference()
+    if (key === viewMode.key) void viewMode.read()
+    if (key === topoDir.key) void topoDir.read()
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
     if (key === showOverviewPreference) void readShowOverview()
@@ -3423,6 +3721,8 @@ document.addEventListener('visibilitychange', () => {
   void sync(false, true)
   if (orca.storage) {
     void readPreference()
+    void viewMode.read()
+    void topoDir.read()
     void readRange()
     void readFilters()
     void readShowOverview()
