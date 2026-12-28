@@ -166,7 +166,7 @@ test('workflow label replies cannot cross pieces or overwrite a reopened target'
   assert.equal(labels.text('b'), '…')
   other.apply(0, [{ basis: 'session', choices: [] }])
   other.finish(200)
-  assert.equal(labels.text('b'), 'No linked task')
+  assert.equal(labels.text('b'), 'No linked workflow')
   const newer = labels.begin('a', ['a'], 300)!
   newer.apply(0, [{ basis: 'turn', choices: [{ number: 13, title: 'Follow up' }] }])
   newer.finish(400)
@@ -7674,7 +7674,8 @@ test('workflow chains retain pruned hops, local replies and workers, with item a
           ('d3','job','r2','nested',NULL,'d2',NULL,NULL,'working','2026-01-03',NULL,NULL,'worker',NULL),
           ('d4','job','r3','other',NULL,NULL,NULL,NULL,'working','2026-01-03',NULL,'{"kind":"remote"}','standalone',NULL),
           ('d5','job','r4','window',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'start',NULL);`)
-      const data = workflowData(root)
+      let now = Date.parse('2026-02-03T00:00:00Z')
+      const data = workflowData(root, undefined, () => now)
       const directory = (await data.list()).bots.flatMap((b) => b.items)
       assert.equal(directory.length, 5)
       const chain = directory.find((i) => i.purpose === 'handoff')!
@@ -7682,7 +7683,22 @@ test('workflow chains retain pruned hops, local replies and workers, with item a
       assert.equal(chain.status, 'done')
       assert.equal(chain.end, Date.parse('2026-01-03'))
       assert.equal(chain.title, 'Question')
-      assert.equal(directory.find((i) => i.status === 'waiting')?.title, 'Second line token=[REDACTED]')
+      const old = directory.find((i) => i.status === 'unanswered')!
+      assert.equal(old.title, 'Second line token=[REDACTED]')
+      assert.equal(old.end, Date.parse('2026-02-02'))
+      assert.equal((await data.list()).bots.reduce((n, b) => n + b.active, 0), 2)
+      now--
+      const recent = (await data.list()).bots.flatMap((b) => b.items).find((i) => i.id === old.id)!
+      assert.equal(recent.status, 'waiting')
+      assert.equal(recent.end, 0)
+      now = Date.parse('2026-04-01')
+      const pruned = await data.graph(old.id)
+      assert.equal(pruned.edges[0].at, Date.parse('2026-02-01'))
+      assert.equal(pruned.edges[0].summary, 'Second line token=[REDACTED]')
+      assert.equal(pruned.edges[0].outcome, 'unanswered')
+      assert.equal(pruned.edges[0].mail, undefined)
+      assert.ok(pruned.nodes.every((n) => n.status === 'unanswered'))
+      assert.equal((await data.list()).bots.reduce((n, b) => n + b.active, 0), 2)
       assert.equal(directory.filter((i) => i.status === 'working').length, 2)
       const [time, peer, solo, turn] = await data.match([
         { sid: 'start', start: Date.parse('2026-01-01'), end: Date.parse('2026-01-02') },
@@ -7704,12 +7720,21 @@ test('workflow chains retain pruned hops, local replies and workers, with item a
         'reply'
       ])
       assert.equal(g.edges.find((e) => e.to === 'd1')?.from, chain.id + '_b_b')
+      assert.equal(g.edges.find((e) => e.id === 'msg_q')?.outcome, 'answered')
+      assert.equal(g.edges.find((e) => e.id === 'msg_a')?.at, Date.parse('2026-01-02'))
+      assert.equal(g.edges.find((e) => e.id === 'd1')?.at, Date.parse('2026-01-02'))
       assert.deepEqual(
         g.messages.map((m) => m.id),
         ['msg_q', 'msg_a']
       )
       assert.ok(!JSON.stringify(g).includes('sample-secret'))
       assert.equal((await data.message('msg_q')).body, '[REDACTED]')
+      orch.prepare("UPDATE bot_requests SET record=json_set(record,'$.request',?) WHERE message_id='msg_q'")
+        .run('Question\nCheck the mix\nBearer sample-secret')
+      const named = await data.graph(chain.id)
+      assert.equal(named.nodes[0].title, 'Question')
+      assert.equal(named.nodes.find(n => n.role === 'peer')?.title, 'Check the mix')
+      assert.ok(!JSON.stringify(named).includes('sample-secret'))
       const item = await data.graph('one')
       assert.ok(item.edges.some((e) => e.kind === 'question'))
       assert.equal(item.nodes.find((n) => n.id === 'd0')?.role, 'worker')
@@ -7736,7 +7761,12 @@ test('workflow chains retain pruned hops, local replies and workers, with item a
         ('d6','job','r2','sibling',NULL,NULL,NULL,NULL,'working','2026-01-03',NULL,NULL,'standalone',NULL);
         DROP TABLE bot_request_outcomes; DROP TABLE peer_mail_messages; DROP TABLE messages`)
       assert.ok((await data.graph(dispatch.id)).edges.some((e) => e.from === dispatch.id && e.to === 'd6'))
-      assert.ok((await data.graph(chain.id)).edges.some((e) => e.kind === 'question' && !e.mail))
+      const historical = await data.graph(chain.id)
+      assert.ok(historical.edges.some((e) => e.kind === 'question' && !e.mail))
+      assert.equal(historical.nodes[0].status, 'inactive')
+      assert.equal(historical.nodes[0].end, Date.parse('2026-01-02'))
+      now = Date.parse('2026-01-02T12:00:00Z')
+      assert.equal((await data.graph(chain.id)).nodes[0].status, 'working')
     } finally {
       bot.close()
       agent.close()

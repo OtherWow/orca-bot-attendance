@@ -170,27 +170,38 @@ type RequestRow = {
 }
 const hash20 = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 20)
 const rework = (text: string) => /返修|退修|返工|重做|修訂|rework|revision|reject/i.test(text)
-function requestWindow(rows: RequestRow[]) {
-  const status = rows.some((r) => r.awaiting === 1 || !r.outcome)
+function requestWindow(rows: RequestRow[], now: number) {
+  const latest = (r: RequestRow) => Math.max(r.at || 0, r.endedAt || 0)
+  // Age each open request independently. A new reply to another request must
+  // not make an old unanswered question active again.
+  const recent = (r: RequestRow) => latest(r) > 0 && now - latest(r) < 24 * 3600_000
+  const status = rows.some((r) => r.awaiting === 1 || (!r.outcome && recent(r)))
     ? 'working'
-    : rows.some((r) => r.outcome === 'unanswered')
+    : rows.some((r) => r.outcome === 'unanswered' && recent(r))
       ? 'waiting'
-      : 'done'
+      : rows.some((r) => r.outcome === 'unanswered')
+        ? 'unanswered'
+        : rows.some((r) => !r.outcome)
+          ? 'inactive'
+          : 'done'
   return {
     status,
     start: rows[0].at,
-    end: status === 'done' ? rows.reduce((end, r) => Math.max(end, r.endedAt || r.at), 0) : 0
+    end:
+      status === 'working' || status === 'waiting' ? 0 : rows.reduce((end, r) => Math.max(end, latest(r)), 0)
   }
 }
-function requestTitle(r: RequestRow) {
-  const first = r.req
+function requestTitle(r: RequestRow, fallback: string, parentTitle?: string) {
+  const lines = r.req
     .split(/\r?\n/)
-    .find((line) => line.trim())
-    ?.trim()
-  const fallback = r.toName
-    ? (r.purpose === 'question' ? '提问 · ' : '交接 · ') + r.toName
-    : clean(r.root, 12)
-  return clean(r.subject.trim() || first || fallback, 120)
+    .map((s) => s.trim())
+    .filter(Boolean)
+  const subject = r.subject.trim() || lines[0]
+  const specific =
+    parentTitle && subject?.slice(0, 120) === parentTitle
+      ? lines.find((line) => line.slice(0, 120) !== parentTitle && line !== '[REDACTED]')
+      : ''
+  return clean(specific || subject || r.toName || fallback, 120)
 }
 function append<T>(map: Map<string, T[]>, key: string, row: T) {
   if (!key) return
@@ -345,6 +356,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
 
   async function catalog(profileFile?: string) {
     const gaps: string[] = []
+    const now = clock()
     const [{ bots }, raw, history] = await Promise.all([
       profile(profileFile),
       querySqlite<Candidate>(
@@ -406,9 +418,9 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         purpose: rows.some((r) => r.purpose === 'handoff') ? 'handoff' : 'question',
         bot: 'local/' + owner,
         owner: owners.get(owner)!,
-        title: requestTitle(first),
+        title: requestTitle(first, owners.get(first.receiver) || owners.get(owner)!),
         sid: first.srcSid || sessionId(rootKey).split(':')[0],
-        ...requestWindow(rows)
+        ...requestWindow(rows, now)
       }
       items.push(chain)
       for (const r of rows) chainMail.set(r.id, chain)
@@ -523,7 +535,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         parent: workerRoots.get(d.creator_dispatch_id) === base ? d.creator_dispatch_id : base.id
       })
     }
-    return { items, bots, gaps, history, participants, workerRoots, contexts }
+    return { items, bots, gaps, history, participants, workerRoots, contexts, now }
   }
   async function journal(sids: string[], items: Candidate[], tools: boolean, gaps: string[]) {
     if (!sids.length) return indexTurns([], [])
@@ -710,8 +722,8 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
           bot: directory.has(id) ? 'local/' + id : '',
           owner: directory.get(id) || incoming[0]?.toName || outgoing?.fromName || clean(id),
           sid: incoming.find((r) => r.dstSid)?.dstSid || outgoing?.srcSid || '',
-          title: requestTitle(first),
-          ...requestWindow(incoming.length ? incoming : [first])
+          title: requestTitle(first, directory.get(id) || root.title, root.title),
+          ...requestWindow(incoming.length ? incoming : [first], data.now)
         },
         'bot_requests · ' + first.id,
         incoming[0]?.req
@@ -725,6 +737,12 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         from: botNode(r.sender),
         to: botNode(r.receiver),
         kind: rework(r.subject + ' ' + r.req) ? 'rework' : r.purpose,
+        at: r.at || index.get(r.id)?.at || 0,
+        summary: clean(r.req.trim() || r.subject, 400),
+        ...((r.outcome === 'answered' ||
+          r.outcome === 'unanswered' ||
+          r.outcome === 'posted' ||
+          r.outcome === 'dropped') && { outcome: r.outcome }),
         ...(index.has(r.id) && { mail: r.id })
       }
       hops.set(r.id, hop)
@@ -751,6 +769,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         id: w.id,
         from: retry ? w.retry! : w.parent!,
         to: w.id,
+        at: w.start,
         kind: retry ? 'rework' : 'dispatch'
       })
     }
@@ -760,7 +779,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       const worker = context && byWorker.get(context)
       let edge = hops.get(m.id)
       if (!edge && reply && m.type !== 'worker_done') {
-        edge = { id: m.id, from: reply.to, to: reply.from, kind: 'reply', mail: m.id }
+        edge = { id: m.id, from: reply.to, to: reply.from, kind: 'reply', mail: m.id, at: m.at }
         edges.push(edge)
       } else if (!edge && worker && (!m.task || worker.task === m.task) && (!m.run || worker.run === m.run)) {
         const done = m.type === 'worker_done'
@@ -769,13 +788,16 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
           from: done ? worker.id : worker.parent!,
           to: done ? worker.parent! : worker.id,
           kind: done ? 'reply' : 'dispatch',
+          at: m.at,
           mail: m.id
         }
         if (done) edges.push(edge)
         else {
           const link = edges.find((e) => e.id === worker.id)
-          if (link && !link.mail) link.mail = m.id
-          else edges.push(edge)
+          if (link && !link.mail) {
+            link.mail = m.id
+            link.at = m.at || link.at
+          } else edges.push(edge)
         }
       }
       if (edge)
@@ -1005,6 +1027,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         from,
         to,
         mail: m.id,
+        at: m.at,
         kind:
           m.reply || m.type === 'worker_done'
             ? 'reply'
@@ -1036,6 +1059,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
           id: c.id,
           from: retry ? c.retry! : c.parent,
           to: c.id,
+          at: c.start,
           kind: retry ? 'rework' : 'dispatch'
         })
       }

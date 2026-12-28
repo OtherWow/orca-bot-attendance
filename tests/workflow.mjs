@@ -93,6 +93,29 @@ const peer = { ...chat, id: 'peer', role: 'peer', purpose: undefined, owner: '�
   status: 'done', title: '核对采样率与响度' }
 const worker = { ...peer, id: 'worker', role: 'worker', owner: '704f5074-0000-4000-8000-000000000001',
   sid: '704f5074-0000-4000-8000-000000000001', dispatch: 'dispatch_demo', title: '导出音轨预览' }
+const reviewer = {
+  ...peer,
+  id: 'reviewer',
+  owner: '字幕审核组 · ' + 'LongName'.repeat(12),
+  sid: '',
+  status: 'unanswered',
+  start,
+  end: start,
+  title: '核对字幕格式',
+  request: '核对字幕格式',
+  input: '',
+  output: '',
+  evidence: [{ source: 'unknown', result: 'unknown', rules: [], ref: '—' }]
+}
+const archived = Array.from({ length: 3 }, (_, i) => ({
+  id: 'archived_' + i,
+  from: chat.id,
+  to: peer.id,
+  kind: 'question',
+  at: start + (4 + i) * 60000,
+  outcome: i === 2 ? 'unanswered' : 'answered',
+  summary: ['检查采样率', '再次确认声道数', '核对最终响度 <b>text</b>'][i]
+}))
 const directoryItems = [
   chat,
   edit,
@@ -410,7 +433,7 @@ async function checkLiveTip(page) {
   await waitLookup(3)
   assert.equal(await label.innerText(), '…')
   await release(2)
-  assert.equal(await label.innerText(), '未关联任务')
+  assert.equal(await label.innerText(), '未关联工作流')
   await older.hover()
   await waitLookup(4)
   assert.equal(await label.innerText(), '…')
@@ -480,22 +503,33 @@ async function checkSockets(page) {
       return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
     }
     const paths = Array.from(document.querySelectorAll('.cable'))
-    return paths.map((path, i) => {
+    return paths.map((path) => {
       const point = (length) => path.getPointAtLength(length).matrixTransform(path.getScreenCTM())
-      const out = center(document.querySelector('[data-out="' + i + '"]'))
-      const input = center(document.querySelector('[data-in="' + i + '"]'))
+      const outDot = document.querySelector('[data-out="' + path.dataset.output + '"]')
+      const inDot = document.querySelector('[data-in="' + path.dataset.input + '"]')
+      const out = center(outDot)
+      const input = center(inDot)
       const start = point(0),
         end = point(path.getTotalLength())
       return [
         Math.hypot(start.x - out.x, start.y - out.y),
         Math.hypot(end.x - input.x, end.y - input.y),
         Math.abs(point(1).y - start.y),
-        getComputedStyle(path).strokeDasharray
+        getComputedStyle(path).strokeDasharray,
+        Math.abs(out.x - outDot.closest('.node').getBoundingClientRect().right),
+        Math.abs(input.x - inDot.closest('.node').getBoundingClientRect().left),
+        [outDot, inDot].every(
+          (dot) => getComputedStyle(dot).backgroundColor === getComputedStyle(path).stroke
+        )
       ]
     })
   })
   assert.ok(
-    result.length && result.every(([a, b, dy]) => a < 0.6 && b < 0.6 && dy < 0.1),
+    result.length &&
+      result.every(
+        ([a, b, dy, , right, left, color]) =>
+          a < 0.6 && b < 0.6 && dy < 0.1 && right < 0.6 && left < 0.6 && color
+      ),
     JSON.stringify(result)
   )
   assert.ok(result.some((entry) => entry[3] !== 'none'))
@@ -548,6 +582,15 @@ async function checkStudio(page, theme) {
   await page.click('#filterToggle')
   await page.click('[data-action=clearFilters]')
   assert.equal(await page.locator('.node').count(), 4)
+  await page.selectOption('#task', 'u9001')
+  await page.selectOption('#session', 'sound')
+  assert.equal(await page.locator('.node').count(), 0)
+  assert.match(await page.innerText('#inspector'), /没有符合条件的节点/)
+  await page.keyboard.press('Escape')
+  await page.click('.no-nodes [data-action=clearFilters]')
+  assert.equal(await page.locator('.node').count(), 4)
+  assert.ok(await page.isVisible('#tabs [data-action=detail]'))
+  await page.click('#filterToggle')
   await page.click('#subject')
   assert.ok(await page.isHidden('#filtersPanel'))
   await page.click('[data-action="node:u9003"]')
@@ -557,6 +600,205 @@ async function checkStudio(page, theme) {
   await page.click('#filterToggle')
   await checkSockets(page)
   console.log('PASS socket alignment, node drag, auto-layout, inspector and filters', theme)
+}
+
+async function resizeCanvas(page, width, height) {
+  // Wait for the actual viewport resize before checking the next painted layout.
+  if (page.viewportSize().width === width && page.viewportSize().height === height) return
+  await page.evaluate(() => {
+    window.resized = false
+    window.addEventListener('resize', () => requestAnimationFrame(() => requestAnimationFrame(() => {
+      window.resized = true
+    })), { once: true })
+  })
+  await page.setViewportSize({ width, height })
+  await page.waitForFunction(() => window.resized)
+}
+async function checkLayout(page) {
+  const defects = await page.evaluate(() => {
+    const items = []
+    const visible = (el) => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
+    const elements = document.querySelectorAll(
+      'header,#actions,#catalog,.cat-filter,#tabs,#inspector,#tools,.round-list,.round-entry,.round-focus,' +
+        '.node-head,.node-stats,.node-widget,.node-preview,.node-ports,button:not(.cat-item,.cat-group),#reader nav'
+    )
+    for (const el of elements) {
+      if (!visible(el)) continue
+      // Output sockets straddle the card border. Their centers are checked in checkSockets.
+      const socket = el.matches('.node-ports') && el.querySelector('[data-out]')
+      const bleed = socket ? socket.offsetWidth / 2 + el.closest('.node').clientLeft : 0
+      if (
+        el.scrollWidth > el.clientWidth + bleed + 1 ||
+        (el.matches('button,.node-head') && el.scrollHeight > el.clientHeight + 1)
+      )
+        items.push([
+          el.className || el.id || el.dataset.action,
+          el.clientWidth,
+          el.scrollWidth,
+          el.clientHeight,
+          el.scrollHeight
+        ])
+    }
+    const cards = [...document.querySelectorAll('.node')].map((el) => el.getBoundingClientRect())
+    const selected = document.querySelector('.node.selected')?.getBoundingClientRect()
+    const viewport = document.querySelector('#viewport').getBoundingClientRect()
+    const tools = document.querySelector('#tools').getBoundingClientRect()
+    if (
+      selected &&
+      (selected.top < viewport.top ||
+        selected.left < viewport.left ||
+        selected.bottom > tools.top ||
+        selected.right > viewport.right)
+    )
+      items.push([
+        'selected node outside available canvas',
+        selected.toJSON(),
+        viewport.toJSON(),
+        tools.toJSON()
+      ])
+    const labels = [...document.querySelectorAll('.edge')]
+    for (const el of labels) {
+      const rect = el.getBoundingClientRect()
+      if (
+        el.classList.contains('crowded') ||
+        cards.some(
+          (r) => rect.left < r.right && rect.right > r.left && rect.top < r.bottom && rect.bottom > r.top
+        )
+      )
+        items.push(['label overlap', el.innerText])
+      cards.push(rect)
+    }
+    return items
+  })
+  assert.deepEqual(defects, [], JSON.stringify(page.viewportSize()) + ' ' + JSON.stringify(defects))
+}
+
+async function checkRounds(page, theme) {
+  const size = page.viewportSize()
+  const select = page.locator('#inspector [data-round]')
+  const focus = page.locator('#inspector .round-focus')
+  await page.click('#tabs [data-action=inspector]')
+  const cable = await page
+    .locator('.cable.back')
+    .first()
+    .evaluate((path) => {
+      const point = path.getPointAtLength(path.getTotalLength() * 0.3).matrixTransform(path.getScreenCTM())
+      return { x: point.x, y: point.y }
+    })
+  await page.mouse.move(cable.x, cable.y)
+  assert.equal(await page.locator('.socket.hover').count(), 2)
+  assert.equal(await page.locator('.edge.hover').count(), 1)
+  await page.mouse.click(cable.x, cable.y)
+  assert.equal(await focus.locator('button').innerText(), '查看原文')
+  assert.equal(await select.count(), 0)
+  assert.match(await focus.innerText(), /回复.*确认/s)
+  assert.equal(await page.locator('.edge-pop').count(), 0)
+  await checkLayout(page)
+  await page.screenshot({ path: join(dir, theme + '-reply.png') })
+  await page.click('#tabs [data-action=inspector]')
+  await page.click('.edge [data-action="edge:msg_3"]')
+  await select.waitFor()
+  assert.equal(await select.locator('option').count(), 4)
+  assert.ok(await focus.locator('[data-action="prompt:msg_3"]').isVisible())
+  await select.selectOption('archived_0')
+  assert.match(await focus.innerText(), /第 2 轮.*已回复.*18:21:00.*检查采样率/s)
+  assert.match(await focus.innerText(), /仅保留摘要/)
+  assert.equal(await focus.locator('[data-action^="prompt:"]').count(), 0)
+  await page.click('.round-entry[data-action="edge:archived_1"]')
+  assert.equal(await select.inputValue(), 'archived_1')
+  assert.match(await focus.innerText(), /第 3 轮.*18:22:00.*再次确认声道数/s)
+  assert.equal(await page.locator('.round-entry[aria-current=true]').count(), 1)
+  await page.click('.round-entry[data-action="edge:archived_2"]')
+  assert.match(await focus.innerText(), /第 4 轮.*未回复.*18:23:00.*核对最终响度 <b>text<\/b>/s)
+  assert.equal(await focus.locator('b').count(), 0)
+  assert.doesNotMatch(await focus.innerText(), /检查采样率|再次确认声道数/)
+  assert.match(await page.innerText('.edge.is-selected'), /4\/4/)
+  await checkContrast(page, theme, '#inspector,.edge')
+  await page.screenshot({ path: join(dir, theme + '-rounds.png') })
+  await page.click('[data-action="expand:peer"]')
+  const preview = page.locator('[data-action="node:peer"] .node-preview')
+  assert.doesNotMatch(await preview.innerText(), /核对采样率与响度|未知/)
+  assert.match(await preview.innerText(), /核对每条音轨/)
+  assert.ok(await preview.evaluate((el) => el.scrollHeight > el.clientHeight))
+  await page.click('[data-action=locate]')
+  await preview.hover()
+  const zoom = await page.innerText('#zoom')
+  await page.mouse.wheel(0, 100)
+  await page.waitForFunction(() => document.querySelector('.node-preview').scrollTop > 0)
+  assert.equal(await page.innerText('#zoom'), zoom)
+  await preview.evaluate((el) => (el.scrollTop = 0))
+  await page.click('[data-action=fit]')
+  await checkSockets(page)
+  await page.screenshot({ path: join(dir, theme + '-preview.png') })
+  for (const [width, height] of [
+    [1920, 822],
+    [1280, 720],
+    [1100, 680],
+    [1024, 700],
+    [860, 650],
+    [680, 700],
+    [390, 780],
+    [320, 640],
+    [280, 620]
+  ]) {
+    await resizeCanvas(page, width, height)
+    await checkLayout(page)
+    await checkSockets(page)
+    if ([1920, 390].includes(width))
+      await page.screenshot({ path: join(dir, theme + '-rounds-' + width + '.png') })
+  }
+  await page.setViewportSize(size)
+  await page.click('[data-action=fit]')
+  await page.click('[data-action="expand:peer"]')
+  await page.click('[data-action="node:reviewer"]')
+  assert.doesNotMatch(
+    await page.innerText('#inspector'),
+    /00:00:00|—|交付要求|最新进展|收到的消息|发出的消息|对比指令|原始要求/
+  )
+  assert.equal(await page.locator('#tabs [data-action=code], #tabs [data-action=draft]').count(), 0)
+  if (await page.isHidden('#catalog')) await page.click('#catalogToggle')
+  console.log('PASS per-round summaries, fan-out, scrollable previews and 280–1920px layout', theme)
+}
+
+async function checkLocales(page, theme) {
+  const size = page.viewportSize()
+  const locale = async (tag) =>
+    page.evaluate(
+      ([tag, theme]) => {
+        window.orca.locale = tag
+        window.events.theme({ colorScheme: theme })
+      },
+      [tag, theme]
+    )
+  await page.click('.edge [data-action="edge:msg_1"]')
+  await page.selectOption('#inspector [data-round]', 'msg_2')
+  for (const [tag, label] of [
+    ['en', 'View message'],
+    ['zh-Hant', '檢視原文']
+  ]) {
+    await locale(tag)
+    assert.equal(await page.innerText('.round-focus button'), label)
+    for (const [width, height] of [
+      [1450, 820],
+      [1100, 700],
+      [768, 600],
+      [390, 740],
+      [280, 620]
+    ]) {
+      await resizeCanvas(page, width, height)
+      await checkLayout(page)
+      await checkSockets(page)
+    }
+    await page.screenshot({ path: join(dir, theme + '-' + tag + '-compact.png') })
+    await page.click('.round-focus button')
+    await page.waitForSelector('#body')
+    await checkLayout(page)
+    await page.click('#reader [data-action=close]')
+    await page.setViewportSize(size)
+  }
+  await locale('zh-Hans')
+  await page.click('[data-action="node:u9003"]')
+  console.log('PASS localized edge selection, responsive reader and keyboard controls', theme)
 }
 
 async function checkChat(page, theme) {
@@ -570,24 +812,40 @@ async function checkChat(page, theme) {
   await page.click('[data-action="pick:chain_demo"]')
   await page.waitForSelector('.node.chat.selected')
   assert.doesNotMatch(await page.innerText('#subject'), /#0/)
-  assert.match(await page.innerText('.node.peer'), /协作者/)
+  assert.match(await page.locator('.node.peer').first().innerText(), /协作者/)
   assert.match(await page.innerText('.node.worker strong'), /子任务 · 704f5074/)
-  assert.match(await page.innerText('.node.chat'), /提问出/)
-  assert.match(await page.innerText('.node.peer'), /回复出/)
+  assert.match(await page.innerText('.node.chat'), /发起提问/)
+  assert.match(await page.locator('.node.peer').first().innerText(), /发出回复/)
+  assert.equal(await page.locator('.node.chat [data-out]').count(), 1)
+  assert.equal(await page.locator('.node.chat [data-in]').count(), 1)
+  const lanes = await page.evaluate(() => {
+    const boxes = [...document.querySelectorAll('.node')].map((n) => n.getBoundingClientRect())
+    const top = Math.min(...boxes.map((b) => b.top))
+    const bottom = Math.max(...boxes.map((b) => b.bottom))
+    return [...document.querySelectorAll('.edge-pill.amber')].map((pill) => {
+      const rect = pill.getBoundingClientRect()
+      return rect.bottom < top ? 'above' : rect.top > bottom ? 'below' : 'overlap'
+    })
+  })
+  assert.deepEqual(lanes.sort(), ['above', 'below'])
+  assert.equal(await page.locator('[data-action="expand:reviewer"]').count(), 0)
+  assert.match(await page.innerText('[data-action="node:reviewer"]'), /未回复/)
+  assert.doesNotMatch(await page.innerText('[data-action="node:reviewer"]'), /00:00:00|未知/)
   await page.fill('#catalogSearch', '')
   await page.click('[data-action="catalogFilter:all"]')
   await page.mouse.move(0, 0)
   await checkSockets(page)
   await checkContrast(page, theme, '#catalog, .node, #inspector, #tools')
   await page.screenshot({ path: join(dir, theme + '-chat.png') })
+  await checkRounds(page, theme)
   await page.click('.node.worker')
+  await page.click('#inspector .metadata summary')
   const code = page.locator('#inspector code').first()
   assert.equal(await code.innerText(), '704f5074…')
   assert.equal(await code.getAttribute('title'), worker.sid)
   await page.locator('#inspector .copy-id').first().click()
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), worker.sid)
-  await page.click('#tabs [data-action=draft]')
-  assert.match(await page.innerText('#draft'), /仅事项/)
+  assert.equal(await page.locator('#tabs [data-action=draft]').count(), 0, 'no unusable rule editor on chats')
   assert.equal(await page.locator('#name').count(), 0)
   console.log('PASS catalog source filters, read-only chat chain, short worker and ID copy', theme)
 }
@@ -880,15 +1138,43 @@ try {
         match: async (targets) => targets.map((t) => associate([edit, prior, audio], t)),
         list: async () => directory,
         graph: async (id) => {
-          if (id === chat.id) return {
-            selected: id, line: id, nodes: [chat, peer, worker], gaps: [], receiptDir: '',
-            edges: [
-              { id: 'msg_3', kind: 'question', from: chat.id, to: peer.id, mail: 'msg_3' },
-              { id: 'dispatch_demo', kind: 'dispatch', from: peer.id, to: worker.id },
-              { id: 'msg_5', kind: 'reply', from: peer.id, to: chat.id, mail: 'msg_5' }
-            ],
-            messages: [msg('msg_3', chat, peer, chat.title, 'question'), msg('msg_5', peer, chat, '确认', 'status', 'msg_3')]
-          }
+          if (id === chat.id)
+            return {
+              selected: id,
+              line: id,
+              nodes: [
+                chat,
+                {
+                  ...peer,
+                  output: '',
+                  input: '',
+                  request: peer.title + '\n' + '核对每条音轨的响度、采样率及首尾静音。\n'.repeat(14)
+                },
+                worker,
+                reviewer
+              ],
+              gaps: [],
+              receiptDir: '',
+              edges: [
+                { id: 'msg_3', kind: 'question', from: chat.id, to: peer.id, mail: 'msg_3' },
+                ...archived,
+                {
+                  id: 'fanout',
+                  kind: 'question',
+                  from: chat.id,
+                  to: reviewer.id,
+                  at: start,
+                  summary: reviewer.title
+                },
+                { id: 'dispatch_demo', kind: 'dispatch', from: peer.id, to: worker.id },
+                { id: 'msg_5', kind: 'reply', from: peer.id, to: chat.id, mail: 'msg_5' },
+                { id: 'earlier_reply', kind: 'reply', from: reviewer.id, to: chat.id, at: start - 1000 }
+              ],
+              messages: [
+                msg('msg_3', chat, peer, chat.title, 'question'),
+                msg('msg_5', peer, chat, '确认', 'status', 'msg_3')
+              ]
+            }
           const linked = nodes.some((n) => n.id === id)
           return {
             selected: id,
@@ -1031,6 +1317,8 @@ try {
     assert.equal(await draftActive(), 'false')
     await shot(canvas, 'canvas')
     await checkStudio(canvas, theme)
+    await checkLocales(canvas, theme)
+    assert.deepEqual(reads, ['msg_2', 'msg_2'], 'only opening a message loads its body, once per locale')
     const transform = () => canvas.locator('#world').evaluate((el) => el.style.transform)
     const before = await transform()
     await canvas.mouse.move(100, 230)
@@ -1046,7 +1334,9 @@ try {
     await click('fit')
     assert.equal(await transform(), before)
     await click('expand:u9003')
-    assert.match(await text('.node.selected'), /收起/)
+    assert.match(await text('.node.selected'), /收起摘要/)
+    assert.equal(await text('.node.selected .node-preview p'), edit.output)
+    await checkSockets(canvas)
     await click('expand:u9003')
     await click('filters')
     for (const id of ['task', 'line', 'session', 'run']) {
@@ -1091,18 +1381,19 @@ try {
     await canvas.waitForFunction(() => document.querySelectorAll('[data-action^="restore:"]').length === 1)
     assert.equal(store.size, 2)
     await canvas.mouse.move(0, 0)
-    assert.ok(await canvas.isHidden('.edge [data-round]'))
+    assert.equal(await canvas.locator('.edge-pop,.edge select,.edge [data-action^="prompt:"]').count(), 0)
     await canvas.focus('[data-action="edge:msg_1"]')
-    await canvas.keyboard.press('Tab')
-    assert.ok(await canvas.isVisible('.edge-pop [data-action="prompt:msg_1"]:focus'))
-    await canvas.hover('[data-action="edge:msg_1"]')
+    await canvas.keyboard.press('Enter')
+    await canvas.waitForSelector('#inspector [data-round]:focus')
     await canvas.locator('[data-round]').selectOption('msg_2')
-    await canvas.waitForSelector('.edge [data-action="prompt:msg_2"]')
+    await canvas.waitForSelector('.round-focus [data-action="prompt:msg_2"]')
+    assert.match(await text('.round-focus'), /第二轮 · 修订时间码与片尾/)
+    assert.equal(await canvas.locator('.round-entry[aria-current=true]').getAttribute('data-action'),'edge:msg_2')
     await canvas.locator('[data-round]').selectOption('msg_1')
     await click('edge:msg_1')
     await canvas.mouse.move(0, 0)
-    assert.equal(await draftActive(), 'false')
-    await canvas.locator('.edge [data-action="prompt:msg_1"]').click()
+    assert.equal(await text('#tabs strong'), '消息详情')
+    await canvas.locator('.round-focus [data-action="prompt:msg_1"]').click()
     await canvas.waitForSelector('#body')
     await click('next')
     await canvas.locator('#body').filter({ hasText: '[REDACTED]' }).waitFor()
@@ -1128,6 +1419,7 @@ try {
     await click('previous')
     await canvas.locator('#body').filter({ hasText: '6 帧' }).waitFor()
     await click('close')
+    await click('node:u9003')
     for (const [id, label] of [
       ['msg_3', '仅摘要'],
       ['msg_4', '残缺'],

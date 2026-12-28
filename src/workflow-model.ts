@@ -174,6 +174,9 @@ export type Edge = {
   to: string
   kind: 'handoff' | 'question' | 'rework' | 'dispatch' | 'reply'
   mail?: string
+  at?: number
+  summary?: string
+  outcome?: 'answered' | 'unanswered' | 'posted' | 'dropped'
 }
 export type Graph = {
   selected: string
