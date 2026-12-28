@@ -228,7 +228,7 @@ try {
   await page.locator('button.member').first().waitFor()
   assert.equal(await page.title(), 'Bot dashboard')
   assert.equal(await text('#updated'), '14:00:00')
-  assert.match(await text('#notice'), /Local group members not synced · 1 host not covered/)
+  assert.equal(await page.locator('#notice').count(), 0)
   assert.equal(await text('#active'), '1 active · 2 parallel')
   assert.equal(await page.locator('#board #tools .filter-group #filter').count(), 1)
   assert.equal(await page.locator('#tools + #filters').count(), 1)
@@ -278,7 +278,7 @@ try {
       assert.equal(await page.getAttribute('#search', 'placeholder'), dict.search)
       assert.equal(await page.getAttribute('#chart', 'aria-label'), dict.chart)
       assert.equal(await text('.scale .member strong'), dict.member)
-      assert.ok((await text('#notice')).includes(dict.warnMembers))
+      assert.equal(await page.locator('#notice').count(), 0)
       assert.equal(await page.locator('button.member').first().locator('span').textContent(), name)
       assert.equal(await page.evaluate(() => window.mock.reports.at(-1)), locale)
       const missing = await page.evaluate(() =>
@@ -506,26 +506,24 @@ async function checkRetention(page, change) {
     page.evaluate(() => {
       const rect = (s) => document.querySelector(s).getBoundingClientRect()
       return {
-        height: rect('#notice').height,
         space: rect('#overviewBoard').top - rect('header').bottom,
         gap: parseFloat(getComputedStyle(document.querySelector('main')).rowGap)
       }
     })
-  for (const [locale, dict] of Object.entries(dictionaries)) {
+  for (const locale of Object.keys(dictionaries)) {
     await change(locale === 'zh-Hans' ? 'zh-CN' : locale)
     assert.equal(await page.getAttribute('html', 'lang'), locale)
     for (const warned of [true, false]) {
       syncLocal(book, { roster, members: warned ? null : [], turns: [], page: null }, now)
       assert.equal(book.history.length, 1800)
       await loadSnapshot(page, book)
-      const { height, space, gap } = await layout()
-      assert.equal(await page.textContent('#notice'), warned ? dict.warnMembers : '')
-      assert.equal(await page.isVisible('#notice'), warned)
-      assert.ok(warned ? height > 0 : height === 0)
-      assert.equal(space, warned ? height + 2 * gap : gap)
+      assert.equal(await page.locator('#notice').count(), 0)
+      assert.equal(await page.locator('#localSync.late').count(), Number(warned))
+      const { space, gap } = await layout()
+      assert.equal(space, gap)
       if (locale === 'zh-Hans')
         await page.screenshot({ path: pathFor('zh-CN', 'dark', 1280, warned ? '1800-warning' : '1800') })
-      console.log('PASS', locale, '1800 records, notice height', height, 'header to overview', space)
+      console.log('PASS', locale, '1800 records, warning', warned, 'header to overview', space)
     }
   }
 }

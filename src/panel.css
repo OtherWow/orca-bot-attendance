@@ -150,14 +150,6 @@ footer,
   padding: 0 14px;
   gap: 10px;
 }
-#notice:empty {
-  display: none;
-}
-#notice {
-  color: var(--gold);
-  margin: 12px 4px 0;
-  line-height: 1.7;
-}
 #board {
   margin-top: 16px;
 }
@@ -744,10 +736,6 @@ button:disabled {
 }
 #filters label:focus-within {
   border-color: var(--blue);
-}
-#notice {
-  margin: 0 6px;
-  font-size: 11.5px;
 }
 #board {
   margin: 0;

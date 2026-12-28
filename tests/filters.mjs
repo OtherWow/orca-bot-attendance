@@ -76,6 +76,9 @@ try {
   page.setDefaultTimeout(3500)
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text())
+  })
   await context.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
     if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'topology.ts', 'i18n.ts', 'locales.ts'].includes(f))
@@ -310,6 +313,21 @@ try {
     await page.click('#refresh')
     await page.locator('#refresh:enabled').waitFor()
   }
+  async function checkHeader(expectedLate) {
+    assert.equal(await page.locator('#notice').count(), 0)
+    const late = await page.locator('#localSync:visible, #peerSync:visible').evaluateAll((stamps) =>
+      Object.fromEntries(stamps.map((el) => [el.id, el.classList.contains('late')]))
+    )
+    assert.deepEqual(late, expectedLate)
+    const { space, gap } = await page.evaluate(() => {
+      const rect = (s) => document.querySelector(s).getBoundingClientRect()
+      return {
+        space: rect('#overviewBoard').top - rect('header').bottom,
+        gap: parseFloat(getComputedStyle(document.querySelector('main')).rowGap)
+      }
+    })
+    assert.equal(space, gap)
+  }
   async function checkFolders() {
     const member = bot('local', 'Amber')
     const outside = bot('local', 'Blue')
@@ -523,17 +541,22 @@ try {
     )
   }
   await checkFolders()
-  const interrupted = '同步中断，显示上次记录'
+  const healthy = pack({ ...book, warnings: [], localWarnings: [], remoteWarnings: [] })
+  await refreshSnapshot(healthy)
+  await checkHeader({ localSync: false, peerSync: false })
+  const lastGoodRows = await rows.evaluateAll((els) => els.map((el) => el.dataset.bot))
   const oversized = pack({ ...pending, padding: '大'.repeat(700_000) })
   assert.ok(oversized.length < 10_000)
   await refreshSnapshot(oversized)
-  assert.ok((await page.innerText('#notice')).includes(interrupted))
+  await checkHeader({ localSync: true, peerSync: true })
   assert.equal(await rows.count(), book.bots.length, 'oversized snapshot must preserve the last good view')
+  assert.deepEqual(await rows.evaluateAll((els) => els.map((el) => el.dataset.bot)), lastGoodRows)
   assert.deepEqual(errors, [])
 
   // An offline panel can read a pre-upgrade snapshot directly, bypassing the worker.
   const cached = pack({
     ...book,
+    localAt: now - 1000,
     history: Array.from({ length: 1800 }, (_, i) => {
       const end = now - i * 60000
       return { bot: local.id, sid: 'h' + i, group: '', start: end - 30000, end, until: end, result: 'done' }
@@ -542,7 +565,9 @@ try {
   })
   await page.evaluate((v) => localStorage.setItem('attendance.v1', JSON.stringify(v)), cached)
   await refreshSnapshot(oversized)
-  assert.equal(await page.innerText('#notice'), '本机轮次记录已截断 · ' + interrupted)
+  await checkHeader({ localSync: true, peerSync: true })
+  assert.equal(await page.textContent('#updated'), '13:59:59', 'offline fallback must load the cached snapshot')
+  assert.equal(await rows.count(), book.bots.length)
   await page.evaluate(() => localStorage.removeItem('attendance.v1'))
 
   const end = now - 600_000
@@ -555,7 +580,8 @@ try {
   unusual.padding = 'x'.repeat(2_000_000 - Buffer.byteLength(JSON.stringify(unusual)))
   await refreshSnapshot(pack(unusual))
   assert.equal(await rows.count(), 1, 'a snapshot exactly at the byte limit must load')
-  assert.ok(!(await page.innerText('#notice')).includes(interrupted))
+  await checkHeader({ localSync: false })
+  assert.equal(await page.innerText('#count'), '1 个 Bot')
   for (const selector of ['button.member', '#incomplete']) {
     await page.click(selector)
     assert.equal(await page.locator('#detail .event-top').getByText('已结束', { exact: true }).count(), 1)
@@ -570,14 +596,19 @@ try {
     pack({ ...book, warnings: false })
   ]) {
     await refreshSnapshot(invalid)
-    assert.ok((await page.innerText('#notice')).includes(interrupted))
+    await checkHeader({ localSync: true })
     assert.equal(await rows.count(), 1)
+    assert.equal(await rows.first().getAttribute('data-bot'), local.id)
   }
+  await refreshSnapshot(healthy)
+  await checkHeader({ localSync: false, peerSync: false })
   await refreshSnapshot(pack(book))
+  await checkHeader({ localSync: true, peerSync: true })
   assert.deepEqual(errors, [])
   assert.equal(await rows.count(), book.bots.length)
+  assert.equal(await page.innerText('#count'), book.bots.length + ' 个 Bot')
+  assert.ok(await page.isHidden('#empty'))
   console.log('PASS snapshot size and shape limits, recovery and safe record labels')
-  assert.equal(await page.innerText('#notice'), book.warnings.join(' · '))
   assert.equal(await page.textContent('#host option[value="peer"]'), '配对 · Orchid')
   await page.click('#filter')
   await page.fill('#search', 'orchid')
@@ -902,7 +933,8 @@ try {
   await page.fill('#search', team.search)
   await page.selectOption('#host', team.host)
   assert.equal(await page.innerText('#heading'), '配对 · Orchid · 今日工作时段')
-  assert.equal(await page.innerText('#notice'), '配对主机未覆盖 · 共同提示 · 同步异常，等待重试')
+  await checkHeader({ peerSync: true })
+  assert.equal(await page.innerText('#count'), '4 / 5 个 Bot')
   await page.selectOption('#group', team.group)
   await page.selectOption('#state', team.state)
   assert.deepEqual(await saved(), { ...team, sort: 'state' })
@@ -975,7 +1007,10 @@ try {
 
   await page.click('#filter')
   await page.selectOption('#host', 'local')
-  assert.equal(await page.innerText('#notice'), '本机群成员名册未同步 · 共同提示 · 同步异常，等待重试')
+  await checkHeader({ localSync: true })
+  assert.equal(await page.innerText('#heading'), '本机 · 今日工作时段')
+  assert.equal(await page.innerText('#count'), '0 / 1 个 Bot')
+  assert.equal(await page.innerText('#empty'), '没有符合筛选条件的 Bot')
   const switched = { ...team, host: 'local', group: '' }
   assert.deepEqual(await saved(), switched)
   await reload()
@@ -985,12 +1020,18 @@ try {
   assert.equal(await rows.count(), book.bots.length)
   await page.click('#filter')
   await page.selectOption('#group', 'home')
-  assert.equal(await page.innerText('#notice'), '本机群成员名册未同步 · 共同提示 · 同步异常，等待重试')
+  await checkHeader({ localSync: true })
+  assert.equal(await page.innerText('#heading'), '本机组 · 今日工作时段')
+  assert.equal(await page.innerText('#count'), '1 个 Bot')
+  assert.ok(await page.isHidden('#empty'))
   assert.deepEqual(await saved(), { ...defaults, group: 'home' })
   await page.selectOption('#host', 'local')
   assert.deepEqual(await saved(), { ...defaults, group: 'home', host: 'local' })
 
   await change({ ...team, host: '', group: 'partial' })
+  await checkHeader({ peerSync: true })
+  assert.equal(await page.innerText('#count'), '名册待核实')
+  assert.match(await page.innerText('#empty'), /配对主机没有返回群成员名册。/)
   await page.locator('#empty').getByText('查看该主机全部 Bot').click()
   const allPeer = { ...defaults, host: 'peer', sort: 'name' }
   assert.deepEqual(await saved(), allPeer)

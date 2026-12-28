@@ -881,19 +881,6 @@ function renderPanel() {
     t('localCheck') + ' · ' + (localStamp ? day(localStamp) + ' ' + clock(localStamp) : t('notYet'))
   for (const b of ranges) b.setAttribute('aria-pressed', String(b.dataset.range === range))
   const incomplete = scope && !scope.complete
-  const scopedWarnings = origin === 'local' ? book.localWarnings : book.remoteWarnings
-  const otherWarnings = origin === 'local' ? book.remoteWarnings : book.localWarnings
-  const info = book.warnings
-    .filter((w) => !book.native || !origin || !otherWarnings?.includes(w) || scopedWarnings?.includes(w))
-    .map(ui.warning)
-  if (book.dispatchIssue && (!origin || origin === 'local')) info.push(t('localOwnership'))
-  if (failed) info.push(t('interrupted'))
-  else if (showPeer && peerOld && !book.peerPending && !book.remoteWarnings?.length)
-    info.push(t('peerUnknown'))
-  if (!summary.active && summary.uncertain && summary.unverified && !info.length && !book.peerPending)
-    info.push(t('botStatuses', { bots: botsText(summary.unverified) }))
-  if (incomplete) info.push(scope.name + ' · ' + t('incompleteGroup'))
-  $('notice').textContent = info.join(' · ')
   $('count').textContent =
     incomplete && !list.length
       ? t('rosterUnverified')

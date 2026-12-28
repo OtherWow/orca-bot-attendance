@@ -214,7 +214,8 @@ try {
   if (remote) {
     await page.click('#filter')
     await page.selectOption('#group', remote.id)
-    assert.match(await page.innerText('#notice'), /未同步/)
+    assert.equal(await page.locator('#notice').count(), 0)
+    assert.equal(await page.innerText('#empty button'), '查看该主机全部 Bot')
     await page.click('#empty button')
     assert.equal(await rows.count(), book.bots.filter((b) => b.host === remote.host).length)
   }
