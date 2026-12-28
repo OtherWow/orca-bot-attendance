@@ -48,6 +48,24 @@ export type NeedRecord = {
   end: number
   snoozedUntil?: number
 }
+// Live panel metadata only. Neither collection belongs in the attendance ledger.
+export type BotTask = {
+  uid: string
+  number: number
+  bot: string
+  group: string
+  chatId: string
+  status: 'working' | 'needs_you' | 'waiting'
+  title?: string
+  dispatches?: string[]
+}
+export type SessionMeta = {
+  title?: string
+  dispatch?: string
+  itemUid?: string
+  parentSid?: string
+  workspace?: string
+}
 export type UnreadReply = {
   key: string
   bot: string
@@ -114,6 +132,8 @@ export type Book = {
   pauses?: Span[]
   needsYou?: NeedRecord[]
   unreadReplies?: UnreadReply[]
+  activeItems?: BotTask[]
+  sessionMeta?: Record<string, SessionMeta>
   at: number
   warnings: string[]
 }

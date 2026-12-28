@@ -76,7 +76,7 @@ async function createView(initial = {}) {
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
     if (
-      !['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'locales.ts', 'i18n.ts'].includes(f)
+      !['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'topology.ts', 'locales.ts', 'i18n.ts'].includes(f)
     )
       return route.abort()
     const raw = await readFile('src/' + f, 'utf8')
@@ -135,7 +135,7 @@ async function createView(initial = {}) {
             if (name === 'attendance.release')
               return {
                 stage: 'installing',
-                current: '1.6.2',
+                current: '1.6.3',
                 version: '2.0.0',
                 message: { key: 'stale' },
                 notes: '',
@@ -230,11 +230,50 @@ try {
   assert.equal(await text('#updated'), '14:00:00')
   assert.match(await text('#notice'), /Local group members not synced · 1 host not covered/)
   assert.equal(await text('#active'), '1 active · 2 parallel')
+  assert.equal(await page.locator('#board #tools .filter-group #filter').count(), 1)
+  assert.equal(await page.locator('#tools + #filters').count(), 1)
   await page.click('#filter')
   for (const [locale, dict] of Object.entries(dictionaries)) {
     for (const theme of ['dark', 'light']) {
       await change(locale, theme)
       assert.equal(await page.title(), dict.title)
+      assert.equal(await page.getAttribute('#viewSwitch', 'aria-label'), dict.viewSwitchAria)
+      assert.deepEqual(await page.locator('#viewSwitch button').allTextContents(), [
+        dict.viewGantt,
+        dict.viewTopology
+      ])
+      await page.click('#viewSwitch [data-switch-view="topology"]')
+      assert.equal(await text('#topoDirBtn'), '⇄ ' + dict.topoDirLR)
+      assert.equal(await page.getAttribute('#topoDirBtn', 'title'), dict.topoDirHint)
+      await page.click('#topoDirBtn')
+      assert.equal(await text('#topoDirBtn'), '⇅ ' + dict.topoDirTB)
+      await page.selectOption('#sort', 'name')
+      for (const width of [280, 390, 600, 650, 720, 860, 1440]) {
+        await page.setViewportSize({ width, height: 820 })
+        await page.evaluate(
+          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        )
+        await check(locale + ' ' + theme + ' topology ' + width, [
+          'html',
+          '#tools',
+          '.topo-bar-meta',
+          '.tools-right',
+          '#viewSwitch',
+          '#filter',
+          '#clearFilters',
+          '#topoView',
+          '.topo-node',
+          'footer'
+        ])
+        if (width >= 600) {
+          const dir = await page.locator('#topoDirBtn').boundingBox()
+          const toggle = await page.locator('#toggleTimelineBar').boundingBox()
+          assert.ok(Math.abs(dir.y - toggle.y) <= 3, locale + ' ' + width + ' topology row wrapped')
+        }
+      }
+      await page.selectOption('#sort', 'state')
+      await page.click('#topoDirBtn')
+      await page.click('#viewSwitch [data-switch-view="gantt"]')
       assert.equal(await page.getAttribute('html', 'lang'), locale)
       assert.equal(await page.getAttribute('#search', 'placeholder'), dict.search)
       assert.equal(await page.getAttribute('#chart', 'aria-label'), dict.chart)
@@ -335,7 +374,7 @@ try {
   await page.evaluate(() =>
     window.mock.release({
       stage: 'available',
-      current: '1.6.2',
+      current: '1.6.3',
       version: '2.0.0',
       message: { key: 'available', values: { version: '2.0.0' } },
       notes: { key: 'autoUpdate' }

@@ -12,9 +12,12 @@ import {
   validTime,
   type Bot,
   type BotFolder,
+  type BotTask,
   type Group,
+  type Identity,
   type Point,
   type Sample,
+  type SessionMeta,
   type Signal
 } from './model.ts'
 
@@ -187,6 +190,14 @@ export type RawNeedInterval = {
   end: number
   snoozedUntil?: number
 }
+export type RawActiveItem = Omit<BotTask, 'bot' | 'group'> & { botId: string }
+export type WorkerContextRow = {
+  sid: string
+  dispatchId: string
+  parentSid?: string
+  itemUid?: string
+  taskTitle?: string
+}
 export type GroupOwnerTurn = { gid: string; sid: string; at: number }
 export type LocalTurn = {
   parent?: string
@@ -232,6 +243,9 @@ export type Inputs = {
   turns: LocalTurn[] | null
   page: Page | null
   needsYou?: RawNeedInterval[] | null
+  activeItems?: RawActiveItem[] | null
+  workerBindings?: Binding[]
+  workerContexts?: WorkerContextRow[] | null
   groupOwnerTurns?: GroupOwnerTurn[] | null
   sessionAcks?: Record<string, number> | null
   incremental?: boolean
@@ -1043,6 +1057,114 @@ export async function readNeedsYou(baseRoot = root, now = Date.now()): Promise<R
   return buildNeedIntervals(rows, now, cutoff)
 }
 
+type ActiveItemRow = Pick<NeedEventRow, 'uid' | 'number' | 'botId' | 'chatId' | 'title' | 'status'> & {
+  dispatch?: string | null
+}
+const shortTitle = (value: unknown) => cleanText(value).replace(/\s+/g, ' ').slice(0, 80)
+export function buildActiveItems(rows: readonly ActiveItemRow[]): RawActiveItem[] {
+  const items = new Map<string, RawActiveItem>()
+  for (const r of rows) {
+    if (!cleanText(r.uid) || !cleanText(r.botId)) continue
+    if (r.status !== 'working' && r.status !== 'needs_you' && r.status !== 'waiting') continue
+    let item = items.get(r.uid)
+    if (!item) {
+      const title = shortTitle(r.title)
+      item = {
+        uid: r.uid,
+        number: Number.isSafeInteger(r.number) ? r.number : 0,
+        botId: r.botId,
+        chatId: cleanText(r.chatId),
+        status: r.status,
+        ...(title ? { title } : {})
+      }
+      items.set(r.uid, item)
+    }
+    const ref = cleanText(r.dispatch)
+    if (ref && !item.dispatches?.includes(ref)) (item.dispatches ??= []).push(ref)
+  }
+  return [...items.values()]
+}
+
+export async function readActiveItems(baseRoot = root, now = Date.now()): Promise<RawActiveItem[]> {
+  // Limit items before expanding links so a multi-worker task never loses its last dispatch.
+  const rows = await querySqlite<ActiveItemRow>(
+    join(baseRoot, 'bot-items.sqlite'),
+    `
+    WITH active AS (
+      SELECT uid, number, owner_bot_id botId, chat_id chatId, substr(title,1,80) title, status,
+             CASE status WHEN 'working' THEN 0 WHEN 'needs_you' THEN 1 ELSE 2 END priority, updated_at
+      FROM items
+      WHERE status IN ('working','needs_you','waiting')
+        AND (status != 'needs_you' OR snoozed_until IS NULL OR snoozed_until <= ?)
+      ORDER BY priority, updated_at DESC LIMIT 120
+    )
+    SELECT i.uid, i.number, i.botId, i.chatId, i.title, i.status, l.ref dispatch
+    FROM active i LEFT JOIN item_links l ON l.item_uid = i.uid AND l.kind = 'dispatch'
+    ORDER BY i.priority, i.updated_at DESC, i.uid, l.ref`,
+    [now]
+  )
+  return buildActiveItems(rows)
+}
+
+export async function readWorkerContexts(
+  baseRoot = root,
+  sids: readonly string[]
+): Promise<WorkerContextRow[]> {
+  if (!sids.length) return []
+  const rows = await querySqlite<WorkerContextRow & { originRef: string | null }>(
+    join(baseRoot, 'orchestration.db'),
+    `
+    SELECT d.id dispatchId, d.assignee_orca_session_id sid, d.creator_orca_session_id parentSid,
+           d.origin_ref originRef, substr(COALESCE(NULLIF(t.task_title,''), NULLIF(t.display_name,'')),1,80) taskTitle
+    FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id
+    WHERE d.assignee_orca_session_id IN (${sids.map(() => '?').join(',')})
+    ORDER BY d.dispatched_at DESC`,
+    sids
+  )
+  return rows.map(({ sid, dispatchId, parentSid, originRef, taskTitle }) => {
+    const itemUid = /^bot-item:([\w-]{1,128})$/.exec(cleanText(originRef))?.[1]
+    const title = shortTitle(taskTitle)
+    return {
+      sid,
+      dispatchId,
+      ...(parentSid ? { parentSid } : {}),
+      ...(itemUid ? { itemUid } : {}),
+      ...(title ? { taskTitle: title } : {})
+    }
+  })
+}
+
+// Contexts are newest first. A known binding must never inherit another dispatch's task.
+export function buildSessionMeta(
+  session: Identity,
+  turn: LocalTurn | undefined,
+  data: Pick<Inputs, 'workerBindings' | 'workerContexts'>,
+  previous?: SessionMeta
+): SessionMeta | undefined {
+  const { sid, group, worker } = session
+  if (!worker) {
+    const title = !group && (turn ? shortTitle(turn.convName) : previous?.title)
+    return title ? { title } : undefined
+  }
+  const binding = data.workerBindings?.find((x) => x.sid === sid && x.until === undefined)
+  const context = data.workerContexts?.find(
+    (x) => x.sid === sid && (!binding || x.dispatchId === binding.dispatch)
+  )
+  const dispatch = binding?.dispatch || context?.dispatchId || previous?.dispatch
+  const prior = previous?.dispatch === dispatch ? previous : undefined
+  const title = shortTitle(context ? context.taskTitle : prior?.title)
+  const itemUid = context ? context.itemUid : prior?.itemUid
+  const parentSid = binding?.parent || context?.parentSid || turn?.parent || prior?.parentSid
+  const workspace = binding?.workspace || prior?.workspace
+  return {
+    ...(dispatch ? { dispatch } : {}),
+    ...(parentSid ? { parentSid } : {}),
+    ...(workspace ? { workspace } : {}),
+    ...(title ? { title } : {}),
+    ...(itemUid ? { itemUid } : {})
+  }
+}
+
 export async function readGroupOwnerTurns(
   baseRoot = root,
   cutoff = Date.now() - UNREAD_WINDOW
@@ -1210,7 +1332,7 @@ export function buildTurnsQuery(
   return { query, params }
 }
 
-async function turns(list: Roster[], since = 0) {
+async function turns(list: Roster[], since: number, snapshot: readonly Binding[]) {
   if (!list.length) return []
   // Validate workspace IDs as folder UUIDs and pass all dynamic values via bound parameters.
   const workspaceIds = list.map((b) => {
@@ -1219,7 +1341,7 @@ async function turns(list: Roster[], since = 0) {
   })
   // Only resolve workers reached from an exact host dispatch, and only when
   // the creator belongs to a Bot workspace. Never scan unrelated chat turns.
-  const bound = localBindings.filter(
+  const bound = snapshot.filter(
     (x) =>
       sidPattern.test(x.parent) &&
       sidPattern.test(x.sid) &&
@@ -1488,6 +1610,15 @@ async function resolveOutside(data: Page) {
 }
 export const knownOutside = (host: string, sid: string) => !!outsideSeen.get(host)?.has(sid)
 const optional = async <T>(p: Promise<T>) => p.catch(() => null)
+async function workerMetadata(snapshot: Binding[], history: LocalTurn[] | null) {
+  const workerBindings = snapshot.filter((b) => b.until === undefined)
+  const sids = new Set(workerBindings.map((b) => b.sid))
+  for (const t of history ?? []) {
+    if (t.parent && !t.end && t.phase === 'running' && t.current === 1) sids.add(t.sid)
+  }
+  const workerContexts = sids.size ? await optional(readWorkerContexts(root, [...sids])) : []
+  return { workerBindings, workerContexts }
+}
 export const journalFile = join(root, 'agent-session-domain.db')
 export function localReader() {
   let lastNames = 0,
@@ -1506,9 +1637,11 @@ export function localReader() {
     // Always include unfinished turns. Replay the last minute on incremental reads,
     // periodically recheck older corrections, and reconcile all on wake or startup.
     const all = refresh || now - full >= 300_000 || now - lastRead > 60_000 || now < lastRead
-    const [history, needsYou, groupOwnerTurns, sessionAcks] = await Promise.all([
-      names ? optional(turns(names, all ? 0 : lastRead - 60_000)) : Promise.resolve(null),
+    const snapshot = localBindings.slice()
+    const [history, needsYou, activeItems, groupOwnerTurns, sessionAcks] = await Promise.all([
+      names ? optional(turns(names, all ? 0 : lastRead - 60_000, snapshot)) : Promise.resolve(null),
       optional(readNeedsYou(root, now)),
+      optional(readActiveItems(root, now)),
       optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
       optional(readSessionAcks(root))
     ])
@@ -1523,6 +1656,8 @@ export function localReader() {
       turns: history,
       page: null,
       needsYou,
+      activeItems,
+      ...(await workerMetadata(snapshot, history)),
       groupOwnerTurns,
       sessionAcks,
       incremental: !all
@@ -1533,16 +1668,19 @@ export function localReader() {
 export async function collect(): Promise<Inputs> {
   const now = Date.now()
   const list = optional(roster())
-  const [bots, members, folders, history, snapshot, needsYou, groupOwnerTurns, sessionAcks] = await Promise.all([
-    list,
-    optional(groups()),
-    optional(readBotFolders()),
-    list.then((b) => (b ? optional(turns(b)) : null)),
-    optional(page()),
-    optional(readNeedsYou(root, now)),
-    optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
-    optional(readSessionAcks(root))
-  ])
+  const bindings = localBindings.slice()
+  const [bots, members, folders, history, snapshot, needsYou, activeItems, groupOwnerTurns, sessionAcks] =
+    await Promise.all([
+      list,
+      optional(groups()),
+      optional(readBotFolders()),
+      list.then((b) => (b ? optional(turns(b, 0, bindings)) : null)),
+      optional(page()),
+      optional(readNeedsYou(root, now)),
+      optional(readActiveItems(root, now)),
+      optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
+      optional(readSessionAcks(root))
+    ])
   return {
     roster: bots,
     members,
@@ -1550,6 +1688,8 @@ export async function collect(): Promise<Inputs> {
     turns: history,
     page: snapshot,
     needsYou,
+    activeItems,
+    ...(await workerMetadata(bindings, history)),
     groupOwnerTurns,
     sessionAcks
   }

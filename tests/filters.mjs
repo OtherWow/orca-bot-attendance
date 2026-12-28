@@ -78,7 +78,7 @@ try {
   page.on('pageerror', (e) => errors.push(e.message))
   await context.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'i18n.ts', 'locales.ts'].includes(f))
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'topology.ts', 'i18n.ts', 'locales.ts'].includes(f))
       return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
@@ -97,7 +97,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.6.2', version: '1.6.3', notes: '', ...next }
+          return { current: '1.6.3', version: '1.6.4', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -296,7 +296,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.6.2')
+  assert.equal(await page.innerText('footer #version'), 'v1.6.3')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -461,10 +461,14 @@ try {
       assert.equal(await page.innerText('[data-folder-toggle="__ungrouped__"] span'), rest)
       for (const width of [320, 1440]) {
         await page.setViewportSize({ width, height: 900 })
-        // Let ResizeObserver lay out the ruler and tracks at the new width.
-        await page.evaluate(
-          () => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)))
-        )
+        // The fixed clock can run animation frames before Chromium delivers the resize.
+        // Wait for the 1× ruler to use the new viewport, then check overflow independently.
+        await page.waitForFunction((expectedWidth) => {
+          const view = document.getElementById('viewport')
+          const chart = document.getElementById('chart')
+          const gutter = view.clientWidth < 510 ? 9 : 16
+          return innerWidth === expectedWidth && chart.offsetWidth === view.clientWidth - gutter
+        }, width)
         const problems = await page.evaluate(() => {
           const selectors =
             'html, header, #filters, #folderFilter, .switches, #viewport, .folder-member, .folder-row-btn'
@@ -684,7 +688,7 @@ try {
     await page.click('#updates')
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.2')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.3')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
@@ -701,12 +705,12 @@ try {
       step: gitStep
     })
     await checkProgress(68, gitStep, '已用 1 秒')
-    await push({ stage: 'available', message: '发现新版本 v1.6.3', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.6.4', notes: '通过 Orca 更新' })
     await checkHidden()
     await resumeRelease()
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.6.3', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.6.4', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.6.3')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.6.4')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     await checkLayout(false)
@@ -743,13 +747,13 @@ try {
     }
     assert.ok(await page.isDisabled('#getRelease'))
     await page.clock.runFor(1000)
-    await push({ stage: 'updated', current: '1.6.3', message: '已更新至 v1.6.3，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.6.4', message: '已更新至 v1.6.4，等待面板重新加载' })
     await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1 分 01 秒', true)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.6.3')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.3')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.6.3，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.6.4')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.4')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.6.4，等待面板重新加载')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 1 分 01 秒', 'completion freezes elapsed time')
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
@@ -759,7 +763,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.6.3' })
+      await queue({ stage, message, notes, current: '1.6.4' })
       await page.click('#getRelease')
       await checkHidden()
       assert.equal(await page.innerText('#updateMessage'), message)
@@ -792,7 +796,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.6.2', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.6.3', 'ignore pushes while closed')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 0 秒', 'closed dialog must stop the elapsed timer')
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
@@ -1393,18 +1397,24 @@ try {
   assert.equal(await page.innerText('#active'), collapsedActiveText)
   assert.equal(await page.innerText('#needsPill'), '等我确认 2')
   assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
-  assert.equal(await page.locator('#overviewBoard .ov-count').count(), 0)
+  assert.deepEqual(await page.locator('#ovBody .ov-subhead .ov-count').allTextContents(), ['5', '2', '2'])
+  assert.equal(
+    await page.locator('#overviewBoard > .ov-bar > #toggleOverviewBar').getAttribute('aria-controls'),
+    'ovBody'
+  )
+  assert.equal(await page.locator('#board > #tools + #filters').count(), 1)
+  assert.equal(await page.locator('#board #tools .tools-right #filter').count(), 1)
 
   const colWorking = page.locator('#overviewBoard .ov-col[data-col="working"]')
   const colNeeds = page.locator('#overviewBoard .ov-col[data-col="needs"]')
   const colUnread = page.locator('#overviewBoard .ov-col[data-col="unread"]')
-  for (const col of [colWorking, colNeeds, colUnread]) {
-    const hasDot = await col.locator('.ov-head .ov-pill').evaluate((el) => {
+  for (const id of ['active', 'needsPill', 'unreadPill']) {
+    const hasDot = await page.locator('.ov-bar #' + id).evaluate((el) => {
       const before = getComputedStyle(el, '::before')
       const style = getComputedStyle(el)
       return before.width === '6px' && before.height === '6px' && parseFloat(style.borderTopWidth) >= 1
     })
-    assert.ok(hasDot, 'column header pill must reuse native pill dot + border styling')
+    assert.ok(hasDot, 'overview bar pill must reuse native pill dot + border styling')
   }
   // Local active Bot shows concurrency badge ×2 and local jump button; remote Bots show host label and NO jump button
   const localWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Local' })
@@ -1646,7 +1656,7 @@ try {
   // Responsive layout check: 3 equal columns at >= 720px, 1 stacked column at < 720px, zero overflow, dark & light themes
   for (const light of [false, true]) {
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
-    for (const width of [280, 320, 390, 673, 720, 1080, 1440]) {
+    for (const width of [280, 320, 390, 650, 673, 719, 720, 1080, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       const boxes = await page.locator('#overviewBoard .ov-col').evaluateAll((els) =>
         els.map((el) => {
@@ -1676,9 +1686,9 @@ try {
       )
       assert.deepEqual(overflow, [], 'overview board overflow at ' + width + 'px')
     }
-    await checkContrast(colWorking.locator('.ov-pill'), false)
-    await checkContrast(colNeeds.locator('.ov-pill'), false)
-    await checkContrast(colUnread.locator('.ov-pill'), false)
+    await checkContrast(page.locator('#active'), false)
+    await checkContrast(page.locator('#needsPill'), false)
+    await checkContrast(page.locator('#unreadPill'), false)
     await checkContrast(page.locator('#toggleOverviewBar'))
     await checkContrast(page.locator('#toggleTimelineBar'))
   }
@@ -1702,6 +1712,12 @@ try {
   assert.ok(await page.isVisible('#version'))
   assert.ok(await page.isVisible('#updates'))
 
+  await page.click('#filter')
+  assert.ok(await page.isHidden('#filters'))
+  await page.click('#filter')
+  assert.ok(await page.isVisible('#filters'))
+  assert.ok(await page.isVisible('#viewSwitch'))
+  assert.ok(await page.isHidden('#viewport'))
   // Reload preserves both showOverviewBoard=true and showTimeline=false
   await reload()
   await refreshSnapshot(pack(withSignals))
@@ -1725,7 +1741,7 @@ try {
   assert.equal(await page.innerText('#toggleTimelineBar'), '展开')
   for (const light of [false, true]) {
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
-    for (const width of [280, 320, 390, 673, 720, 1080, 1440]) {
+    for (const width of [280, 320, 390, 650, 673, 719, 720, 1080, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       const [r1, r2] = await page.evaluate(() => [
         document.getElementById('toggleOverviewBar').getBoundingClientRect().right,
@@ -2311,7 +2327,8 @@ try {
         })
         const ovBtn = document.getElementById('toggleOverviewBar').getBoundingClientRect()
         const tlBtn = document.getElementById('toggleTimelineBar').getBoundingClientRect()
-        const col3 = document.querySelector('.ov-col[data-col="unread"]').getBoundingClientRect()
+        const bar = document.querySelector('.ov-bar').getBoundingClientRect()
+        const legend = document.querySelector('.legend').getBoundingClientRect()
         const tools = document.getElementById('tools').getBoundingClientRect()
         const range = document.querySelector('#tools .range').getBoundingClientRect()
         const sameRowAsRange = Math.abs(tlBtn.top - range.top) < Math.min(tlBtn.height, range.height)
@@ -2319,19 +2336,25 @@ try {
           overflow,
           ovRight: Math.round(ovBtn.right),
           tlRight: Math.round(tlBtn.right),
-          col3Right: Math.round(col3.right),
+          barRight: Math.round(bar.right),
+          atTop:
+            ovBtn.bottom <= bar.bottom &&
+            ovBtn.top >= bar.top &&
+            bar.bottom <= document.getElementById('ovBody').getBoundingClientRect().top,
+          singleRow: legend.top < tlBtn.bottom && legend.bottom > tlBtn.top,
           toolsRight: Math.round(tools.right),
           tlLeftOfRangeOnSameRow: sameRowAsRange && tlBtn.right <= range.left + 1
         }
       })
+      if (width >= 600) assert.ok(checkAlign.singleRow, locale + ' ' + width + ' toolbar wrapped')
       assert.deepEqual(checkAlign.overflow, [], locale + ' ' + width + 'px overflow')
       assert.ok(
         Math.abs(checkAlign.ovRight - checkAlign.tlRight) <= 2,
         locale + ' ' + width + 'px toggle buttons misaligned: ' + JSON.stringify(checkAlign)
       )
       assert.ok(
-        checkAlign.col3Right - checkAlign.ovRight <= 14,
-        locale + ' ' + width + 'px overview toggle not right-aligned in col3: ' + JSON.stringify(checkAlign)
+        checkAlign.atTop && checkAlign.barRight - checkAlign.ovRight <= 14,
+        locale + ' ' + width + 'px overview toggle not right-aligned in permanent bar: ' + JSON.stringify(checkAlign)
       )
       assert.ok(
         checkAlign.toolsRight - checkAlign.tlRight <= 14,
@@ -2394,6 +2417,7 @@ try {
     )
   }
   async function tabTo(id, panel = page) {
+    if (id === 'toggleOverviewBar') await panel.focus('#refresh')
     for (let i = 0; i < 100; i++) {
       await page.keyboard.press('Tab')
       if (await panel.evaluate(() => document.activeElement.id) === id) return
@@ -2549,9 +2573,11 @@ try {
             await overviewToggle.click()
             assert.equal(await page.locator('#overviewBoard').evaluate((el) => el.scrollTop), 0, scenario)
             if (width < 720) {
-              await page.hover('#active')
+              const top = await overviewToggle.boundingBox()
+              await page.hover('#ovUnreadList')
               await page.mouse.wheel(0, 600)
-              await page.waitForFunction(() => document.getElementById('overviewBoard').scrollTop > 0)
+              await page.waitForFunction(() => document.getElementById('ovUnreadList').scrollTop > 0)
+              assert.deepEqual(await overviewToggle.boundingBox(), top)
             }
           } else {
             await page.focus('#refresh')
@@ -2643,7 +2669,7 @@ try {
   for (const input of ['pointer', 'move', 'scroll']) {
     const timeline = input === 'scroll'
     const id = timeline ? 'toggleTimelineBar' : 'toggleOverviewBar'
-    await page.setViewportSize({ width: 390, height: timeline ? 500 : 600 })
+    await page.setViewportSize({ width: 390, height: timeline ? 370 : 600 })
     await preparePreference('en', timeline, timeline, true)
     if (input === 'pointer') {
       await overviewToggle.hover()

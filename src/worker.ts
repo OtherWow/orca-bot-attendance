@@ -66,12 +66,13 @@ function panelFilters(raw: JsonValue) {
     sort: typeof f.sort === 'string' && ['today', 'start', 'name'].includes(f.sort) ? f.sort : 'state'
   }
 }
-const persistable = (b: Book): Book => {
+export const persistable = (b: Book): Book => {
   const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
   const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
-  if (!stripNeeds && !stripReplies) return b
+  if (!stripNeeds && !stripReplies && !b.activeItems && !b.sessionMeta) return b
+  const { activeItems: _items, sessionMeta: _meta, ...ledger } = b
   return {
-    ...b,
+    ...ledger,
     ...(stripNeeds ? { needsYou: b.needsYou!.map(({ title: _title, ...rest }) => rest) } : {}),
     ...(stripReplies ? { unreadReplies: b.unreadReplies!.map(({ title: _title, ...rest }) => rest) } : {})
   }
@@ -87,6 +88,8 @@ export function restore(value: unknown): Book {
     throw new Error('format')
   b.warnings = b.warnings.filter(isCurrentWarning)
   delete b.liveOnly
+  delete b.activeItems
+  delete b.sessionMeta
   delete b.unreadHistory
   if (b.folders !== undefined && !Array.isArray(b.folders)) delete b.folders
   // Keep a recent observation only when the very first fresh sample proves
@@ -200,6 +203,10 @@ export function start(
       book.hostNames,
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid]),
+      book.activeItems?.map((i) => [i.uid, i.status, i.dispatches?.length ?? 0, i.title, i.group, i.chatId]),
+      Object.entries(book.sessionMeta ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([sid, m]) => [sid, m.title, m.itemUid, m.dispatch, m.workspace]),
       book.needsYou?.map((n) => [n.uid, n.start, n.end, n.snoozedUntil ?? 0, n.title ?? '']),
       book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt, r.title ?? '']),
       book.warnings
@@ -849,6 +856,19 @@ export function start(
           /^(?:bot-group-member-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
             req.chatId!
           )
+        // Resolve worktrees only from a live local dispatch belonging to this Bot.
+        const workspace = validChatId ? book.sessionMeta?.[req.chatId!]?.workspace : undefined
+        const workerWorkspace =
+          typeof workspace === 'string' &&
+          workspace.trim() &&
+          workspace.length <= 550 &&
+          !/[\x00-\x1f\x7f]/.test(workspace) &&
+          workspace !== target.workspace &&
+          book.sessions.some(
+            (s) => s.sid === req.chatId && s.bot === target.id && s.worker && !s.lost && s.state !== 'done'
+          )
+            ? workspace
+            : undefined
         let confirmedClosed = false
         if (
           validChatId &&
@@ -859,7 +879,7 @@ export function start(
           if (beforeList) return { ok: false, reason: beforeList }
           try {
             const listed = (await orca.host.call('agents.list', {
-              workspaceId: target.workspace
+              workspaceId: workerWorkspace ?? target.workspace
             })) as AgentsListResponse
             const afterList = stopReason()
             if (afterList) return { ok: false, reason: afterList }
@@ -883,7 +903,7 @@ export function start(
               const afterFocus = stopReason()
               if (afterFocus) return { ok: false, reason: afterFocus }
               // Online tab matched but did not focus. Avoid forcing CLI reopen unless a non-truncated fresh list confirms the session is gone.
-              if (reopenChat && isReopenableLocalBotChatId(req.chatId)) {
+              if (!workerWorkspace && reopenChat && isReopenableLocalBotChatId(req.chatId)) {
                 const recheck = (await orca.host.call('agents.list', {
                   workspaceId: target.workspace
                 })) as AgentsListResponse
@@ -895,7 +915,7 @@ export function start(
                   confirmedClosed = true
                 }
               }
-            } else if (agents && !online && !isAgentsListTruncated(listed, agents)) {
+            } else if (!workerWorkspace && agents && !online && !isAgentsListTruncated(listed, agents)) {
               confirmedClosed = true
             }
           } catch (err) {
@@ -905,6 +925,11 @@ export function start(
             if (classified) return { ok: false, reason: classified }
             // Fall back cleanly to opening the Bot's home workspace without forcing CLI reopen.
           }
+        }
+        if (workerWorkspace) {
+          const opened = await openWorkspace(workerWorkspace, false)
+          if (opened.ok) return { ok: true, fallback: 'workspace' }
+          if (opened.reason !== 'failed') return opened
         }
         const beforeReopen = stopReason()
         if (beforeReopen) return { ok: false, reason: beforeReopen }

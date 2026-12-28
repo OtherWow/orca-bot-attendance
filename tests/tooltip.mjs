@@ -85,6 +85,87 @@ const active = {
     }
   ]
 }
+const branch = (sid, seconds, group = '') => ({
+  ...active.sessions[0],
+  sid,
+  group,
+  at: now - seconds * 1000,
+  since: now - seconds * 1000
+})
+const live = {
+  ...book,
+  bots: [
+    {
+      ...book.bots[0],
+      name: 'Atlas',
+      model: 'gpt-5.4',
+      effort: 'high',
+      specialty: '负责版本交付、回归测试与发布协调。'
+    }
+  ],
+  groups: [{ ...book.groups[0], name: '发布协作组', workspace: 'folder:team' }],
+  sessions: [{ ...branch('worker', 878), worker: true }, branch('direct', 544), branch('team', 192, 'one')],
+  activeItems: [
+    {
+      bot,
+      uid: 'a',
+      number: 128,
+      chatId: 'item',
+      group: '',
+      title: '登录流程回归',
+      status: 'working',
+      dispatches: ['ctx_1']
+    },
+    { bot, uid: 'b', number: 126, chatId: 'team', group: 'one', title: '确认发布窗口', status: 'needs_you' }
+  ],
+  sessionMeta: {
+    worker: { dispatch: 'ctx_1', title: '验证登录与会话恢复' },
+    direct: { title: '整理版本变更记录' }
+  }
+}
+const peer = { ...book.bots[0], host: 'peer', id: 'peer/echo', name: 'Echo' }
+const local = { ...book.bots[0], id: 'local/iris', name: 'Iris' }
+const globalLive = {
+  ...live,
+  bots: [...live.bots, local, peer],
+  hostNames: { peer: 'Orchid' },
+  sessions: [
+    ...live.sessions,
+    { ...branch('build', 627), bot: local.id, worker: true },
+    { ...branch('notes', 134), bot: local.id },
+    { ...branch('worker', 90), bot: peer.id, worker: true, state: 'blocked' },
+    { ...branch('direct', 60), bot: peer.id, state: 'waiting' }
+  ],
+  activeItems: [
+    ...live.activeItems,
+    {
+      bot: local.id,
+      uid: 'c',
+      number: 129,
+      chatId: 'design',
+      group: '',
+      title: '检查深浅主题的文字对比度',
+      status: 'working'
+    }
+  ],
+  sessionMeta: {
+    ...live.sessionMeta,
+    build: { itemUid: 'c', title: '核对图例和状态颜色' },
+    notes: { title: '整理设计反馈' }
+  },
+  needsYou: [{ ...live.activeItems[1], start: now - 498000, end: 0 }],
+  unreadReplies: [
+    {
+      bot: local.id,
+      sid: 'notes',
+      key: 'reply',
+      group: '',
+      title: '交互走查记录已整理',
+      end: now - 127000,
+      ackAt: 0
+    }
+  ]
+}
 const tomorrow = Date.parse('2026-12-17T01:00:00+08:00')
 const cross = {
   ...book,
@@ -127,7 +208,7 @@ try {
   page.on('pageerror', (error) => errors.push(error.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
-    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'i18n.ts', 'locales.ts'].includes(f)) return route.abort()
+    if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'topology.ts', 'i18n.ts', 'locales.ts'].includes(f)) return route.abort()
     const text = await readFile('src/' + f, 'utf8')
     return route.fulfill({
       contentType: f.endsWith('.ts') ? 'text/javascript' : f.endsWith('css') ? 'text/css' : 'text/html',
@@ -140,12 +221,21 @@ try {
       locale: 'zh-Hans',
       plugin: {
         on() {},
-        async request(name) {
+        async request(name, payload) {
+          if (name === 'attendance.jump') {
+            window.jump = payload
+            return { ok: true }
+          }
           if (name !== 'attendance.snapshot') throw Error('unexpected request')
           return window.snapshot
         }
       },
-      storage: { get: async () => null, set: async () => {} }
+      storage: {
+        get: async key => JSON.parse(localStorage.getItem(key)),
+        set: async (key, value) => {
+          if (['panel.viewMode','panel.topoDir'].includes(key)) localStorage.setItem(key, JSON.stringify(value))
+        }
+      }
     }
   }, pack(book))
   const tip = page.locator('#tip')
@@ -161,8 +251,8 @@ try {
     await tip.waitFor()
     return point
   }
-  async function checkTip() {
-    const metrics = await tip.evaluate((el) => {
+  async function checkTip(box = tip) {
+    const metrics = await box.evaluate((el) => {
       const luminance = (color) => {
         const [r, g, b] = color.match(/[\d.]+/g).map((n) => {
           const c = Number(n) / 255
@@ -170,14 +260,15 @@ try {
         })
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
       }
-      const texts = el.querySelectorAll(
-        'strong, time, small, span, p, .tip-note, .tip-foot, #allParts:not([hidden])'
+      const elements = el.querySelectorAll(
+        'strong, time, small, span, p, .tip-note, .tip-foot, #allParts:not([hidden]), .topo-edge-group.topo-chat path'
       )
-      const contrast = Array.from(texts, (text) => {
-        let bg = text
+      const contrast = Array.from(elements, (element) => {
+        let bg = element
         while (getComputedStyle(bg).backgroundColor === 'rgba(0, 0, 0, 0)') bg = bg.parentElement
         const a = luminance(getComputedStyle(bg).backgroundColor)
-        const b = luminance(getComputedStyle(text).color)
+        const style = getComputedStyle(element)
+        const b = luminance(element instanceof SVGPathElement ? style.stroke : style.color)
         return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
       })
       const rect = el.getBoundingClientRect()
@@ -185,8 +276,8 @@ try {
         inside: rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
         overflow: [
           document.documentElement,
-          el,
-          ...el.querySelectorAll('#tipText, .tip-part, .tip-tags, .tip-summary')
+          ...(el.querySelector('[data-direction="LR"]') ? [] : [el]),
+          ...el.querySelectorAll('#tipText, .tip-part, .tip-tags, .tip-summary, .profile-live-list, .profile-live-row, .topo-node')
         ].some((n) => n.scrollWidth > n.clientWidth),
         singleLine: [...el.querySelectorAll('.tip-time')].every((t) => t.getBoundingClientRect().height < 24),
         aligned: [...el.querySelectorAll('.tip-part')].every((row) => {
@@ -206,6 +297,7 @@ try {
       metrics.inside && !metrics.overflow && metrics.singleLine && metrics.aligned && metrics.contrast >= 4.5,
       JSON.stringify(metrics)
     )
+    if (box !== tip) return
     assert.doesNotMatch(await tip.innerText(), /\d{4}-\d{2}-\d{2}/)
     if (await tip.locator('.tip-head').count()) {
       assert.doesNotMatch(
@@ -241,6 +333,8 @@ try {
     await card.waitFor()
     assert.match(await card.innerText(), /今日 \d+ 段 · 最近 23:25:00 → 23:55:00/)
     assert.equal(await card.locator('.profile-role').count(), 0)
+    assert.equal(await card.locator('.profile-live-list').count(), 0)
+    assert.equal((await card.boundingBox()).width, Math.min(width - 12, 348))
     await checkTip()
     // Hover-bridge: moving pointer into the member card keeps it open past grace window
     const cardBox = await card.boundingBox()
@@ -343,6 +437,181 @@ try {
     }, pack(book))
     await page.click('#refresh')
     await target('middle').waitFor()
+  }
+  async function checkTopology(width, light) {
+    const member = page.locator('button.member')
+    const card = page.locator('#tip.member-card')
+    const view = page.locator('#topoView')
+    const stage = view.locator('.topo-stage')
+    const mode = (name) => page.locator('#viewSwitch [data-switch-view="' + name + '"]')
+    async function load(snapshot) {
+      await page.mouse.move(1, 1)
+      await page.keyboard.press('Escape')
+      await page.evaluate((value) => {
+        window.snapshot = value
+      }, pack(snapshot))
+      await page.click('#refresh')
+      await page.locator('#refresh:enabled').waitFor()
+    }
+    await load(live)
+    await member.hover()
+    await card.locator('.profile-live-list').waitFor()
+    assert.equal((await card.boundingBox()).width, Math.min(width - 12, 348))
+    assert.equal(await card.locator('img, b:not(.dot), .topo-stage').count(), 0)
+    assert.equal(await card.locator('.jump').count(), 1)
+    assert.deepEqual(await card.locator('.live-name').allTextContents(), [
+      '登录流程回归',
+      '验证登录与会话恢复',
+      '整理版本变更记录'
+    ])
+    await checkTip()
+    if (width === 1080) {
+      if (!light) await card.screenshot({ path: '.dev/v2-member-slim-dark.png' })
+      const liveWorker = card.locator('[data-jump-chat="worker"]')
+      await liveWorker.evaluate((el) => {
+        window.liveWorker = el
+      })
+      await page.clock.setFixedTime(new Date(now + 1000))
+      await liveWorker.getByText('14:39').waitFor()
+      assert.ok(await liveWorker.evaluate((el) => window.liveWorker === el))
+      await page.clock.setFixedTime(new Date(now))
+      await liveWorker.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'worker' })
+      await member.hover()
+    }
+    await card.locator('[data-switch-view="topology"]').click()
+    await stage.waitFor()
+    assert.equal(await mode('topology').getAttribute('aria-pressed'), 'true')
+    assert.equal(
+      await page
+        .locator('#viewport:visible, .legend:visible, .range:visible, #tip:visible, #probe:visible')
+        .count(),
+      0
+    )
+    await load(globalLive)
+    assert.equal(await stage.locator('.topo-bot').count(), 3)
+    assert.equal(await stage.locator('.topo-node').count(), 13)
+    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 10)
+    assert.equal(await stage.locator('.topo-pulse animateMotion mpath').count(), 5)
+    assert.equal(await stage.locator('div.topo-node .topo-host').count(), 2)
+    assert.equal(await stage.locator('.paused .topo-pulse').count(), 0)
+    assert.equal(await stage.locator('div.topo-worker .topo-name').textContent(), '子任务')
+    assert.match(await stage.locator('div.topo-worker .topo-detail').textContent(), /受阻/)
+    assert.equal(await stage.locator('div.topo-node[data-jump-kind]').count(), 0)
+    const amber = await stage
+      .locator('.topo-executes.paused path')
+      .evaluate((p) => getComputedStyle(p).stroke)
+    assert.equal(
+      await stage
+        .locator('.topo-edge-group.topo-chat.paused path')
+        .evaluate((p) => getComputedStyle(p).stroke),
+      amber
+    )
+    for (const dir of ['LR', 'TB']) {
+      if (dir === 'TB') await page.click('#topoDirBtn')
+      await page.waitForSelector('.topo-stage[data-direction="' + dir + '"]')
+      await checkTip(view)
+      assert.ok(
+        await stage.evaluate((el) => {
+          const rect = el.getBoundingClientRect()
+          const nodes = [...el.querySelectorAll('.topo-node')].map((n) => n.getBoundingClientRect())
+          return nodes.every(
+            (a, i) =>
+              a.left >= rect.left &&
+              a.right <= rect.right &&
+              a.bottom <= rect.bottom &&
+              nodes
+                .slice(i + 1)
+                .every(
+                  (b) => a.left >= b.right || b.left >= a.right || a.top >= b.bottom || b.top >= a.bottom
+                )
+          )
+        })
+      )
+    }
+    if (width !== 1080) {
+      await page.click('#topoDirBtn')
+      await mode('gantt').click()
+      return
+    }
+    assert.deepEqual(
+      await page.evaluate(() =>
+        ['panel.viewMode', 'panel.topoDir'].map((k) => JSON.parse(localStorage.getItem(k)))
+      ),
+      ['topology', 'TB']
+    )
+    await page.reload()
+    await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
+    await load(globalLive)
+    await page.waitForSelector('.topo-stage[data-direction="TB"]')
+    await page.click('#topoDirBtn')
+    await page.click('#toggleTimelineBar')
+    assert.ok(await view.isHidden())
+    assert.ok(await page.isVisible('#timelineSummary'))
+    await page.click('#filter')
+    assert.ok(await page.isVisible('#filters'))
+    await page.click('#filter')
+    await page.click('#toggleTimelineBar')
+    await stage.waitFor()
+    await page.setViewportSize({ width: 860, height: 890 })
+    await page.mouse.move(1, 1)
+    await page.screenshot({
+      path: '.dev/v2-topology-' + (light ? 'light' : 'dark') + '.png',
+      animations: 'disabled'
+    })
+    const worker = stage.locator('[data-jump-chat="worker"]')
+    await worker.hover()
+    assert.equal(await view.locator('.has-topo-focus .topo-node.is-topo-active').count(), 3)
+    assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 2)
+    assert.equal(await stage.locator('.topo-chat.is-topo-active').count(), 0)
+    await stage.evaluate((el) => {
+      window.svg = el.querySelector('svg')
+    })
+    await page.clock.setFixedTime(new Date(now + 1000))
+    await worker.getByText('14:39').waitFor()
+    assert.ok(await stage.evaluate((el) => el.querySelector('svg') === window.svg))
+    assert.equal(await stage.locator('.is-topo-active.topo-worker').count(), 1)
+    await page.clock.setFixedTime(new Date(now))
+    await page.mouse.move(1, 1)
+    await stage.locator('[data-open-bot="' + bot + '"]').focus()
+    await page.keyboard.press('Tab')
+    assert.equal(await stage.locator('button.topo-task:focus.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('.topo-worker.is-topo-active').count(), 1)
+    for (const [selector, expected] of [
+      ['[data-jump-chat="worker"]', { kind: 'chat', botId: bot, chatId: 'worker' }],
+      ['[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item' }],
+      ['[data-jump-chat="direct"]', { kind: 'chat', botId: bot, chatId: 'direct' }],
+      ['.topo-chat[data-jump-group]', { kind: 'group', groupId: 'one' }]
+    ]) {
+      await stage.locator(selector).click()
+      assert.deepEqual(await page.evaluate(() => window.jump), expected)
+    }
+    await stage.locator('[data-open-bot="' + bot + '"]').click()
+    assert.equal(await page.innerText('#detail .name'), 'Atlas')
+    await page.click('#close')
+    await load({ ...live, activeItems: [] })
+    assert.equal(await stage.locator('.topo-tier').count(), 2)
+    assert.equal(await stage.locator('.topo-edge-group.topo-chat .topo-pulse').count(), 2)
+    assert.equal(await stage.locator('.topo-executes .topo-pulse').count(), 1)
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    assert.equal(await stage.locator('.topo-pulse:visible').count(), 0)
+    await page.emulateMedia({ reducedMotion: 'no-preference' })
+    await load(globalLive)
+    await page.click('#filter')
+    await page.fill('#search', 'Iris')
+    await page.waitForFunction(() => document.querySelectorAll('.topo-bot').length === 1)
+    assert.match(await stage.locator('.topo-bot').textContent(), /Iris/)
+    await page.fill('#search', 'missing bot')
+    await view.locator('[data-switch-view="gantt"]').click()
+    await page.click('#clearFilters')
+    if (await page.isVisible('#filters')) await page.click('#filter')
+    await page.locator('#viewport').waitFor()
+    if (!light) {
+      await page.setViewportSize({ width: 650, height: 910 })
+      await page.click('#toggleOverviewBar')
+      await page.mouse.move(1, 1)
+      await page.screenshot({ path: '.dev/v2-gantt-overview-dark.png', animations: 'disabled' })
+    }
   }
   for (const light of [false, true]) {
     for (const width of [280, 390, 673, 1080]) {
@@ -519,6 +788,8 @@ try {
         '待核实'
       ])
       await checkTip()
+      await page.clock.setFixedTime(new Date(now))
+      await checkTopology(width, light)
       assert.deepEqual(errors, [])
       console.log('PASS', light ? 'light' : 'dark', width)
     }
