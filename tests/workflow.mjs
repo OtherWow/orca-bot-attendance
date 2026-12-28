@@ -8,7 +8,7 @@ import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
 import { workflowServer } from '../src/workflow-server.ts'
 import { workflowHandlers } from '../src/workflow-worker.ts'
-import { associate } from '../src/workflow-model.ts'
+import { associate, buildWorkflowCatalog } from '../src/workflow-model.ts'
 import { focusedChat } from '../src/workflow-data.ts'
 import { letter } from '../src/workflow-evidence.ts'
 
@@ -73,10 +73,44 @@ const prior = {
   version: 1
 }
 const edit = make(9003, '剪辑组', 'studio', '返修 · 第二轮字幕与转场', 'working')
-const root = make(9001, '制片组', 'producer', '短片制作 · 旁白与分镜', 'done')
+const root = { ...make(9001, '制片组', 'producer', '短片制作 · 旁白与分镜', 'done'), bot: 'local/producer' }
 const audio = { ...make(9004, '声音组', 'sound', '补录旁白 · 等待音轨', 'waiting'), end: 0 }
-const check = make(9005, '审片组', 'review', '字幕校验与节奏复核', 'needs_you')
+const check = { ...make(9005, '审片组', 'review', '字幕校验与节奏复核', 'needs_you'), bot: 'local/review' }
 const nodes = [root, edit, audio, check]
+const directoryBots = [
+  ['studio', '后期制作'],
+  ['review', '审片组'],
+  ['producer', '制片组'],
+  ['design', '视觉设计'],
+  ['archive', 'Archive'],
+  ['writing', '文案组']
+].map(([id, name]) => ({ id, name, host: 'local' }))
+const directoryItems = [
+  edit,
+  { ...audio, start: start - 8 * 60000 },
+  prior,
+  { ...check, start: start - 12 * 60000 },
+  {
+    ...check,
+    id: 'u8998',
+    uid: 'u8998',
+    number: 8998,
+    start: start - 3600000,
+    status: 'done',
+    title: '预览版 · 画面安全区'
+  },
+  { ...root, start: start - 7200000 },
+  {
+    ...make(8997, '视觉设计', 'design', 'Trailer · 片头与片尾的版式设计和导出规格', 'done'),
+    bot: 'local/design',
+    start: start - 9200000
+  }
+]
+const directory = buildWorkflowCatalog(
+  directoryBots,
+  directoryItems.map(({ request, input, output, source, evidence, ...item }) => item)
+)
+
 const msg = (id, from, to, subject, type = 'handoff', reply = '') => ({
   id,
   from: from.id,
@@ -386,6 +420,152 @@ async function checkLiveTip(page) {
   console.log('PASS live workflow title, 3 ticks, push, held Space, fresh interval, late replies and unmatched period')
 }
 
+const nextCatalog = (page) =>
+  page.waitForResponse(
+    (res) =>
+      res.url().endsWith('/api/rpc') && res.request().postDataJSON().name === 'attendance.workflowCatalog'
+  )
+
+async function checkCatalogContrast(page, theme) {
+  const minimum = await page.locator('#catalog').evaluate((catalog) => {
+    // Resolve the actual theme and color-mix values into sRGB, including the selected row.
+    const ctx = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
+    function luminance(color) {
+      ctx.fillStyle = color
+      ctx.fillRect(0, 0, 1, 1)
+      const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, (byte) => {
+        const c = byte / 255
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+      })
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+    let minimum = Infinity
+    for (const el of catalog.querySelectorAll('*')) {
+      if (
+        !el.matches('input') &&
+        !Array.from(el.childNodes).some((n) => n.nodeType === 3 && n.textContent.trim())
+      )
+        continue
+      let base = el
+      while (getComputedStyle(base).backgroundColor === 'rgba(0, 0, 0, 0)') base = base.parentElement
+      const background = luminance(getComputedStyle(base).backgroundColor)
+      const text = luminance(getComputedStyle(el, el.matches('input') ? '::placeholder' : null).color)
+      minimum = Math.min(minimum, (Math.max(background, text) + 0.05) / (Math.min(background, text) + 0.05))
+    }
+    return minimum
+  })
+  assert.ok(minimum >= 4.5, theme + ' catalog contrast ' + minimum)
+  console.log('PASS minimum catalog text contrast', theme, minimum.toFixed(2))
+}
+
+async function checkCatalog(page, theme) {
+  const list = page.locator('#catalogList')
+  const search = page.locator('#catalogSearch')
+  const studio = list.locator('[data-action="bot:local/studio"]')
+  const item = (id) => list.locator('[data-action="pick:' + id + '"]')
+  const select = async (id, number) => {
+    await item(id).click()
+    await page
+      .locator('#subject')
+      .filter({ hasText: '#' + number })
+      .waitFor()
+    assert.equal(await item(id).getAttribute('aria-current'), 'true')
+  }
+  assert.equal(page.viewportSize().width, 1480)
+  assert.equal(await page.getAttribute('html', 'data-surface'), 'browser')
+  assert.equal(await page.getAttribute('#catalogToggle', 'aria-expanded'), 'true')
+  assert.equal((await page.locator('#catalog').boundingBox()).width, 268)
+  await list.locator('.cat-item.active').waitFor()
+  assert.equal(await item(edit.id).getAttribute('aria-current'), 'true')
+  assert.equal(await studio.getAttribute('aria-expanded'), 'true')
+  await studio.click()
+  assert.equal(await item(edit.id).count(), 0)
+  await studio.click()
+  assert.ok(await item(prior.id).isVisible())
+  assert.ok(!(await list.innerText()).includes('Archive'))
+  await list.locator('[data-action=emptyBots]').click()
+  assert.match(await list.innerText(), /Archive/)
+  await list.locator('[data-action=emptyBots]').click()
+  await search.fill('aRCHive')
+  assert.match(await list.innerText(), /Archive/)
+  await search.fill('审片组')
+  assert.equal(await list.locator('.cat-bot').count(), 1)
+  assert.equal(await list.locator('.cat-item').count(), 2)
+  await search.fill('tRAILER')
+  assert.equal(await list.locator('.cat-item').count(), 1)
+  const title = item('u8997').locator('.cut')
+  assert.ok(await title.evaluate((el) => el.scrollWidth > el.clientWidth))
+  assert.match(await item('u8997').getAttribute('title'), /导出规格/)
+  await search.fill('#9002')
+  assert.equal(await list.locator('.cat-item').count(), 1)
+  await select(prior.id, 9002)
+  assert.equal(await page.locator('.node').count(), 1)
+  await search.fill('')
+  await page.click('[data-action="catalogFilter:active"]')
+  assert.equal(await item(prior.id).count(), 0)
+  assert.equal(await list.locator('.cat-bot').count(), 2)
+  assert.ok(await item(audio.id).isVisible())
+  await list.locator('[data-action="bot:local/review"]').click()
+  assert.ok(await item(check.id).isVisible())
+  await select(check.id, 9005)
+  await page.click('[data-action="catalogFilter:all"]')
+  await select(edit.id, 9003)
+  assert.equal(await page.locator('.node').count(), nodes.length)
+  const refresh = nextCatalog(page)
+  await page.click('#catalogRefresh')
+  assert.ok((await refresh).ok())
+  await page.waitForSelector('#catalogRefresh:enabled')
+  await page.mouse.move(0, 0)
+  await checkCatalogContrast(page, theme)
+  await page.screenshot({ path: '.dev/workflow-browser-catalog-' + theme + '.png' })
+  await page.click('#catalogToggle')
+  assert.ok(await page.isHidden('#catalog'))
+  await page.click('#catalogToggle')
+  assert.equal(await item(edit.id).getAttribute('aria-current'), 'true')
+  const size = page.viewportSize()
+  await page.setViewportSize({ width: size.width, height: 520 })
+  const bottom = await list.evaluate((el) => {
+    el.scrollTop = el.scrollHeight
+    return el.scrollTop
+  })
+  assert.ok(bottom > 0)
+  await select('u8998', 8998)
+  assert.equal(await list.evaluate((el) => el.scrollTop), bottom)
+  await page.setViewportSize(size)
+  await select(edit.id, 9003)
+  console.log('PASS desktop catalog, bot groups, search, status filter, task switching and refresh', theme)
+}
+
+async function checkEmptyChat(panel, page, theme) {
+  const { url } = await panel.evaluate(
+    (theme) =>
+      orca.plugin.request('attendance.workflowBrowser', { sid: 'unmatched', theme, locale: 'zh-Hans' }),
+    theme
+  )
+  await page.goto(url)
+  await page.waitForSelector('#catalog .cat-item')
+  const latest = page.locator('#picker [data-action="pick:u9003"]')
+  assert.match(await latest.innerText(), /打开最近任务/)
+  assert.equal(await page.innerText('#picker h2'), '未关联任务')
+  assert.match(await page.innerText('#picker p'), /可直接在左侧/)
+  await latest.click()
+  await page.locator('#subject').filter({ hasText: '9003' }).waitFor()
+  await page.setViewportSize({ width: 390, height: 720 })
+  await page.reload()
+  await latest.waitFor()
+  assert.ok(await page.isHidden('#catalog'))
+  await page.click('#picker [data-action=catalog]')
+  assert.equal((await page.locator('#catalog').boundingBox()).width, 296)
+  assert.ok(await page.locator('#catalogList').evaluate((el) => el.scrollWidth === el.clientWidth))
+  await page.click('#catalog [data-action="pick:u9005"]')
+  await page.waitForSelector('.node.selected[data-action="node:u9005"]')
+  assert.ok(await page.isHidden('#catalog'))
+  assert.equal(await page.getAttribute('#catalogToggle', 'aria-expanded'), 'false')
+  await page.click('#catalogToggle')
+  await page.waitForSelector('.cat-item.active[data-action="pick:u9005"]')
+  console.log('PASS unlinked chat, open latest, narrow overlay and auto-close', theme)
+}
+
 async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
   await panel.evaluate(() => {
     window.externalUrls = []
@@ -462,6 +642,7 @@ async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
   assert.equal(await page.locator('[data-action=browser]').count(), 0)
   assert.equal(await page.evaluate(() => document.cookie), '')
   assert.equal(await page.evaluate(() => orca.shell), undefined)
+  await checkCatalog(page, theme)
   await action('node:u9003')
   assert.equal(reads.length, readCount)
   await page.locator('#inspector [data-action="prompt:msg_2"]').first().click()
@@ -494,8 +675,11 @@ async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
       getComputedStyle(document.documentElement).colorScheme === expected,
     opposite
   )
+  const refreshed = nextCatalog(page)
   await panel.evaluate(() => orca.plugin.request('attendance.workflowOpen', { sid: 'sound' }))
+  assert.ok((await refreshed).ok())
   await page.locator('#subject').filter({ hasText: '9004' }).waitFor()
+  await checkEmptyChat(panel, page, theme)
   assert.deepEqual(errors, [])
   await page.close()
   console.log(
@@ -556,15 +740,19 @@ try {
             async () => []
           ),
         match: async (targets) => targets.map((t) => associate([edit, prior, audio], t)),
-        graph: async (id) => ({
-          selected: id,
-          line: root.id,
-          nodes,
-          edges,
-          messages,
-          gaps: [],
-          receiptDir: 'bot-attendance-receipts'
-        }),
+        list: async () => directory,
+        graph: async (id) => {
+          const linked = nodes.some((n) => n.id === id)
+          return {
+            selected: id,
+            line: linked ? root.id : id,
+            nodes: linked ? nodes : directoryItems.filter((n) => n.id === id),
+            edges: linked ? edges : [],
+            messages: linked ? messages : [],
+            gaps: [],
+            receiptDir: 'bot-attendance-receipts'
+          }
+        },
         message: async (id) => {
           reads.push(id)
           return letter(records[id] ? { ...records[id], delivered: 'yes' } : undefined)
@@ -661,6 +849,11 @@ try {
     await canvas.waitForSelector('.node.selected')
     ready = true
     assert.match(await text('#subject'), /9003/)
+    assert.ok(await canvas.isHidden('#catalog'))
+    await canvas.click('#catalogToggle')
+    await canvas.waitForSelector('.cat-item.active')
+    await canvas.click('#catalogToggle')
+    assert.ok(await canvas.isHidden('#catalog'))
     await panel.click('#workflowCurrent')
     await canvas.waitForSelector('#picker button')
     assert.equal(await canvas.locator('#picker button').count(), 2)

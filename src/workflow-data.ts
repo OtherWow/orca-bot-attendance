@@ -5,6 +5,7 @@ import { orcaDataDir } from './entry.ts'
 import { clean, commandEvidence, letter, receipts, reported } from './workflow-evidence.ts'
 import {
   associate,
+  buildWorkflowCatalog,
   sessionId,
   type Candidate,
   type Edge,
@@ -13,7 +14,8 @@ import {
   type Mail,
   type NodeData,
   type Period,
-  type Target
+  type Target,
+  type WorkflowCatalog
 } from './workflow-model.ts'
 
 type Context = { workspaceId?: string; hostId?: string; executionHostId?: string } | null
@@ -161,11 +163,11 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       if (r.domain === 'workspaceSession') workspace = data || {}
       else if (Array.isArray(data))
         for (const b of data)
-          if (b?.id && b.folderWorkspaceId)
+          if (b?.id)
             bots.set(b.id, {
               id: b.id,
               name: clean(b.name),
-              workspace: 'folder:' + b.folderWorkspaceId,
+              workspace: b.folderWorkspaceId ? 'folder:' + b.folderWorkspaceId : '',
               host: b.hostId
             })
     }
@@ -189,7 +191,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         bots.some((b) => b.workspace === key && remote(b.host))
       )
         return ''
-      const local = bots.filter((b) => b.host === 'local')
+      const local = bots.filter((b) => b.host === 'local' && b.workspace)
       const scope = local.some((b) => b.workspace === key) ? local.filter((b) => b.workspace === key) : local
       return unique(
         scope.flatMap((b) =>
@@ -296,17 +298,31 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     catalog: ReturnType<typeof catalog>
     journal?: { key: string; value: ReturnType<typeof journal> }
   } | undefined
-  async function match(targets: Target[]) {
+  async function cachedCatalog() {
     const db = await profileStateFile(root)
     if (!db) throw Error('profile')
-    const [owners, tasks, dispatches, turns] = await Promise.all([db, bot, orch, agent].map(databaseVersion))
+    const [owners, tasks, dispatches] = await Promise.all([db, bot, orch].map(databaseVersion))
     const stamp = [db, owners, tasks, dispatches].join('|')
     const at = clock()
     if (!recent || recent.stamp !== stamp || at < recent.at || at - recent.at >= 2000)
       recent = { at, stamp, catalog: catalog(db) }
     const index = recent
     try {
-      const { items, gaps } = await index.catalog
+      const data = await index.catalog
+      if (data.gaps.length && recent === index) recent = undefined
+      return { index, ...data }
+    } catch (error) {
+      if (recent === index) recent = undefined
+      throw error
+    }
+  }
+  async function list(): Promise<WorkflowCatalog> {
+    const { bots, items } = await cachedCatalog()
+    return buildWorkflowCatalog(bots, items)
+  }
+  async function match(targets: Target[]) {
+    const [{ index, items, gaps }, turns] = await Promise.all([cachedCatalog(), databaseVersion(agent)])
+    try {
       const sids = unique(targets.filter((t) => t.start || t.turn).map((t) => sessionId(t.sid || t.chatId))).sort()
       const key = JSON.stringify([turns, sids])
       if (index.journal?.key !== key) index.journal = { key, value: journal(sids, items, false, gaps) }
@@ -616,5 +632,5 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     }
     return { selected, nodes, edges, messages, line, gaps, receiptDir }
   }
-  return { focus, match, graph, message }
+  return { focus, match, graph, message, list }
 }

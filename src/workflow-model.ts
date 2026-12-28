@@ -30,6 +30,56 @@ export type Candidate = {
   parent?: string
   retry?: string
 }
+export type WorkflowCatalogBot = {
+  id: string
+  name: string
+  active: number
+  total: number
+  latest: number
+  items: Candidate[]
+}
+export type WorkflowCatalog = { bots: WorkflowCatalogBot[] }
+
+const activeOrder = ['working', 'needs_you', 'waiting']
+export const isWorkflowActive = (status: string) => activeOrder.includes(status)
+function priority(item: Candidate) {
+  const rank = activeOrder.indexOf(item.status)
+  return rank < 0 ? activeOrder.length : rank
+}
+
+export function buildWorkflowCatalog(
+  bots: readonly { id: string; name: string; host: string }[],
+  items: readonly Candidate[]
+): WorkflowCatalog {
+  const groups = new Map<string, WorkflowCatalogBot>()
+  for (const bot of bots) {
+    if (bot.host !== 'local') continue
+    const id = 'local/' + bot.id
+    groups.set(id, { id, name: bot.name, active: 0, total: 0, latest: 0, items: [] })
+  }
+  for (const item of items) {
+    const group = groups.get(item.bot)
+    if (!group || item.dispatch) continue
+    if (isWorkflowActive(item.status)) group.active++
+    group.total++
+    group.latest = Math.max(group.latest, item.start)
+    group.items.push(item)
+  }
+  for (const group of groups.values()) {
+    group.items.sort((a, b) => priority(a) - priority(b) || b.start - a.start)
+    group.items = group.items.slice(0, 60)
+  }
+  return {
+    bots: [...groups.values()].sort(
+      (a, b) =>
+        Number(b.total > 0) - Number(a.total > 0) ||
+        Number(b.active > 0) - Number(a.active > 0) ||
+        b.latest - a.latest ||
+        a.name.localeCompare(b.name)
+    )
+  }
+}
+
 export type Match = { basis: 'session' | 'dispatch' | 'item' | 'run' | 'time' | 'turn'; choices: Candidate[] }
 export type WorkflowRevision = { epoch: string; seq: number }
 // An editor can outlive its worker. Sequence numbers only order opens within one boot.

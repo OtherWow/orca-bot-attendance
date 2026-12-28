@@ -1,5 +1,6 @@
 import { createI18n, type Key } from './i18n.ts'
 import {
+  isWorkflowActive,
   subjective,
   simulate,
   validChecks,
@@ -15,6 +16,7 @@ import {
   type Version,
   type Letter,
   type Match,
+  type WorkflowCatalog,
   type WorkflowRevision,
   type Edge
 } from './workflow-model.ts'
@@ -25,6 +27,7 @@ const view = $('viewport'),
   inspector = $('inspector'),
   reader = $('reader')
 const aside = document.querySelector('aside')!
+const inBrowser = document.documentElement.dataset.surface === 'browser'
 let ui = createI18n(orca.locale)
 const t = (k: Key) => ui.t(k)
 const esc = (value: unknown) =>
@@ -100,6 +103,8 @@ function badge(key: keyof typeof codeLabels) {
 const states: Record<string, Key> = {
   done: 'wfDone',
   completed: 'wfDone',
+  canceled: 'cancellation',
+  cancelled: 'cancellation',
   blocked: 'wfBlocked',
   waiting: 'wfWaiting',
   working: 'working',
@@ -133,9 +138,167 @@ const node = (id = current) => graph!.nodes.find((n) => n.id === id)!
 const mail = (id: string) => graph!.messages.find((m) => m.id === id)!
 const edge = () => graph!.edges.find((e) => e.id === selectedEdge)
 const related = (id: string) => graph!.messages.filter((m) => m.to === id || m.from === id)
+
+const catalogList = $('catalogList')
+const catalogSearch = $('catalogSearch') as HTMLInputElement
+const catalogRefresh = $('catalogRefresh') as HTMLButtonElement
+// A search expands matching groups without changing the user's browsing layout.
+const botExpansion = new Map<string, boolean>()
+const searchExpansion = new Map<string, boolean>()
+let catalog: WorkflowCatalog | undefined
+let catalogOpen = inBrowser && innerWidth >= 860
+let activeOnly = false
+let catalogRequest = 0
+let choosing = false
+
+function groupOpen(id: string) {
+  return catalogSearch.value.trim() ? (searchExpansion.get(id) ?? true) : (botExpansion.get(id) ?? false)
+}
+
+function catalogLabels() {
+  const toggle = $('catalogToggle')
+  toggle.title = t(catalogOpen ? 'wfCatalogHide' : 'wfCatalogShow')
+  toggle.setAttribute('aria-label', toggle.title)
+  toggle.setAttribute('aria-expanded', String(catalogOpen))
+  $('catalogTitle').textContent = t('wfCatalogTitle')
+  catalogRefresh.title = t('wfCatalogRefresh')
+  catalogRefresh.setAttribute('aria-label', catalogRefresh.title)
+  catalogSearch.placeholder = t('wfCatalogSearch')
+  catalogSearch.setAttribute('aria-label', catalogSearch.placeholder)
+  $('catalogFilter').setAttribute('aria-label', t('wfCatalogFilter'))
+  $('catalogFilter')
+    .querySelectorAll('button')
+    .forEach((button) => {
+      const active = button.dataset.action === 'catalogFilter:active'
+      button.textContent = t(active ? 'wfCatalogActive' : 'wfCatalogAll')
+      button.setAttribute('aria-pressed', String(active === activeOnly))
+    })
+}
+
+function setCatalogOpen(open: boolean) {
+  catalogOpen = open
+  $('catalog').hidden = !open
+  catalogLabels()
+  if (open) renderCatalog()
+  if (choosing && !target.choices.length) renderPicker()
+  if (graph && innerWidth >= 860) fit(true)
+}
+
+function catalogItem(item: Candidate, selected: boolean) {
+  const status = Object.hasOwn(states, item.status) ? item.status : 'unknown'
+  const date = new Date(item.start + 8 * 3600_000)
+  const time = item.start
+    ? ui.pair(date.getUTCMonth() + 1) +
+      '/' +
+      ui.pair(date.getUTCDate()) +
+      ' ' +
+      ui.clock(item.start).slice(0, 5)
+    : '—'
+  return `<button type="button" class="cat-item${selected ? ' active' : ''}" data-action="pick:${esc(item.id)}"
+    aria-current="${selected}" title="${esc(item.title)}">
+    <span class="cat-dot s-${esc(status)}" aria-hidden="true"></span>
+    <span class="cat-number">#${esc(item.number)}</span><span class="cut">${esc(item.title)}</span>
+    <span class="cat-meta"><span>${t(states[status])}</span><time>${time}</time></span>
+  </button>`
+}
+
+function renderCatalog(resetScroll = false) {
+  if (!catalogOpen) return
+  if (!catalog) {
+    catalogList.textContent = t(catalogRefresh.disabled ? 'wfLoading' : 'wfCatalogError')
+    return
+  }
+  const query = catalogSearch.value.trim().toLowerCase()
+  const selected = graph && node(graph.selected)
+  const groups: string[] = []
+  const empty: string[] = []
+  for (const [index, bot] of catalog.bots.entries()) {
+    const matchesBot = bot.name.toLowerCase().includes(query)
+    if (!bot.total) {
+      if (!activeOnly && matchesBot)
+        empty.push(`<div class="cut" title="${esc(bot.name)}">${esc(bot.name)}</div>`)
+      continue
+    }
+    const rows = bot.items.filter(
+      (item) =>
+        (!activeOnly || isWorkflowActive(item.status)) &&
+        (matchesBot || ('#' + item.number).includes(query) || item.title.toLowerCase().includes(query))
+    )
+    if (!rows.length) continue
+    if (choosing && !botExpansion.has(bot.id) && (bot.active || index < 2)) botExpansion.set(bot.id, true)
+    const open = groupOpen(bot.id)
+    const active = bot.active
+      ? `<span class="cat-active" title="${ui.t('wfCatalogActiveCount', { count: bot.active })}">● ${ui.number(bot.active)}</span>`
+      : ''
+    groups.push(`<div class="cat-bot">
+      <button type="button" class="cat-group" data-action="bot:${esc(bot.id)}" aria-expanded="${open}">
+        <strong class="cut" title="${esc(bot.name)}">${esc(bot.name)}</strong>${active}
+        <span class="cat-total" title="${ui.t('wfCatalogTotal', { count: bot.total })}">${ui.number(bot.total)}</span>
+      </button>
+      ${open ? rows.map((item) => catalogItem(item, item.id === selected?.id || item.id === selected?.uid)).join('') : ''}
+    </div>`)
+  }
+  if (empty.length) {
+    const open = groupOpen('')
+    groups.push(`<div class="cat-empty">
+      ${btn('emptyBots', ui.t('wfCatalogNoTasks', { count: empty.length }), `class="cat-group" aria-expanded="${open}"`)}
+      ${open ? empty.join('') : ''}
+    </div>`)
+  }
+  const top = catalogList.scrollTop
+  const focused = catalogList.querySelector<HTMLElement>(':focus')?.dataset.action
+  catalogList.innerHTML =
+    groups.join('') || p(t(catalog.bots.length ? 'wfCatalogNoResults' : 'wfCatalogEmpty'))
+  catalogList.scrollTop = resetScroll ? 0 : top
+  if (focused)
+    catalogList
+      .querySelector<HTMLElement>(`[data-action="${CSS.escape(focused)}"]`)
+      ?.focus({ preventScroll: true })
+}
+
+async function readCatalog(manual = false) {
+  const request = ++catalogRequest
+  catalogRefresh.disabled = true
+  if (!catalog) renderCatalog()
+  try {
+    const result = await orca.plugin.request('attendance.workflowCatalog')
+    if (request !== catalogRequest) return
+    catalog = result
+    if (choosing && !target.choices.length) renderPicker()
+  } catch {
+    if (manual && request === catalogRequest) notify('wfCatalogError')
+  } finally {
+    if (request === catalogRequest) {
+      catalogRefresh.disabled = false
+      renderCatalog()
+    }
+  }
+}
+
+catalogSearch.oninput = () => {
+  searchExpansion.clear()
+  renderCatalog(true)
+}
+
+function emptyPicker() {
+  let latest: Candidate | undefined
+  for (const bot of catalog?.bots ?? [])
+    for (const item of bot.items) if (!latest || item.start > latest.start) latest = item
+  const heading = '<h2>' + t('wfNoMatch') + '</h2>'
+  if (!latest) return heading + p(t('wfEmpty'))
+  const label = ui.t('wfCatalogOpenLatest', { task: '#' + latest.number + ' ' + latest.title })
+  return (
+    heading +
+    p(t('wfCatalogPickHint')) +
+    btn('pick:' + latest.id, label, 'class="accent"') +
+    (catalogOpen ? '' : btn('catalog', t('wfCatalogShow')))
+  )
+}
+
 let filter = { task: '', session: '', run: '', line: '' }
 function reset() {
   closeReader()
+  choosing = false
   graph = undefined
   world.replaceChildren()
   aside.hidden = true
@@ -145,6 +308,11 @@ function reset() {
 function choose() {
   generation++
   reset()
+  choosing = true
+  renderCatalog()
+  renderPicker()
+}
+function renderPicker() {
   $('picker').innerHTML = target.choices.length
     ? '<h2>' +
       t('wfChoose') +
@@ -156,12 +324,15 @@ function choose() {
     <small>${t('wfRound')} ${target.choices.length - i} · ${esc(c.dispatch || c.sid)} · ${t(basis[target.basis])}</small><time>${windowText(c)}</time></button>`
         )
         .join('')
-    : '<h2>' + t('wfNoMatch') + '</h2><p>' + t('wfEmpty') + '</p>'
+    : emptyPicker()
 }
 async function load(id: string) {
   const ticket = ++generation
+  // Removing the filters during loading can temporarily clamp the list's scroll range.
+  const previousTop = catalogList.scrollTop
   reset()
   $('picker').textContent = t('wfLoading')
+  const loadingTop = catalogList.scrollTop
   try {
     const packed = await orca.plugin.request('attendance.workflowGraph', { id })
     const bytes = Uint8Array.from(atob(packed), (c) => c.charCodeAt(0))
@@ -170,12 +341,15 @@ async function load(id: string) {
     if (ticket !== generation) return
     graph = g
     current = id
+    botExpansion.set(node(g.selected).bot, true)
     selectedEdge = ''
     tab = 'detail'
     filter = { task: '', session: '', run: '', line: '' }
     $('picker').hidden = true
     aside.hidden = false
     toolbar()
+    renderCatalog()
+    if (previousTop > loadingTop && catalogList.scrollTop === loadingTop) catalogList.scrollTop = previousTop
     draw()
     inspect()
     fit(true)
@@ -185,12 +359,14 @@ async function load(id: string) {
 }
 async function readTarget() {
   const request = ++targetRequest
+  void readCatalog()
   const result = await orca.plugin.request('attendance.workflowTarget')
   if (request !== targetRequest || !newerWorkflowTarget(result, target)) return
   target = result
   ui = createI18n(orca.locale)
   document.documentElement.lang = ui.locale
   document.title = $('title').textContent = t('wfTitle')
+  catalogLabels()
   if (!result.picker && target.choices.length === 1) await load(target.choices[0].id)
   else choose()
 }
@@ -203,6 +379,7 @@ function toolbar() {
   if (!graph) return
   const g = graph,
     nodes = g.nodes
+  const source = target.choices.some((choice) => choice.id === g.selected) ? target.basis : 'item'
   $('title').textContent = t('wfTitle')
   $('subject').textContent = task(node(g.selected)) + '   /   ' + node(g.selected).title
   $('actions').innerHTML =
@@ -257,7 +434,7 @@ function toolbar() {
         filter.run
       )
     ) +
-    pill(t(basis[target.basis]), target.basis === 'time' ? 'amber' : 'blue') +
+    pill(t(basis[source]), source === 'time' ? 'amber' : 'blue') +
     pill(t('wfRead')) +
     (g.gaps.length
       ? '<small class="amber">' + t('wfMissing') + ' · ' + esc(g.gaps.join(', ')) + '</small>'
@@ -341,6 +518,10 @@ view.addEventListener(
 )
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !reader.hidden) closeReader()
+  else if (e.key === 'Escape' && catalogOpen && innerWidth < 860 && !catalogSearch.value) {
+    setCatalogOpen(false)
+    $('catalogToggle').focus()
+  }
   if (e.code === 'Space' && !(e.target as Element).closest('input,button,select,[role=button]')) {
     space = true
     e.preventDefault()
@@ -1009,6 +1190,22 @@ async function copy() {
 async function action(value: string) {
   const [name, ...args] = value.split(':'),
     id = args.join(':')
+  if (name === 'catalog') return setCatalogOpen(!catalogOpen)
+  if (name === 'catalogRefresh') return readCatalog(true)
+  if (name === 'catalogFilter') {
+    activeOnly = id === 'active'
+    catalogLabels()
+    return renderCatalog(true)
+  }
+  if (name === 'bot' || name === 'emptyBots') {
+    const expansion = catalogSearch.value.trim() ? searchExpansion : botExpansion
+    expansion.set(id, !groupOpen(id))
+    return renderCatalog()
+  }
+  if (name === 'pick') {
+    if (catalogOpen && innerWidth < 860) setCatalogOpen(false)
+    return load(id)
+  }
   if (name === 'choose') return id ? load(target.choices[Number(id)].id) : choose()
   if (name === 'reload') return load(graph!.selected)
   if (name === 'open') return load(id)
@@ -1109,6 +1306,9 @@ document.addEventListener('keydown', (e) => {
   }
 })
 orca.plugin.on('attendance.workflowChanged', () => void readTarget().catch(() => notify()))
+window.addEventListener('resize', () => {
+  if (graph) fit(true)
+})
 orca.on?.('theme', ({ colorScheme }) => {
   if (orca.shell?.openExternal)
     void orca.plugin.request('attendance.workflowAppearance', { theme: colorScheme, locale: orca.locale }).catch(() => {})
@@ -1116,12 +1316,15 @@ orca.on?.('theme', ({ colorScheme }) => {
     ui = createI18n(orca.locale)
     document.documentElement.lang = ui.locale
     document.title = $('title').textContent = t('wfTitle')
+    catalogLabels()
+    renderCatalog()
     if (graph) {
       toolbar()
       draw()
       inspect()
       paint()
-    } else choose()
+    } else if (choosing) renderPicker()
   }
 })
+setCatalogOpen(catalogOpen)
 void readTarget().catch(() => notify())

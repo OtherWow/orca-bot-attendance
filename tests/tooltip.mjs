@@ -4,6 +4,7 @@ import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
 import { findChrome } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
+import { dictionaries } from '../src/i18n.ts'
 import { empty } from '../src/model.ts'
 
 // Use the real timeline projection and hit tests with isolated Beijing-time records.
@@ -132,7 +133,7 @@ const globalLive = {
   sessions: [
     ...live.sessions,
     { ...branch('build', 627), bot: local.id, worker: true },
-    { ...branch('notes', 134), bot: local.id },
+    { ...branch('notes', 3564), bot: local.id },
     { ...branch('worker', 90), bot: peer.id, worker: true, state: 'blocked' },
     { ...branch('direct', 60), bot: peer.id, state: 'waiting' }
   ],
@@ -141,11 +142,20 @@ const globalLive = {
     {
       bot: local.id,
       uid: 'c',
-      number: 129,
-      chatId: 'design',
+      number: 89,
+      chatId: 'notes',
       group: '',
       title: '检查深浅主题的文字对比度',
       status: 'working'
+    },
+    {
+      bot: local.id,
+      uid: 'd',
+      number: 85,
+      chatId: 'notes',
+      group: '',
+      title: '等待设计稿更新',
+      status: 'waiting'
     }
   ],
   sessionMeta: {
@@ -219,6 +229,9 @@ try {
     window.snapshot = snapshot
     window.orca = {
       locale: 'zh-Hans',
+      on(name, callback) {
+        if (name === 'theme') window.themeChanged = callback
+      },
       plugin: {
         on() {},
         async request(name, payload) {
@@ -279,7 +292,8 @@ try {
           ...(el.querySelector('[data-direction="LR"]') ? [] : [el]),
           ...el.querySelectorAll('#tipText, .tip-part, .tip-tags, .tip-summary, .profile-live-list, .profile-live-row, .topo-node')
         ].some((n) => n.scrollWidth > n.clientWidth),
-        singleLine: [...el.querySelectorAll('.tip-time')].every((t) => t.getBoundingClientRect().height < 24),
+        singleLine: [...el.querySelectorAll('.tip-time, .topo-tier, .topo-detail > span:first-of-type, .topo-elapsed')]
+          .every((t) => t.getBoundingClientRect().height < 24 && t.scrollWidth <= t.clientWidth),
         aligned: [...el.querySelectorAll('.tip-part')].every((row) => {
           const time = row.querySelector('.tip-time').getBoundingClientRect()
           const len = row.querySelector('.tip-len').getBoundingClientRect()
@@ -490,14 +504,21 @@ try {
     )
     await load(globalLive)
     assert.equal(await stage.locator('.topo-bot').count(), 3)
-    assert.equal(await stage.locator('.topo-node').count(), 13)
-    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 10)
+    assert.equal(await stage.locator('.topo-node').count(), 14)
+    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 11)
     assert.equal(await stage.locator('.topo-pulse animateMotion mpath').count(), 5)
     assert.equal(await stage.locator('div.topo-node .topo-host').count(), 2)
     assert.equal(await stage.locator('.paused .topo-pulse').count(), 0)
     assert.equal(await stage.locator('div.topo-worker .topo-name').textContent(), '子任务')
     assert.match(await stage.locator('div.topo-worker .topo-detail').textContent(), /受阻/)
     assert.equal(await stage.locator('div.topo-node[data-jump-kind]').count(), 0)
+    const linkedChat = stage.locator('.topo-chat[data-jump-chat="notes"]')
+    const parent = await stage.locator('.topo-task').filter({ hasText: '#89' }).getAttribute('data-topo-id')
+    const child = await linkedChat.getAttribute('data-topo-id')
+    const link = stage.locator(`.topo-edge-group.topo-chat[data-from="${parent}"][data-to="${child}"]`)
+    assert.equal(await link.locator('.topo-pulse').count(), 1)
+    assert.doesNotMatch(await link.locator('path').getAttribute('d'), / L /)
+    assert.equal(await stage.locator('.topo-chat[data-from$="-bot"] path[d*=" L "]').count(), 3)
     const amber = await stage
       .locator('.topo-executes.paused path')
       .evaluate((p) => getComputedStyle(p).stroke)
@@ -507,10 +528,37 @@ try {
         .evaluate((p) => getComputedStyle(p).stroke),
       amber
     )
+    if (width === 280) {
+      // A paired host badge must leave space for the full live label and an hour-long timer.
+      await load({
+        ...globalLive,
+        hostNames: { peer: 'Example workstation with a long label' },
+        sessions: [...globalLive.sessions, { ...branch('remote', 3660), bot: peer.id, worker: true }]
+      })
+    }
     for (const dir of ['LR', 'TB']) {
       if (dir === 'TB') await page.click('#topoDirBtn')
       await page.waitForSelector('.topo-stage[data-direction="' + dir + '"]')
-      await checkTip(view)
+      for (const locale of width === 1080 || width === 280 ? ['en', 'zh-Hant', 'zh-Hans'] : ['zh-Hans']) {
+        await page.evaluate((locale) => {
+          window.orca.locale = locale
+          window.themeChanged()
+        }, locale)
+        const dict = dictionaries[locale]
+        if (dir === 'LR') {
+          assert.deepEqual(await stage.locator('.topo-tier').allTextContents(), [
+            dict.topoTierBot, dict.topoTierTasks, dict.topoTierExec
+          ])
+        }
+        for (const [selector, label] of [
+          ['[data-jump-chat="worker"]', dict.topoWorkerLive],
+          ['.topo-chat[data-jump-chat="notes"]', dict.topoChatLive],
+          ['.topo-chat[data-jump-group]', dict.topoGroupLive]
+        ]) {
+          assert.equal(await stage.locator(selector + ' .topo-detail > span').textContent(), label)
+        }
+        await checkTip(view)
+      }
       assert.ok(
         await stage.evaluate((el) => {
           const rect = el.getBoundingClientRect()
@@ -560,10 +608,19 @@ try {
       animations: 'disabled'
     })
     const worker = stage.locator('[data-jump-chat="worker"]')
+    const cardColors = () =>
+      linkedChat.evaluate((el) => {
+        const css = getComputedStyle(el)
+        return [css.backgroundColor, css.borderColor]
+      })
+    const colors = await cardColors()
     await worker.hover()
     assert.equal(await view.locator('.has-topo-focus .topo-node.is-topo-active').count(), 3)
     assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 2)
     assert.equal(await stage.locator('.topo-chat.is-topo-active').count(), 0)
+    assert.deepEqual(await cardColors(), colors)
+    assert.equal(await linkedChat.evaluate((el) => getComputedStyle(el).opacity), '0.44')
+    assert.equal(await link.evaluate((el) => getComputedStyle(el).opacity), '0.28')
     await stage.evaluate((el) => {
       window.svg = el.querySelector('svg')
     })
@@ -572,6 +629,9 @@ try {
     assert.ok(await stage.evaluate((el) => el.querySelector('svg') === window.svg))
     assert.equal(await stage.locator('.is-topo-active.topo-worker').count(), 1)
     await page.clock.setFixedTime(new Date(now))
+    await linkedChat.hover()
+    assert.equal(await link.evaluate((el) => el.classList.contains('is-topo-active')), true)
+    assert.deepEqual(await stage.locator('.is-topo-active .topo-number').allTextContents(), ['#89'])
     await page.mouse.move(1, 1)
     await stage.locator('[data-open-bot="' + bot + '"]').focus()
     await page.keyboard.press('Tab')

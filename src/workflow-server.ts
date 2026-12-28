@@ -12,6 +12,7 @@ const csp =
 const modules = new Set(['/workflow.ts', '/workflow-model.ts', '/i18n.ts', '/locales.ts'])
 const methods = [
   'attendance.workflowTarget',
+  'attendance.workflowCatalog',
   'attendance.workflowGraph',
   'attendance.workflowMessage',
   'attendance.workflowDraft',
@@ -272,7 +273,10 @@ export function workflowServer(
       res.setHeader('Content-Security-Policy', csp)
       return res.end(
         html
-          .replace('<html lang="en">', `<html lang="${locale}"${theme === 'light' ? ' class="light"' : ''}>`)
+          .replace(
+            '<html lang="en">',
+            `<html lang="${locale}" data-surface="browser"${theme === 'light' ? ' class="light"' : ''}>`
+          )
           .replace(
             '<script type="module" src="./workflow.ts"></script>',
             '<script src="/bridge.js"></script>\n    $&'

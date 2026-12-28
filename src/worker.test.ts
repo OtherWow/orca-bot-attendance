@@ -7525,6 +7525,7 @@ test('reopenLocalBotChat verifies display-name-only UUID responses against lates
 
 import {
   associate,
+  buildWorkflowCatalog,
   lineDiff,
   simulate,
   snapshot,
@@ -7548,6 +7549,44 @@ const wfRound = (number: number, start: number, end: number): Candidate => ({
   title: 'Shared title',
   status: 'done'
 })
+test('workflow catalog groups local top-level items, ranks active work and caps rows without losing counts', () => {
+  const bots = ['Zulu', 'Busy', 'Empty', 'Done', 'Also', 'Test', 'Idle'].map((name) => ({
+    name,
+    id: name.toLowerCase(),
+    host: 'local'
+  }))
+  bots.push({ id: 'remote', name: 'Remote', host: 'paired' })
+  const history = Array.from({ length: 64 }, (_, i) => wfRound(i, i, i + 1))
+  const { bots: result } = buildWorkflowCatalog(bots, [
+    ...history,
+    { ...wfRound(80, 3, 0), status: 'waiting' },
+    { ...wfRound(81, 2, 0), status: 'needs_you' },
+    { ...wfRound(82, 1, 0), status: 'working' },
+    { ...wfRound(83, 4, 0), status: 'working' },
+    { ...wfRound(84, 400, 0), dispatch: 'child', status: 'working' },
+    { ...wfRound(85, 500, 0), bot: 'local/remote' },
+    { ...wfRound(86, 65, 0), bot: 'local/busy', status: 'waiting' },
+    { ...wfRound(87, 100, 101), bot: 'local/done' },
+    { ...wfRound(88, 100, 101), bot: 'local/also' }
+  ])
+  assert.deepEqual(
+    result.map((b) => b.name),
+    ['Busy', 'Test', 'Also', 'Done', 'Empty', 'Idle', 'Zulu']
+  )
+  const group = result[1]
+  assert.equal(group.id, 'local/test')
+  assert.equal(group.total, 68)
+  assert.equal(group.latest, 63)
+  assert.equal(group.active, 4)
+  assert.equal(group.items.length, 60)
+  assert.deepEqual(
+    group.items.slice(0, 6).map((item) => item.number),
+    [83, 82, 81, 80, 63, 62]
+  )
+  assert.equal(group.items.at(-1)?.number, 8)
+  assert.deepEqual(result[4], { id: 'local/empty', name: 'Empty', total: 0, active: 0, latest: 0, items: [] })
+})
+
 test('workflow exact IDs, overlapping ambiguity, same chat distinct rounds and stale links', () => {
   const a = wfRound(9002, 10, 15),
     b = wfRound(9003, 30, 50)
@@ -7603,7 +7642,11 @@ test('workflow batches reuse the catalog and journal until a WAL commit or expir
     const root = join(path.dirname(file), '..', '..')
     profile
       .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
-      .run(JSON.stringify([{ id: 'bot', folderWorkspaceId: 'w', hostId: 'local', name: 'Editor' }]))
+      .run(JSON.stringify([
+        { id: 'bot', folderWorkspaceId: 'w', hostId: 'local', name: 'Editor' },
+        { id: 'empty', hostId: 'local', name: 'Archive' },
+        { id: 'remote', folderWorkspaceId: 'r', hostId: 'paired', name: 'Remote' }
+      ]))
     const items = join(root, 'bot-items.sqlite')
     const bot = new DatabaseSync(items)
     const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
@@ -7633,12 +7676,17 @@ test('workflow batches reuse the catalog and journal until a WAL commit or expir
         const matches = await data.match(batch)
         assert.deepEqual(matches.map((m) => m.choices[0]?.id), batch.map(() => 'a'))
       }
+      const directory = await data.list()
+      assert.deepEqual(directory.bots.map((b) => b.id), ['local/bot', 'local/empty'])
+      assert.equal(directory.bots[0].items[0].id, 'a')
       assert.deepEqual(reads.sort(), [
         'agent-session-domain.db', 'bot-items.sqlite', 'orchestration.db', 'profile-state.db'
       ])
       const before = await stat(items)
       bot.exec("INSERT INTO items VALUES ('b',2,'Cut','bot','new',1,0,'working',1)")
       assert.equal((await stat(items)).mtimeMs, before.mtimeMs)
+      assert.equal((await data.list()).bots[0].total, 2)
+      assert.equal(reads.length, 7)
       const next = [{ sid: 'new', start: 3, end: 4, turn: '8/7' }]
       assert.equal((await data.match(next))[0].choices[0]?.id, 'b')
       assert.equal(reads.length, 8)
@@ -8236,7 +8284,40 @@ test('live worker jumps focus the worktree, then prefer its workspace over Bot h
   }
 })
 
-test('topology uses only explicit worker links and keeps direct branches below all task lanes', () => {
+test('topology links a chat to the only working item and never guesses from shared or pending work', () => {
+  const b = run()
+  const working = { bot: a.bot, group: '', chatId: solo, uid: 'a', number: 89, status: 'working' } as const
+  const waiting = { ...working, uid: 'b', number: 85, status: 'waiting' } as const
+  const chat = { ...b.sessions[0], sid: solo, group: '' }
+  b.sessions = [chat]
+  const build = () => buildBotTopology(row(b, t), b, '', t)!
+  b.activeItems = [waiting, working]
+  const topo = build()
+  assert.equal(topo.execs[0].parentId, topo.tasks.find((task) => task.number === 89)!.id)
+
+  b.activeItems = [working, { ...waiting, status: 'working' }]
+  assert.equal(build().execs[0].parentId, 'bot')
+  b.activeItems = [working, waiting].map((item) => ({ ...item, status: 'needs_you' }))
+  assert.equal(build().execs[0].parentId, 'bot')
+  b.activeItems = [waiting]
+  assert.equal(build().execs[0].parentId, 'bot')
+  for (const state of ['waiting', 'blocked'] as const) {
+    b.sessions = [{ ...chat, state }]
+    const paused = build()
+    assert.equal(paused.execs[0].parentId, paused.tasks[0].id)
+    assert.equal(paused.execs[0].status, state)
+  }
+  b.activeItems.push({ ...working, status: 'needs_you' })
+  assert.equal(build().execs[0].parentId, 'bot')
+  b.activeItems = [working]
+  b.sessions = [{ ...chat, worker: true }]
+  assert.equal(build().execs[0].parentId, 'bot')
+  b.activeItems = [{ ...working, chatId: '' }]
+  b.sessions = [{ ...chat, sid: '' }]
+  assert.equal(build().execs[0].parentId, 'bot')
+})
+
+test('topology keeps worker links explicit and routes only direct chats below all task lanes', () => {
   const b = empty()
   syncLocal(b, input(), t)
   assert.equal(buildBotTopology(row(b, t), b, '', t), null)
@@ -8249,12 +8330,11 @@ test('topology uses only explicit worker links and keeps direct branches below a
     topo.tasks.map((task) => task.number),
     [5, 7]
   )
-  assert.equal(topo.execs[0].parentId, topo.tasks[0].id)
-  assert.equal(topo.execs[0].name, 'Private worker')
-  assert.deepEqual(
-    topo.execs.slice(1).map((e) => e.parentId),
-    ['bot', 'bot']
-  )
+  const workerNode = (graph = build()) => graph.execs.find((e) => e.kind === 'worker')!
+  assert.equal(workerNode(topo).parentId, topo.tasks[0].id)
+  assert.equal(workerNode(topo).name, 'Private worker')
+  assert.equal(topo.execs.find((e) => e.kind === 'chat' && e.grouped)!.parentId, topo.tasks[0].id)
+  assert.equal(topo.execs.find((e) => e.name === 'Direct chat')!.parentId, 'bot')
   const scoped = build('local/g')
   assert.equal(scoped.tasks.length, 1)
   assert.deepEqual(
@@ -8263,13 +8343,12 @@ test('topology uses only explicit worker links and keeps direct branches below a
   )
   const worker = b.sessionMeta![testId(7)]
   delete worker.itemUid
-  assert.equal(build().execs[0].parentId, topo.tasks[0].id)
+  assert.equal(workerNode().parentId, topo.tasks[0].id)
   b.activeItems![1].dispatches = [worker.dispatch!]
-  assert.ok(build().execs.every((e) => e.parentId === 'bot'))
+  assert.equal(workerNode().parentId, 'bot')
   delete worker.dispatch
-  const unlinked = build()
-  assert.ok(unlinked.execs.every((e) => e.parentId === 'bot'))
-  const orphan = unlinked.execs.find((e) => e.kind === 'worker')!
+  const orphan = workerNode()
+  assert.equal(orphan.parentId, 'bot')
   const direct = layoutFor('LR').edges.find((e) => e.to === 'lane-0-' + orphan.id)!
   assert.equal(direct.kind, 'executes')
   assert.ok(direct.d.includes(' C ') && direct.d.includes(' L '))
@@ -8279,13 +8358,19 @@ test('topology uses only explicit worker links and keeps direct branches below a
   assert.equal(layout.headers.length, 3)
   const tasks = layout.nodes.filter((n) => n.kind === 'task')
   assert.ok(layout.edges.filter((e) => e.kind === 'owns').every((e) => !e.d.includes(' L ')))
-  const bypasses = layout.edges.filter((e) => e.kind === 'chat')
-  assert.equal(bypasses.length, 2)
-  for (const edge of bypasses) {
-    const node = layout.nodes.find((n) => n.id === edge.to)!
-    assert.ok(tasks.every((task) => task.y + task.h < node.y))
-    assert.ok(edge.d.includes(' C ') && edge.d.includes(' L '))
-  }
+  const chats = layout.edges.filter((e) => e.kind === 'chat')
+  assert.equal(chats.length, 2)
+  const linked = chats.find((e) => e.from === tasks[0].id)!
+  const child = layout.nodes.find((n) => n.id === linked.to)!
+  assert.ok(child.kind === 'chat' && child.grouped && linked.working)
+  assert.equal(linked.x1, tasks[0].x + tasks[0].w)
+  assert.equal(linked.y1, tasks[0].y + tasks[0].h / 2)
+  assert.ok(linked.d.includes(' C ') && !linked.d.includes(' L '))
+  assert.ok(linked.d.endsWith(`, ${child.x} ${child.y + child.h / 2}`))
+  const bypass = chats.find((e) => e.from === 'lane-0-bot')!
+  const node = layout.nodes.find((n) => n.id === bypass.to)!
+  assert.ok(tasks.every((task) => task.y + task.h < node.y))
+  assert.ok(bypass.d.includes(' C ') && bypass.d.includes(' L '))
   const vertical = layoutFor('TB')
   assert.equal(vertical.width, 256)
   assert.ok(vertical.edges.every((e) => e.d.includes(' Q ')))
@@ -8347,8 +8432,10 @@ test('topology caps, priority, session deduplication, unknown starts and paired 
   assert.equal(topo.execs.length, 8)
   assert.equal(topo.execs[0].since, t - 6000)
   const { nodes } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
-  const leaves = nodes.filter((n) => n.kind === 'worker')
-  assert.equal(nodes.find((n) => n.id === 'lane-0-' + topo.tasks[0].id)?.y, (leaves[0].y + leaves[6].y) / 2)
+  const parent = nodes.find((n) => n.id === 'lane-0-' + topo.tasks[0].id)!
+  const leaves = nodes.filter((n) => n.kind !== 'bot' && n.parentId === parent.id)
+  assert.equal(leaves.length, 8)
+  assert.equal(parent.y, (leaves[0].y + leaves.at(-1)!.y) / 2)
   b.sessions = [worker]
   assert.equal(buildBotTopology(row(b, t), b, '', t, createI18n('zh-CN'))!.execs[0].name, '子任务')
   b.bots[0].host = 'peer'
@@ -8491,7 +8578,7 @@ test('workflow server binds on demand, restricts hosts, consumes tickets and ser
     assert.equal(page.headers.get('cache-control'), 'no-store')
     assert.match(page.headers.get('content-security-policy') || '', /frame-ancestors 'none'/)
     const html = await page.text()
-    assert.ok(html.includes('<html lang="zh-Hant" class="light">'))
+    assert.ok(html.includes('<html lang="zh-Hant" data-surface="browser" class="light">'))
     assert.match(html, /<script src="\/bridge.js"><\/script>\s*<script type="module" src=".\/workflow.ts">/)
     for (const file of ['workflow.ts', 'workflow-model.ts', 'i18n.ts', 'locales.ts']) {
       const js = await get('/' + file)
@@ -8574,6 +8661,68 @@ test('workflow idle shutdown waits for SSE disconnect, rotates sessions and disp
   }
 })
 
+test('workflow catalog authorizes graph selection across both surfaces without granting message or draft access', async () => {
+  const first = wfRound(1, 10, 20)
+  const second = wfRound(2, 30, 40)
+  const bots = [{ id: 'test', name: 'Studio', host: 'local' }]
+  let directory = buildWorkflowCatalog(bots, [first])
+  const reads: string[] = []
+  let dispose!: () => void
+  const worker = await mountWorker({
+    default(orca) {
+      dispose = workflowHandlers(
+        orca,
+        {
+          focus: async () => '',
+          match: async (targets) => targets.map((target) => associate([], target)),
+          list: async () => directory,
+          graph: async (id) =>
+            ({
+              nodes: [id === first.id ? first : second],
+              messages: [{ id: 'msg_' + id }]
+            }) as unknown as Graph,
+          message: async (id) => {
+            reads.push(id)
+            return letter({ body: id, delivered: 'yes' })
+          }
+        },
+        undefined,
+        undefined,
+        (rpc) => workflowServer(rpc, { port: 0 })
+      )
+    }
+  })
+  try {
+    const { url } = await worker.request('attendance.workflowBrowser', { sid: 'unlinked' })
+    const { rpc } = await enterWorkflow(url)
+    const graph = (id: string) => rpc('attendance.workflowGraph', { id })
+    const message = async (id: string) =>
+      (await rpc('attendance.workflowMessage', { id: 'msg_' + id })).json()
+    const draft = (id: string) => rpc('attendance.workflowDraft', { scope: 'task', id })
+    assert.equal((await graph(first.id)).status, 500)
+    assert.deepEqual(await worker.request('attendance.workflowCatalog'), directory)
+    assert.equal((await draft(first.id)).status, 500)
+    assert.deepEqual(await message(first.id), { ok: true, output: letter() })
+    assert.equal((await graph(first.id)).status, 200)
+    await message(first.id)
+    assert.equal((await draft(first.id)).status, 200)
+    directory = buildWorkflowCatalog(bots, [second])
+    assert.deepEqual(await (await rpc('attendance.workflowCatalog')).json(), { ok: true, output: directory })
+    assert.equal((await graph('unknown')).status, 500)
+    assert.equal((await draft(second.id)).status, 500)
+    assert.deepEqual(await message(second.id), { ok: true, output: letter() })
+    await worker.request('attendance.workflowGraph', { id: second.id })
+    assert.deepEqual(await message(first.id), { ok: true, output: letter() })
+    await message(second.id)
+    assert.deepEqual(reads, ['msg_u1', 'msg_u2'])
+    assert.equal((await draft(first.id)).status, 500)
+    assert.equal((await graph(first.id)).status, 500)
+  } finally {
+    dispose()
+    await worker.deactivate()
+  }
+})
+
 test('browser RPC shares graph scope, draft versions and the live worktree jump executor', async () => {
   const host = mockHost({
     results: {
@@ -8648,6 +8797,7 @@ test('browser RPC shares graph scope, draft versions and the live worktree jump 
     const { url } = await worker.request('attendance.workflowBrowser', { uid: item.uid, id: item.id })
     assert.equal(launches, 1)
     const { rpc } = await enterWorkflow(url)
+    assert.deepEqual(await worker.request('attendance.workflowCatalog'), { bots: [] })
     const target = await worker.request('attendance.workflowTarget')
     assert.deepEqual(target.choices, [item])
     assert.deepEqual(await (await rpc('attendance.workflowTarget')).json(), { ok: true, output: target })

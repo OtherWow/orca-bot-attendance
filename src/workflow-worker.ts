@@ -13,6 +13,7 @@ import {
   type Check,
   type Target,
   type Match,
+  type WorkflowCatalog,
   type WorkflowRevision,
   type Letter,
   type Version
@@ -22,6 +23,7 @@ type DraftRequest = { scope: 'task' | 'line'; id: string; checks?: Check[]; base
 type Appearance = { theme?: 'light' | 'dark'; locale?: string }
 type Jump = PluginRequests['attendance.jump']
 type Selection = Match & WorkflowRevision & { picker?: boolean }
+type WorkflowSource = Omit<ReturnType<typeof workflowData>, 'list'> & { list?: () => Promise<WorkflowCatalog> }
 declare module 'orca' {
   interface PluginRequests {
     'attendance.workflowLabels': { input: Target[]; output: Match[] }
@@ -29,6 +31,7 @@ declare module 'orca' {
     'attendance.workflowBrowser': { input: Target & Appearance; output: { url: string } }
     'attendance.workflowAppearance': { input: Appearance; output: null }
     'attendance.workflowTarget': { output: Selection }
+    'attendance.workflowCatalog': { output: WorkflowCatalog }
     'attendance.workflowGraph': { input: { id: string }; output: string }
     'attendance.workflowMessage': { input: { id: string }; output: Letter }
     'attendance.workflowDraft': { input: DraftRequest; output: Version[] }
@@ -40,7 +43,7 @@ declare module 'orca' {
 
 export function workflowHandlers(
   orca: OrcaWorkerApi,
-  data = workflowData(),
+  data: WorkflowSource = workflowData(),
   launch = async () => openInOrca(await boardFile(boardParentDir(), true)),
   jump: (input: Jump['input']) => Promise<Jump['output']> = async () => ({ ok: false }),
   serverFactory = workflowServer
@@ -53,6 +56,15 @@ export function workflowHandlers(
   let allowed = new Set<string>(),
     scopes = new Set<string>()
   let graphSeq = 0
+  let catalogIds = new Set<string>()
+  let catalogSeq = 0
+  const loadCatalog = async () => {
+    const ticket = ++catalogSeq
+    const catalog = (await data.list?.()) ?? { bots: [] }
+    if (ticket === catalogSeq)
+      catalogIds = new Set(catalog.bots.flatMap((bot) => bot.items.map((item) => item.id)))
+    return catalog
+  }
   const focusedChat = async () =>
     data.focus(await orca.host.call('workspace.readContext').catch(() => null), async (workspaceId) => {
       const list = await orca.host.call('agents.list', { workspaceId }).catch(() => null)
@@ -130,7 +142,7 @@ export function workflowHandlers(
     return history
   }
   const loadGraph = async ({ id }: { id: string }, browser = false) => {
-    if (!target.choices.some((c) => c.id === id) && !scopes.has(id)) throw Error('scope')
+    if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id)) throw Error('scope')
     const ticket = ++graphSeq
     const graph = await data.graph(id)
     if (ticket === graphSeq) {
@@ -156,6 +168,8 @@ export function workflowHandlers(
     switch (name) {
       case 'attendance.workflowTarget':
         return target
+      case 'attendance.workflowCatalog':
+        return loadCatalog()
       case 'attendance.workflowGraph':
         return loadGraph(input, true)
       case 'attendance.workflowMessage':
@@ -178,6 +192,7 @@ export function workflowHandlers(
       return null
     }),
     orca.panels.handle('attendance.workflowTarget', () => target),
+    orca.panels.handle('attendance.workflowCatalog', loadCatalog),
     orca.panels.handle('attendance.workflowGraph', (input) => loadGraph(input)),
     orca.panels.handle('attendance.workflowMessage', (input, ctx) =>
       ctx.panel.contributionId === 'workflow-board' ? message(input) : letter()

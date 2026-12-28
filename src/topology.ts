@@ -97,6 +97,12 @@ export function buildBotTopology(
         const matches = items.filter((item) => item.dispatches?.includes(dispatch))
         if (matches.length === 1) parent = visible.indexOf(matches[0])
       }
+    } else if (local && !s.worker && s.sid) {
+      // A new turn in a shared chat need not belong to its pending items.
+      const chatMatches = visible.filter((item) => item.chatId === s.sid)
+      const chatWorking = chatMatches.filter((item) => item.status === 'working')
+      if (chatWorking.length === 1) parent = visible.indexOf(chatWorking[0])
+      else if (!active && chatMatches.length === 1) parent = visible.indexOf(chatMatches[0])
     }
     const group = s.group && s.group !== '?'
     const name = s.worker

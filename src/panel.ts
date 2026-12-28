@@ -1994,7 +1994,7 @@ function topoNode(node: TopoNode, style: string) {
     ? label + (node.activeCount > 1 ? ' ×' + ui.number(node.activeCount) : '')
     : task || status !== 'working'
       ? label
-      : branchTag(node)
+      : t(node.kind === 'worker' ? 'topoWorkerLive' : node.grouped ? 'topoGroupLive' : 'topoChatLive')
   const timer = root ? '' : branchTimer(node)
   const host = task ? 'local' : node.host
   const badge =

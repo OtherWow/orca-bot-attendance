@@ -3042,7 +3042,7 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
   --green: #34d399;
   --amber: #f59e0b;
   --sky: #60a5fa;
-  --link: #747f91;
+  --link: #8a98ae;
   --caption: #aab4c4;
 }
 :root.light #board,
@@ -3325,6 +3325,9 @@ main:has(#filters:not([hidden])) #topoView {
   color: var(--accent);
   font-size: 11px;
 }
+.topo-detail > span:first-of-type {
+  flex-shrink: 0;
+}
 .topo-detail .dot {
   width: 5px;
   height: 5px;
@@ -3339,11 +3342,10 @@ main:has(#filters:not([hidden])) #topoView {
   color: var(--caption);
 }
 .has-topo-focus .topo-node:not(.is-topo-active) {
-  border-color: transparent;
-  background: var(--canvas);
+  opacity: 0.44;
 }
 .has-topo-focus .topo-edge-group:not(.is-topo-active) {
-  opacity: 0.22;
+  opacity: 0.28;
 }
 .topo-node.is-topo-active {
   border-color: color-mix(in srgb, var(--accent) 65%, var(--edge));
