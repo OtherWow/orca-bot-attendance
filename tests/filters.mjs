@@ -527,6 +527,20 @@ try {
   assert.equal(await rows.count(), book.bots.length, 'oversized snapshot must preserve the last good view')
   assert.deepEqual(errors, [])
 
+  // An offline panel can read a pre-upgrade snapshot directly, bypassing the worker.
+  const cached = pack({
+    ...book,
+    history: Array.from({ length: 1800 }, (_, i) => {
+      const end = now - i * 60000
+      return { bot: local.id, sid: 'h' + i, group: '', start: end - 30000, end, until: end, result: 'done' }
+    }),
+    warnings: ['本机轮次记录已截断', '仅保留最近 1,800 条记录']
+  })
+  await page.evaluate((v) => localStorage.setItem('attendance.v1', JSON.stringify(v)), cached)
+  await refreshSnapshot(oversized)
+  assert.equal(await page.innerText('#notice'), '本机轮次记录已截断 · ' + interrupted)
+  await page.evaluate(() => localStorage.removeItem('attendance.v1'))
+
   const end = now - 600_000
   const unusual = {
     ...pending,

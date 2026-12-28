@@ -2955,3 +2955,60 @@ main.timeline-hidden .explain {
     gap: 4px;
   }
 }
+
+#workflowCurrent {
+  display: inline-flex;
+  text-decoration: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--blue);
+}
+#workflowCurrent [data-t="wfCurrentShort"] {
+  display: none;
+}
+@media (max-width: 885px) {
+  #workflowCurrent {
+    padding: 0 6px;
+    gap: 4px;
+  }
+  #workflowCurrent [data-t="wfCurrent"] {
+    display: none;
+  }
+  #workflowCurrent [data-t="wfCurrentShort"] {
+    display: inline;
+  }
+  .actions {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
+#tip:has(.workflow-tip) {pointer-events:auto; max-height:var(--segment-room)}
+.workflow-tip {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:6px;
+  margin: 1px 0 4px;
+  width:100%;
+  min-width:0;
+}
+.workflow-tip strong {
+  flex:1 1 0;
+  width:0;
+  min-width:0;
+  font-weight:500;
+  overflow:hidden;
+  white-space:nowrap;
+  text-overflow:ellipsis;
+  color:var(--text);
+}
+.workflow-tip button {
+  flex:none;
+  text-decoration:none;
+  color:var(--blue);
+  background:var(--lift);
+  border:1px solid var(--edge);
+  border-radius:5px;
+  padding:2px 6px;
+}
+.workflow-tip button:hover { border-color:var(--blue) }

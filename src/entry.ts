@@ -500,11 +500,12 @@ export function orcaPaths() {
 }
 
 const title = 'Bot 工作面板'
-const file = title + '.bot-attendance-orca'
 // Only a real user command may create this empty document. Never place the
 // ledger, installation or user project inside the workspace exposed to Orca.
-export async function boardFile(parent: string) {
-  const dir = path.join(parent, title)
+export async function boardFile(parent: string, workflow = false) {
+  const name = workflow ? 'Bot 工作流' : title
+  const file = name + (workflow ? '.bot-workflow-orca' : '.bot-attendance-orca')
+  const dir = path.join(parent, name)
   await mkdir(dir, { recursive: true, mode: 0o700 })
   const d = await lstat(dir)
   if (!d.isDirectory() || d.isSymbolicLink()) throw new Error('unsafe folder')

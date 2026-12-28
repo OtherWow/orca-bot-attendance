@@ -8,6 +8,7 @@ export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
 export const UNREAD_WINDOW = 7 * 86400_000
+export const WORKFLOW_LABEL_BATCH = 16
 export type Bot = {
   id: string
   botId?: string
@@ -125,6 +126,8 @@ export const empty = (): Book => ({
   at: 0,
   warnings: []
 })
+// Older snapshots stored the retention notice alongside actual diagnostics.
+export const isCurrentWarning = (warning: string) => warning !== '仅保留最近 1,800 条记录'
 export const isFolderColor = (value: unknown): value is string =>
   typeof value === 'string' && /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(value)
 export function botFolderKey(bot: Pick<Bot, 'id' | 'host' | 'botId'>): string {
@@ -283,7 +286,6 @@ export function apply(book: Book, data: Sample, now: number) {
   if (book.pauses) book.pauses = book.pauses.filter((h) => h.until > cutoff).slice(-600)
   book.at = now
   book.warnings = data.warnings.slice()
-  if (book.history.length === 1800) book.warnings.push('仅保留最近 1,800 条记录')
 }
 
 export function counted(s: Span): Interval[] {

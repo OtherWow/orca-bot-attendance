@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Workflow</title>
+    <link rel="stylesheet" href="./workflow.css" />
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg width="26" height="26" viewBox="0 0 26 26" stroke="currentColor" fill="none" stroke-width="1.8">
+          <rect x="2" y="3" width="8" height="7" rx="2" />
+          <rect x="16" y="16" width="8" height="7" rx="2" />
+          <path d="M6 10v6q0 4 4 4h6M10 6h10v6" /></svg
+        ><b id="title"></b>
+      </div>
+      <strong id="subject"></strong>
+      <div id="actions"></div>
+    </header>
+    <nav id="filters"></nav>
+    <main>
+      <section id="viewport" tabindex="0">
+        <div id="world"></div>
+        <div id="tools"></div>
+        <div id="legend"></div>
+        <section id="picker" hidden></section>
+      </section>
+      <aside hidden>
+        <nav id="tabs"></nav>
+        <article id="inspector"></article>
+      </aside>
+    </main>
+    <section id="reader" hidden></section>
+    <div id="toast" role="status" hidden></div>
+    <script type="module" src="./workflow.ts"></script>
+  </body>
+</html>

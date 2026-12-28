@@ -5,6 +5,7 @@ import { deflateRawSync } from 'node:zlib'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { findChrome } from './chrome.mjs'
 import { empty } from '../src/model.ts'
+import { syncLocal } from '../src/native.ts'
 import { dictionaries } from '../src/i18n.ts'
 import { checkSharedLocale } from './shared-locale.mjs'
 
@@ -167,6 +168,44 @@ try {
       () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
     )
   }
+  for (const editor of [false, true]) {
+    const view = await createView({ editor })
+    await view.goto(url)
+    await view.locator('button.member').first().waitFor()
+    assert.equal(await view.evaluate(() => !!window.mock.editorAttached), editor)
+    for (const [locale, dict] of Object.entries(dictionaries)) {
+      await change(locale, 'dark', view)
+      for (const width of [320, 600, 885, 886, 1120, 1280]) {
+        await view.setViewportSize({ width, height: 740 })
+        const id = [editor ? 'attendance-board' : 'bot-attendance', locale, width].join(' ')
+        const result = await view.locator('#workflowCurrent').evaluate((button) => {
+          const rect = button.getBoundingClientRect()
+          const visible = [...button.querySelectorAll('span')].filter((el) => el.getClientRects().length)
+          const elements = [button.querySelector('svg'), ...visible, button, button.parentElement,
+            document.querySelector('header'), document.documentElement]
+          return {
+            text: visible.map((s) => s.innerText),
+            title: button.title,
+            accessible: button.getAttribute('aria-label'),
+            hit: button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)),
+            fits: elements.every((el) => {
+              const r = el.getBoundingClientRect()
+              return r.width > 0 && r.left >= 0 && r.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1
+            })
+          }
+        })
+        assert.deepEqual(result, {
+          text: [width <= 885 ? dict.wfCurrentShort : dict.wfCurrent],
+          title: dict.wfCurrent,
+          accessible: dict.wfCurrent,
+          hit: true,
+          fits: true
+        }, id)
+      }
+    }
+    await view.close()
+  }
+  console.log('PASS workflow action in both views, 3 locales × 6 widths each')
   const check = async (label, selectors) => {
     const bad = await page.evaluate(
       (selectors) =>
@@ -379,6 +418,7 @@ try {
   await side.waitForTimeout(1100)
   assert.equal(await side.textContent('dialog[open] .name'), 'Example B')
   await side.click('#close')
+  await checkRetention(side, (locale) => change(locale, 'dark', side))
   await checkDrawers(side, (locale, theme) => change(locale, theme, side))
   assert.deepEqual(errors, [])
   assert.deepEqual([...overflow], [])
@@ -387,6 +427,68 @@ try {
   )
 } finally {
   await browser.close()
+}
+
+async function loadSnapshot(page, next) {
+  await page.evaluate(
+    (p) => {
+      window.mock.payload = p
+    },
+    deflateRawSync(JSON.stringify(next)).toString('base64')
+  )
+  await page.focus('#refresh')
+  await page.keyboard.press('Enter')
+  await page.locator('#refresh:enabled').waitFor()
+}
+
+async function checkRetention(page, change) {
+  await page.setViewportSize({ width: 1280, height: 720 })
+  const roster = ['Atlas', 'Maple', 'Orchid', 'Sky'].map((name, i) => ({
+    id: String(i),
+    name,
+    workspace: 'folder:' + i,
+    agent: 'codex',
+    home: ''
+  }))
+  const book = empty()
+  book.history = Array.from({ length: 1805 }, (_, i) => {
+    const end = now - i * 20 * 60000
+    return {
+      bot: 'local/' + (i % roster.length),
+      sid: 'h' + i,
+      group: '',
+      start: end - 15 * 60000,
+      end,
+      until: end,
+      result: 'done'
+    }
+  })
+  const layout = () =>
+    page.evaluate(() => {
+      const rect = (s) => document.querySelector(s).getBoundingClientRect()
+      return {
+        height: rect('#notice').height,
+        space: rect('#overviewBoard').top - rect('header').bottom,
+        gap: parseFloat(getComputedStyle(document.querySelector('main')).rowGap)
+      }
+    })
+  for (const [locale, dict] of Object.entries(dictionaries)) {
+    await change(locale === 'zh-Hans' ? 'zh-CN' : locale)
+    assert.equal(await page.getAttribute('html', 'lang'), locale)
+    for (const warned of [true, false]) {
+      syncLocal(book, { roster, members: warned ? null : [], turns: [], page: null }, now)
+      assert.equal(book.history.length, 1800)
+      await loadSnapshot(page, book)
+      const { height, space, gap } = await layout()
+      assert.equal(await page.textContent('#notice'), warned ? dict.warnMembers : '')
+      assert.equal(await page.isVisible('#notice'), warned)
+      assert.ok(warned ? height > 0 : height === 0)
+      assert.equal(space, warned ? height + 2 * gap : gap)
+      if (locale === 'zh-Hans')
+        await page.screenshot({ path: pathFor('zh-CN', 'dark', 1280, warned ? '1800-warning' : '1800') })
+      console.log('PASS', locale, '1800 records, notice height', height, 'header to overview', space)
+    }
+  }
 }
 
 async function checkDrawers(page, change) {
@@ -419,15 +521,7 @@ async function checkDrawers(page, change) {
       bots: [{ ...data.bots[0], name: longName }],
       ...overrides
     }
-    await page.evaluate(
-      (p) => {
-        window.mock.payload = p
-      },
-      deflateRawSync(JSON.stringify(next)).toString('base64')
-    )
-    await page.focus('#refresh')
-    await page.keyboard.press('Enter')
-    await page.locator('#refresh:enabled').waitFor()
+    await loadSnapshot(page, next)
     return next
   }
   const dialog = page.locator('dialog[open]')

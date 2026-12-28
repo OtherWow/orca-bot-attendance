@@ -51,6 +51,13 @@
         ],
         "entry": "src/panel.html",
         "frame": "isolated"
+      },
+      {
+        "id": "workflow-board",
+        "title": "Bot 工作流",
+        "extensions": [".bot-workflow-orca"],
+        "entry": "src/workflow.html",
+        "frame": "isolated"
       }
     ],
     "commands": [
@@ -58,10 +65,18 @@
         "id": "openBoard",
         "title": "打开 Bot 工作面板独立工作区",
         "when": "global"
+      },
+      {
+        "id": "openWorkflowBoard",
+        "title": "查看当前聊天工作流",
+        "when": "global"
       }
     ]
   },
   "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
     {
       "kind": "agent:read"
     },

@@ -1,0 +1,677 @@
+import assert from 'node:assert/strict'
+import { mkdir, readFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { stripTypeScriptTypes } from 'node:module'
+import { deflateRawSync } from 'node:zlib'
+import { findChrome } from './chrome.mjs'
+import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
+import { empty } from '../src/model.ts'
+import { workflowHandlers } from '../src/workflow-worker.ts'
+import { associate } from '../src/workflow-model.ts'
+import { focusedChat } from '../src/workflow-data.ts'
+import { letter } from '../src/workflow-evidence.ts'
+
+const dir = process.env.WORKFLOW_SHOTS || '.dev/shots-workflow'
+await mkdir(dir, { recursive: true })
+const browser = await chromium.launch({
+  executablePath: findChrome(),
+  headless: true,
+  args: ['--disable-background-networking', '--disable-component-update']
+})
+const now = Date.parse('2026-12-27T19:22:00+08:00'),
+  start = now - 65 * 60000,
+  end = now - 25 * 60000
+const bot = 'local/studio'
+const book = {
+  ...empty(),
+  at: now,
+  bots: [{ id: bot, host: 'local', name: '剪辑组', workspace: 'w', agent: 'codex', ok: true }],
+  groups: [{ id: 'team', host: 'local', name: '视频制作', complete: true, members: [bot] }],
+  history: [{ bot, sid: 'studio', group: 'team', start, end, until: end, result: 'success' }]
+}
+const snapshot = deflateRawSync(JSON.stringify(book)).toString('base64')
+const evidence = [
+  {
+    source: 'machine',
+    script: 'check_audio.py',
+    revision: 'v2.3',
+    args: '--input •••',
+    exit: 1,
+    rules: [
+      { name: '响度上限', result: 'failed' },
+      { name: '采样率', result: 'passed' }
+    ],
+    result: 'failed',
+    ref: 'receipt #1 · 1'
+  },
+  { source: 'reported', ref: 'item_events #5', result: 'unknown', rules: [], note: '已提交复核，等待回复。' },
+  { source: 'machine', ref: 'receipt #2 · 1', result: 'notRun', rules: [], script: 'export.py' }
+]
+const make = (number, owner, sid, title, status) => ({
+  number,
+  id: 'u' + number,
+  uid: 'u' + number,
+  owner,
+  bot,
+  sid,
+  title,
+  status,
+  start,
+  end,
+  version: 2,
+  request: '校对旁白时间码，修订片尾转场。保留原始素材。',
+  input: '分镜脚本、音频与字幕',
+  output: '交付成片与校验记录',
+  source: 'items · u' + number,
+  evidence
+})
+const prior = {
+  ...make(9002, '剪辑组', 'studio', '初版 · 字幕与转场', 'done'),
+  start: start - 7200000,
+  end: start - 3600000,
+  version: 1
+}
+const edit = make(9003, '剪辑组', 'studio', '返修 · 第二轮字幕与转场', 'working')
+const root = make(9001, '制片组', 'producer', '短片制作 · 旁白与分镜', 'done')
+const audio = { ...make(9004, '声音组', 'sound', '补录旁白 · 等待音轨', 'waiting'), end: 0 }
+const check = make(9005, '审片组', 'review', '字幕校验与节奏复核', 'needs_you')
+const nodes = [root, edit, audio, check]
+const msg = (id, from, to, subject, type = 'handoff', reply = '') => ({
+  id,
+  from: from.id,
+  to: to.id,
+  subject,
+  type,
+  reply,
+  root: 'chain',
+  at: start + 60000 * Number(id.slice(-1)),
+  run: 'local',
+  task: 'review',
+  dispatch: 'batch-2'
+})
+const messages = [
+  msg('msg_1', root, edit, '第一轮 · 校对字幕与转场'),
+  msg('msg_2', root, edit, '第二轮 · 修订时间码与片尾'),
+  msg('msg_3', edit, audio, '请补录旁白', 'question'),
+  msg('msg_4', edit, check, '复核字幕节奏'),
+  msg('msg_5', audio, edit, '回复 · 等待录音', 'status', 'msg_3')
+]
+const edges = messages.map((m) => ({
+  from: m.from,
+  to: m.to,
+  id: m.id,
+  mail: m.id,
+  kind: m.reply ? 'reply' : m.id === 'msg_2' ? 'rework' : 'handoff'
+}))
+const body =
+  '请保留原始素材，独立导出一份预览。\n\n第一段旁白提前 2 帧。\n片尾转场改为 12 帧，保留环境声。\n\n```text\n<safe> <script>window.injected=true</script>\n```\nAuthorization: Bearer fake-secret\n\n' +
+  '旁白与字幕逐句对齐。\n'.repeat(54)
+const records = {
+  msg_1: { body: '请保留原始素材，独立导出一份预览。\n\n第一段旁白提前 1 帧。\n片尾转场保留 6 帧。' },
+  msg_2: { body, payload: '{"attachments":["brief.txt"]}' },
+  msg_3: { body: 'summary', payload: '{"summaryOnly":true}' },
+  msg_4: { body: 'part', payload: '{"truncated":true}' }
+}
+
+const liveSession = { bot, sid: 'studio', group: 'team', state: 'working', at: start, since: start, seen: now }
+
+async function pushTimeline(page, timeline, { delayLabels = false } = {}) {
+  const payload = deflateRawSync(JSON.stringify({ ...book, ...timeline })).toString('base64')
+  await page.evaluate(({ payload, delayLabels }) => {
+    window.opens = []
+    window.batches = []
+    window.lookups = []
+    window.orca.plugin.request = async (name, input) => {
+      if (name === 'attendance.snapshot') return payload
+      if (name === 'attendance.workflowOpen') {
+        window.opens.push(input)
+        return true
+      }
+      const result = await window.request(name, input)
+      if (name !== 'attendance.workflowLabels') return result
+      window.batches.push(input.length)
+      if (!delayLabels) return result
+      // Hold actual worker matches until the test releases them, including out-of-order replies.
+      return new Promise((resolve) => window.lookups.push(() => resolve(result)))
+    }
+    window.events['attendance.update']()
+  }, { payload, delayLabels })
+}
+
+async function checkKeyboardTip(page) {
+  const edge = now - 3 * 3600000 + 500
+  const old = { ...book.history[0], sid: 'edge', start: edge - 60000, end: edge, until: edge }
+  await pushTimeline(page, { history: [old], sessions: [liveSession] })
+  await page.locator('.target.working').waitFor()
+  await page.click('[data-range="3"]')
+  await page.mouse.move(0, 0)
+  const finished = page.locator('.target.finished')
+  const current = page.locator('.target.working')
+  await finished.focus()
+  await page.keyboard.press('Tab')
+  assert.ok(await current.evaluate((el) => el === document.activeElement))
+  await page.locator('#tip:not(.pinned) .workflow-tip strong').filter({ hasText: '9003' }).waitFor()
+  const remember = () => current.evaluate((el) => {
+    window.oldTarget = el
+  })
+  const checkReplacement = async () => {
+    assert.ok(
+      await current.evaluate((el) =>
+        el !== window.oldTarget && el.dataset.key === window.oldTarget.dataset.key && el === document.activeElement
+      ),
+      'the redrawn live bar must regain focus'
+    )
+    assert.ok(await page.isVisible('#tip:not(.pinned)'), 'the unpinned tip must survive focus restoration')
+    assert.match(await page.innerText('.workflow-tip strong'), /#9003/)
+  }
+  await remember()
+  await page.clock.setFixedTime(new Date(now + 1000))
+  await finished.waitFor({ state: 'detached' })
+  await checkReplacement()
+  await remember()
+  const history = [{ ...old, start: prior.start + 600000, end: prior.end, until: prior.end }]
+  await pushTimeline(page, { history, sessions: [liveSession] })
+  await finished.waitFor()
+  await checkReplacement()
+  const size = page.viewportSize()
+  await remember()
+  await page.setViewportSize({ width: 320, height: 650 })
+  await page.waitForFunction(() => !window.oldTarget.isConnected)
+  await checkReplacement()
+  await page.keyboard.press('Alt+ArrowDown')
+  assert.ok(await page.isVisible('#tip.pinned [data-workflow]:focus'))
+
+  await page.keyboard.down('Enter')
+  await page.clock.setFixedTime(new Date(now + 2000))
+  await page.waitForFunction(() => document.querySelector('.tip-len').innerText === '01:05:02')
+  await page.keyboard.down('Enter')
+  await page.keyboard.down('Enter')
+  await page.keyboard.up('Enter')
+  assert.equal(await page.evaluate(() => window.opens.length), 1, 'held Enter opens the workflow once')
+  await page.keyboard.press('Enter')
+  assert.equal(await page.evaluate(() => window.opens.length), 2, 'a new Enter press still works')
+  await page.keyboard.press('Escape')
+  await page.setViewportSize(size)
+  console.log('PASS unpinned keyboard tip across rolling expiry, pushed history and resize, Alt+Down, held Enter')
+}
+
+async function checkResizedTip(page, zoom) {
+  const size = page.viewportSize()
+  const until = start - 2 * 60000
+  const history = [{ ...book.history[0], sid: 'earlier', start: until - 600000, end: until, until }]
+  await pushTimeline(page, { history, sessions: [liveSession] })
+  await page.locator('.target.working').waitFor()
+  await page.click('[data-range="3"]')
+  if (zoom === 2) await page.click('#zoom')
+  const current = page.locator('.target.working')
+  const box = await current.boundingBox()
+  if (zoom === 1) await page.mouse.move(420, box.y + box.height / 2)
+  else await page.mouse.move(0, 0)
+  await page.locator('.target.finished').focus()
+  await page.keyboard.press('Tab')
+  await page.locator('#tip:not(.pinned) .workflow-tip strong').filter({ hasText: '9003' }).waitFor()
+  assert.equal(await page.locator('[data-workflow]').count(), 1)
+  const left = await page.evaluate(() => {
+    window.leaves = 0
+    document.querySelector('#chart').addEventListener('pointerleave', () => window.leaves++)
+    return document.querySelector('#viewport').scrollLeft
+  })
+  await page.setViewportSize({ width: 320, height: 650 })
+  await page.waitForFunction(() => document.querySelector('#viewport').clientWidth < 320)
+  // Include the asynchronous scroll event and the 220 ms pointerleave grace period.
+  await page.waitForTimeout(450)
+  if (zoom === 1) assert.ok(await page.evaluate(() => window.leaves > 0), 'stationary pointer left the chart')
+  else assert.ok(await page.locator('#viewport').evaluate((el) => el.scrollLeft) < left, 'automatic pan')
+  assert.ok(await current.evaluate((el) => document.activeElement === el))
+  assert.ok(await page.isVisible('#tip:not(.pinned)'), 'keyboard tip still open at ' + zoom + 'x')
+  if (zoom === 1) {
+    const buttons = page.locator('[data-workflow]')
+    assert.equal(await buttons.count(), 2)
+    assert.match(await buttons.first().getAttribute('data-workflow'), /\|earlier\|/)
+  }
+  await page.keyboard.press('Alt+ArrowDown')
+  assert.equal(
+    await page.locator('[data-workflow]:focus').getAttribute('data-workflow'),
+    await current.getAttribute('data-key')
+  )
+  await page.keyboard.press('Enter')
+  assert.deepEqual(await page.evaluate(() => window.opens.map((o) => o.sid)), ['studio'])
+  if (zoom === 2) {
+    await page.mouse.move(120, (await current.boundingBox()).y)
+    await page.mouse.wheel(40, 0)
+    await page.locator('#tip').waitFor({ state: 'hidden' })
+  } else await page.keyboard.press('Escape')
+  await page.setViewportSize(size)
+  console.log('PASS keyboard workflow target after delayed resize events at', zoom + 'x')
+}
+
+async function checkTruncatedKeyboardTip(page) {
+  const size = page.viewportSize()
+  const history = Array.from({ length: 7 }, (_, i) => {
+    const from = start - (7 - i) * 12 * 60000
+    const until = from + 10 * 60000
+    return { ...book.history[0], sid: 'old-' + i, start: from, end: until, until }
+  })
+  await pushTimeline(page, { history, sessions: [liveSession] })
+  const current = page.locator('.target.working')
+  await current.waitFor()
+  await page.click('[data-range="3"]')
+  await page.mouse.move(0, 0)
+  await page.locator('.target[data-key*="|old-6|"]').focus()
+  await page.keyboard.press('Tab')
+  assert.ok(await current.evaluate((el) => document.activeElement === el))
+  await page.setViewportSize({ width: 320, height: 650 })
+  const actions = page.locator('#tip [data-workflow]')
+  await actions.nth(5).waitFor()
+  await page.locator('.target[data-key*="|old-0|"]').hover()
+  assert.ok(await page.isVisible('.target.picked[data-key*="|old-0|"]'))
+  assert.equal(await actions.count(), 6)
+  assert.ok(await current.evaluate((el) => document.activeElement === el))
+  await page.keyboard.press('Alt+ArrowDown')
+  const focused = await page.locator('#tip.pinned [data-workflow]:focus').getAttribute('data-workflow')
+  await page.keyboard.press('Enter')
+  assert.deepEqual(await page.evaluate(() => window.opens), [{ sid: 'studio', turn: '', start, end: now }])
+  assert.equal(focused, await current.getAttribute('data-key'))
+  assert.equal(await actions.count(), 6)
+  await page.keyboard.press('Escape')
+  await page.setViewportSize(size)
+  console.log('PASS keyboard opens the focused eighth segment after hovering the first in a six-row tip')
+}
+
+async function checkConcurrentTip(page) {
+  const history = Array.from({ length: 17 }, (_, i) => ({
+    ...book.history[0],
+    start: start + i * 1000,
+    sid: i === 16 ? 'sound' : 'studio'
+  }))
+  await pushTimeline(page, { history }, { delayLabels: true })
+  await page.locator('.target.finished').nth(16).waitFor()
+  const box = await page.locator('.target.finished').last().boundingBox()
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
+  const labels = page.locator('.workflow-tip strong')
+  await page.waitForFunction(() => window.lookups.length === 1)
+  await page.evaluate(() => window.lookups[0]())
+  await page.waitForFunction(() => window.lookups.length === 2)
+  assert.equal(await labels.count(), 17)
+  assert.equal(await labels.filter({ hasText: '9003' }).count(), 16, 'first batch visible before second resolves')
+  assert.equal(await labels.last().innerText(), '…')
+  await page.evaluate(() => window.lookups[1]())
+  await labels.filter({ hasText: '9004' }).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.batches), [16, 1])
+  assert.equal(await labels.filter({ hasText: '9003' }).count(), 16)
+  assert.match(await page.locator('.workflow-tip:has([data-workflow*="|sound|"]) strong').innerText(), /#9004/)
+  console.log('PASS 17 concurrent workflow titles in two ordered batches')
+}
+
+async function checkLiveTip(page) {
+  const live = {
+    history: [
+      { ...book.history[0], start: prior.start, end: prior.end, until: prior.end },
+      {
+        ...book.history[0],
+        sid: 'unlinked',
+        start: prior.start - 7200000,
+        end: prior.start - 5400000,
+        until: prior.start - 5400000
+      }
+    ],
+    sessions: [liveSession]
+  }
+  await pushTimeline(page, live, { delayLabels: true })
+  const label = page.locator('.workflow-tip strong')
+  const older = page.locator('.target.finished[data-key*="|studio|"]')
+  const current = page.locator('.target.working')
+  const waitLookup = (n) => page.waitForFunction((n) => window.lookups.length >= n, n)
+  const release = (i) => page.evaluate((i) => window.lookups[i](), i)
+  await current.waitFor()
+  await older.hover()
+  await waitLookup(1)
+  assert.equal(await label.innerText(), '…')
+  await current.click()
+  await waitLookup(2)
+  await release(1)
+  const resolved = '时间推断 · #9003 ' + edit.title
+  assert.equal(await label.innerText(), resolved)
+  await release(0)
+  assert.equal(await label.innerText(), resolved)
+
+  await page.locator('[data-workflow]').focus()
+  await page.evaluate(() => {
+    const button = document.activeElement
+    const title = button.previousElementSibling
+    window.changes = []
+    new MutationObserver(() => window.changes.push(title.textContent)).observe(title, {
+      subtree: true,
+      childList: true,
+      characterData: true
+    })
+    window.sameTip = () =>
+      button === document.activeElement &&
+      button === document.querySelector('[data-workflow]') &&
+      title === button.previousElementSibling
+  })
+  await page.keyboard.down('Space')
+  for (let second = 1; second <= 3; second++) {
+    await page.clock.setFixedTime(new Date(now + second * 1000))
+    if (second === 2) await page.evaluate(() => window.events['attendance.update']())
+    await page.waitForFunction((s) => document.querySelector('.tip-len').innerText === '01:05:0' + s, second)
+    assert.equal(await page.evaluate(() => window.sameTip()), true)
+    assert.equal(await label.innerText(), resolved)
+  }
+  assert.deepEqual(await page.evaluate(() => window.changes), [])
+  await page.keyboard.up('Space')
+  assert.deepEqual(await page.evaluate(() => window.opens), [{ sid: 'studio', turn: '', start, end: now + 3000 }])
+  await page.keyboard.press('Escape')
+  await page.locator('.target[data-key*="|unlinked|"]').hover()
+  await waitLookup(3)
+  assert.equal(await label.innerText(), '…')
+  await release(2)
+  assert.equal(await label.innerText(), '未关联任务')
+  await older.hover()
+  await waitLookup(4)
+  assert.equal(await label.innerText(), '…')
+  await release(3)
+  assert.match(await label.innerText(), /#9002/)
+  await current.hover()
+  assert.equal(await label.innerText(), resolved)
+  const size = page.viewportSize()
+  await current.click()
+  await page.mouse.move(0, 0)
+  await page.keyboard.press('Escape')
+  await page.setViewportSize({ width: 320, height: 650 })
+  await page.waitForFunction(() => document.querySelector('#viewport').clientWidth < 320)
+  assert.ok(await page.isHidden('#tip'), 'restoring focus on resize must not reopen a dismissed tip')
+  await page.setViewportSize(size)
+  console.log('PASS live workflow title, 3 ticks, push, held Space, fresh interval, late replies and unmatched period')
+}
+
+try {
+  for (const theme of ['dark', 'light']) {
+    const ctx = await browser.newContext({
+      viewport: { width: 1480, height: 920 },
+      permissions: ['clipboard-read', 'clipboard-write']
+    })
+    const panel = await ctx.newPage(),
+      canvas = await ctx.newPage()
+    const errors = [],
+      reads = [],
+      jumps = [],
+      store = new Map(),
+      handlers = new Map(),
+      tabs = new Set()
+    const hook = { dispose() {} }
+    let active = 'studio',
+      ready = false
+    const workerArgs = [
+      {
+        storage: {
+          get: (key) => structuredClone(store.get(key) || null),
+          set: (key, v) => store.set(key, structuredClone(v))
+        },
+        commands: { register: () => hook },
+        host: { call: async () => ({ workspaceId: 'w' }) },
+        panels: {
+          handle(name, fn) {
+            handlers.set(name, fn)
+            return hook
+          },
+          post(name, v) {
+            if (ready) void canvas.evaluate(([name, v]) => window.events[name]?.(v), [name, v])
+          }
+        }
+      },
+      {
+        focus: (ctx) =>
+          focusedChat(
+            {
+              activeWorktreeId: 'w',
+              activeTabIdByWorktree: { w: active },
+              unifiedTabs: { w: ['studio', 'sound'].map((id) => ({ id, entityId: id })) }
+            },
+            ctx,
+            [{ id: 'test', host: 'local', workspace: 'w' }],
+            async () => []
+          ),
+        match: async (targets) => targets.map((t) => associate([edit, prior, audio], t)),
+        graph: async (id) => ({
+          selected: id,
+          line: root.id,
+          nodes,
+          edges,
+          messages,
+          gaps: [],
+          receiptDir: 'bot-attendance-receipts'
+        }),
+        message: async (id) => {
+          reads.push(id)
+          return letter(records[id] ? { ...records[id], delivered: 'yes' } : undefined)
+        }
+      },
+      async () => {
+        tabs.add('workflow')
+        return true
+      }
+    ]
+    let stop = workflowHandlers(...workerArgs)
+    for (const page of [panel, canvas]) {
+      page.setDefaultTimeout(4500)
+      page.on('pageerror', (e) => errors.push(e.message))
+      await page.route('**/*', async (route) => {
+        const file = new URL(route.request().url()).pathname.slice(1)
+        if (!/^[a-z0-9-]+\.(ts|css|html)$/.test(file)) return route.abort()
+        const source = await readFile('src/' + file, 'utf8')
+        return route.fulfill({
+          contentType: file.endsWith('ts')
+            ? 'text/javascript'
+            : file.endsWith('css')
+              ? 'text/css'
+              : 'text/html',
+          body: file.endsWith('ts') ? stripTypeScriptTypes(source) : source
+        })
+      })
+      await page.exposeFunction('request', async (name, input) => {
+        if (name === 'attendance.snapshot') return snapshot
+        if (name === 'attendance.jump') {
+          jumps.push(input)
+          return { ok: true }
+        }
+        return handlers.get(name)(input, { panel: { contributionId: 'workflow-board' } })
+      })
+      await page.addInitScript((theme) => {
+        window.events = {}
+        window.orca = {
+          locale: 'zh-Hans',
+          plugin: {
+            on: (name, fn) => (window.events[name] = fn),
+            request: (...args) => window.request(...args)
+          },
+          storage: { get: async () => null, set: async () => {} }
+        }
+        document.addEventListener('DOMContentLoaded', () =>
+          document.documentElement.classList.toggle('light', theme === 'light')
+        )
+      }, theme)
+    }
+    const shot = (page, key) => page.screenshot({ path: join(dir, theme + '-' + key + '.png') })
+    const click = (action) =>
+      canvas
+        .locator('[data-action="' + action + '"]')
+        .first()
+        .click()
+    const text = (selector) => canvas.locator(selector).innerText()
+    const draftActive = () => canvas.locator('#actions [data-action=draft]').getAttribute('aria-pressed')
+    await panel.clock.setFixedTime(new Date(now))
+    await panel.goto('https://test.local/panel.html')
+    if (theme === 'dark') {
+      await panel.locator('.target').first().waitFor()
+      await checkTruncatedKeyboardTip(panel)
+      await panel.reload()
+      for (const zoom of [2, 1]) {
+        await panel.locator('.target').first().waitFor()
+        await checkResizedTip(panel, zoom)
+        await panel.reload()
+      }
+      await panel.locator('.target').first().waitFor()
+      await checkKeyboardTip(panel)
+      await checkConcurrentTip(panel)
+      await panel.clock.setFixedTime(new Date(now))
+      await panel.reload()
+      await panel.locator('.target').first().waitFor()
+      await checkLiveTip(panel)
+      await panel.clock.setFixedTime(new Date(now))
+      await panel.reload()
+    }
+    await panel.locator('.target').first().click()
+    await panel.locator('.workflow-tip strong').filter({ hasText: '9003' }).waitFor()
+    assert.match(await panel.innerText('#tip'), /时间推断/)
+    for (const selector of ['#workflowCurrent', '[data-workflow]'])
+      assert.equal(
+        await panel
+          .locator(selector)
+          .first()
+          .evaluate((el) => getComputedStyle(el).textDecorationLine),
+        'none'
+      )
+    await shot(panel, 'timeline')
+    await panel.click('[data-workflow]')
+    await canvas.goto('https://test.local/workflow.html')
+    await canvas.waitForSelector('.node.selected')
+    ready = true
+    assert.match(await text('#subject'), /9003/)
+    await panel.click('#workflowCurrent')
+    await canvas.waitForSelector('#picker button')
+    assert.equal(await canvas.locator('#picker button').count(), 2)
+    assert.equal(await canvas.isVisible('#tools'), false)
+    const spare = await canvas
+      .locator('#picker')
+      .evaluate(
+        (el) => el.getBoundingClientRect().bottom - el.lastElementChild.getBoundingClientRect().bottom
+      )
+    assert.ok(spare > 0 && spare < 32)
+    await shot(canvas, 'picker')
+    await canvas.setViewportSize({ width: 600, height: 250 })
+    assert.ok(await canvas.locator('#picker').evaluate((el) => el.scrollHeight > el.clientHeight))
+    await canvas.setViewportSize({ width: 1480, height: 920 })
+    // The editor remains mounted while the new worker opens its first target.
+    stop()
+    stop = workflowHandlers(...workerArgs)
+    active = 'sound'
+    await panel.click('#workflowCurrent')
+    await canvas.locator('#subject').filter({ hasText: '9004' }).waitFor()
+    active = 'studio'
+    await panel.click('#workflowCurrent')
+    await click('choose:0')
+    await canvas.waitForSelector('.node.selected')
+    assert.equal(tabs.size, 1)
+    assert.equal(reads.length, 0)
+    assert.equal(await text('#tools [data-action=locate]'), '定位所选')
+    assert.equal(await draftActive(), 'false')
+    await shot(canvas, 'canvas')
+    const transform = () => canvas.locator('#world').evaluate((el) => el.style.transform)
+    const before = await transform()
+    await canvas.mouse.move(100, 230)
+    await canvas.mouse.down()
+    await canvas.mouse.move(144, 261)
+    await canvas.mouse.up()
+    assert.notEqual(await transform(), before)
+    await click('plus')
+    const z = await text('#zoom')
+    await canvas.mouse.move(300, 220)
+    await canvas.mouse.wheel(0, 160)
+    await canvas.waitForFunction((z) => document.querySelector('#zoom').textContent !== z, z)
+    await click('fit')
+    assert.equal(await transform(), before)
+    await click('expand:u9003')
+    assert.match(await text('.node.selected'), /收起/)
+    await click('expand:u9003')
+    for (const id of ['task', 'line', 'session', 'run']) {
+      await canvas.selectOption('#' + id, { index: 1 })
+      await canvas.selectOption('#' + id, '')
+    }
+    await click('node:u9003')
+    await click('jump:u9003')
+    assert.equal(jumps[0].chatId, 'studio')
+    await click('code')
+    assert.equal(await draftActive(), 'false')
+    for (const label of ['机器记录', 'Bot 自报', '未知', '未执行', '失败'])
+      assert.match(await text('#inspector'), new RegExp(label))
+    await shot(canvas, 'code')
+    await click('draft')
+    assert.equal(await draftActive(), 'true')
+    await canvas.fill('#name', '审美风格')
+    assert.equal(await canvas.locator('#mode option[value=block]').isDisabled(), true)
+    await canvas.click('#new button')
+    assert.equal(await canvas.locator('[data-mode="2"] option[value=block]').isDisabled(), true)
+    await click('remove:2')
+    await click('undo')
+    await canvas.selectOption('[data-mode="0"]', 'block')
+    await click('save')
+    await canvas.waitForSelector('[data-action="restore:1"]')
+    await canvas.fill('#name', '音频格式')
+    await canvas.click('#new button')
+    await click('save')
+    await canvas.waitForSelector('[data-action="restore:2"]')
+    await click('restore:1')
+    assert.equal(await canvas.locator('[data-mode]').count(), 3)
+    await click('simulate')
+    assert.match(await text('#comparison'), /阻断/)
+    assert.match(await text('#comparison'), /未知/)
+    await shot(canvas, 'draft')
+    await canvas.selectOption('#scope', 'line')
+    await canvas.waitForSelector('#name')
+    await click('save')
+    await canvas.waitForFunction(() => document.querySelectorAll('[data-action^="restore:"]').length === 1)
+    assert.equal(store.size, 2)
+    await canvas.locator('[data-round]').selectOption('msg_2')
+    await canvas.waitForSelector('.edge [data-action="prompt:msg_2"]')
+    await canvas.locator('[data-round]').selectOption('msg_1')
+    await click('edge:msg_1')
+    assert.equal(await draftActive(), 'false')
+    await canvas.locator('.edge [data-action="prompt:msg_1"]').click()
+    await canvas.waitForSelector('#body')
+    await click('next')
+    await canvas.locator('#body').filter({ hasText: '[REDACTED]' }).waitFor()
+    assert.equal(await text('#body'), body.replace('Bearer fake-secret', '[REDACTED]'))
+    assert.equal(await canvas.evaluate(() => window.injected), undefined)
+    await click('wide')
+    await canvas.fill('#search', '旁白')
+    assert.match(await text('#count'), /1 \/ 55/)
+    await click('down')
+    assert.match(await text('#count'), /2 \/ 55/)
+    await click('copy')
+    assert.equal(
+      (await canvas.evaluate(() => navigator.clipboard.readText())).replaceAll('\r\n', '\n'),
+      await text('#body')
+    )
+    await click('source')
+    assert.match(await text('#source'), /messages.id/)
+    await click('compare')
+    await canvas.waitForSelector('.diff')
+    await canvas.locator('#toast').waitFor({ state: 'hidden' })
+    await canvas.locator('#reader article').evaluate((el) => (el.scrollTop = 0))
+    await shot(canvas, 'reader')
+    await click('previous')
+    await canvas.locator('#body').filter({ hasText: '6 帧' }).waitFor()
+    await click('close')
+    for (const [id, label] of [
+      ['msg_3', '仅摘要'],
+      ['msg_4', '残缺'],
+      ['msg_5', '来源不可用']
+    ]) {
+      await canvas
+        .locator('#inspector [data-action="prompt:' + id + '"]')
+        .first()
+        .click()
+      await canvas.waitForSelector('#reader nav')
+      assert.match(await text('#reader'), new RegExp(label))
+      await click('close')
+    }
+    assert.equal(JSON.stringify([...store]).includes('旁白与字幕'), false)
+    assert.deepEqual(errors, [])
+    stop()
+    await ctx.close()
+    console.log('PASS workflow', theme)
+  }
+} finally {
+  await browser.close()
+}

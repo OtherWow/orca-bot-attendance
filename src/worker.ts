@@ -2,11 +2,12 @@ import { createI18n, english, newerLocale, resolveLocale, type LocaleReport } fr
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
+import { workflowHandlers } from './workflow-worker.ts'
 import { updater, type UpdateState } from './update.ts'
 import type { JsonValue } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { apply, empty, hostName, observe, statusBarSummary, GAP, type Book } from './model.ts'
+import { apply, empty, hostName, isCurrentWarning, observe, statusBarSummary, GAP, type Book } from './model.ts'
 import {
   discoverLocal,
   dispatchFile,
@@ -84,6 +85,7 @@ export function restore(value: unknown): Book {
   )
   if (b.v !== 1 || ![b.bots, b.groups, b.history, b.sessions, b.warnings].every(Array.isArray))
     throw new Error('format')
+  b.warnings = b.warnings.filter(isCurrentWarning)
   delete b.liveOnly
   delete b.unreadHistory
   if (b.folders !== undefined && !Array.isArray(b.folders)) delete b.folders
@@ -1128,7 +1130,8 @@ export function start(
 }
 let close: (() => Promise<void>) | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  close = start(
+  const disposeWorkflow = workflowHandlers(orca)
+  const disposeDashboard = start(
     orca,
     localReader(),
     Date.now,
@@ -1141,6 +1144,10 @@ export default function activate(orca: OrcaWorkerApi) {
     botDirectory,
     reopenLocalBotChat
   )
+  close = async () => {
+    disposeWorkflow()
+    await disposeDashboard()
+  }
 }
 export async function deactivate() {
   await close?.()

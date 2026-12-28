@@ -236,7 +236,6 @@ function finish(b: Book, now: number) {
   b.sessions = b.sessions.filter((s) => s.seen >= now - RETENTION)
   b.at = Math.max(b.at, now)
   b.warnings = [...new Set([...(b.localWarnings ?? []), ...(b.remoteWarnings ?? [])])]
-  if (b.history.length === 1800) b.warnings.push('仅保留最近 1,800 条记录')
 }
 
 function retainProfiles(previous: Bot[], next: Bot[]) {

@@ -9,6 +9,7 @@ import {
   folderMemberIds,
   hostName,
   ignoredActiveNeeds,
+  isCurrentWarning,
   isFolderColor,
   isNeedActive,
   LOCAL_TTL,
@@ -19,6 +20,7 @@ import {
   scopedUnreadReplies,
   total,
   UNREAD_WINDOW,
+  WORKFLOW_LABEL_BATCH,
   type Book,
   type Bot,
   type BotFolder,
@@ -43,6 +45,7 @@ import {
   rolling,
   timeAt,
   probeTime,
+  workflowTipLabels,
   type NeedSegment,
   type Period,
   type RecordPart
@@ -1341,6 +1344,7 @@ let choices: string[] = []
 let hotMember: HTMLButtonElement | undefined
 let hot = '',
   pinned = false
+let restoringSegment: HTMLButtonElement | undefined
 let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' | 'member-card' = ''
 let activeNeedSegKey = ''
 let tipCloseTimer = 0
@@ -1350,12 +1354,16 @@ function cancelDismiss() {
     tipCloseTimer = 0
   }
 }
+function focusedSegmentTip() {
+  const focus = document.activeElement
+  return !!hot && (tip.contains(focus) || (focus instanceof HTMLButtonElement && focus.dataset.key === hot))
+}
 function scheduleDismiss() {
   cancelDismiss()
-  if (pinned || resizingPopover || !interactiveMode) return
+  if (pinned || resizingPopover || focusedSegmentTip() || (!interactiveMode && !hot)) return
   tipCloseTimer = window.setTimeout(() => {
     tipCloseTimer = 0
-    if (!pinned && !resizingPopover) dismiss()
+    if (!pinned && !resizingPopover && !focusedSegmentTip()) dismiss()
   }, 220)
 }
 tipResize.addEventListener('pointerdown', (e) => {
@@ -1432,7 +1440,7 @@ tipResize.addEventListener('dblclick', (e) => {
     tip.style.top = Math.max(6, Math.min(innerHeight - tip.offsetHeight - 6, rect.top)) + 'px'
   }
 })
-type PieceInfo = { part: RecordPart; start: number; end: number }
+type PieceInfo = { key: string; part: RecordPart; start: number; end: number }
 type TargetInfo = { name: string; host: string; piece: PieceInfo; cluster?: PieceInfo[] }
 let byKey = new Map<string, TargetInfo>()
 let overGap = false
@@ -1517,6 +1525,7 @@ function enterCard(trigger: HTMLButtonElement) {
   $('tipText').focus({ preventScroll: true })
 }
 function dismiss() {
+  cancelWorkflowLabels()
   const trigger = cardTrigger
   stopPopoverResize?.(false)
   cancelDismiss()
@@ -1573,6 +1582,7 @@ function placePopover(rect: DOMRect, keepLeft = false) {
   tip.style.top = top + 'px'
 }
 function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
+  cancelWorkflowLabels()
   $('tipText').setAttribute('role', 'group')
   $('tipText').setAttribute('aria-label', t(interactiveMode === 'unread-pill' ? 'unread' : 'needs'))
   updateActions($('tipText'), html)
@@ -1712,6 +1722,64 @@ function tipNotes(list: PieceInfo[]) {
   }
   return notes.size ? `<div class="tip-note">${esc([...notes].join(' · '))}</div>` : ''
 }
+async function openWorkflow(target = {}) {
+  try {
+    if (await orca.plugin.request('attendance.workflowOpen', target)) return
+  } catch { /* The installed worker may still be restarting. */ }
+  toast('openFailed')
+}
+$('workflowCurrent').onclick = () => void openWorkflow()
+// The chart key includes the turn and split interval, but not the advancing end time.
+// Resolve times from the latest draw for both lookups and clicks held across a tick.
+function workflowTarget(key: string) {
+  const { part, start, end } = byKey.get(key)!.piece
+  return { sid: part.span.sid, turn: part.span.uid || '', start, end }
+}
+const workflowLabels = workflowTipLabels()
+let labelTimer = 0
+function cancelWorkflowLabels() {
+  clearTimeout(labelTimer)
+  workflowLabels.cancel()
+}
+function labelWorkflows() {
+  const buttons = Array.from(tip.querySelectorAll<HTMLButtonElement>('[data-workflow]'))
+  if (!buttons.length) return cancelWorkflowLabels()
+  const keys = buttons.map((button) => button.dataset.workflow!)
+  const request = workflowLabels.begin(hot, keys, performance.now())
+  if (!request) return
+  clearTimeout(labelTimer)
+  const current = () =>
+    request.current() &&
+    !tip.hidden &&
+    buttons.every((button, i) =>
+      button.isConnected && button.dataset.workflow === keys[i] && byKey.has(keys[i])
+    )
+  labelTimer = window.setTimeout(async () => {
+    try {
+      if (!current()) return
+      // A single pixel can cover more intervals than one worker request permits.
+      const targets = keys.map(workflowTarget)
+      for (let i = 0; i < targets.length; i += WORKFLOW_LABEL_BATCH) {
+        const batch = targets.slice(i, i + WORKFLOW_LABEL_BATCH)
+        const result = await orca.plugin.request('attendance.workflowLabels', batch)
+        if (!current() || result.length !== batch.length) return
+        request.apply(i, result)
+        for (let j = i; j < i + result.length; j++) {
+          const label = buttons[j].previousElementSibling!
+          const text = workflowLabels.text(keys[j], ui)
+          if (label.textContent !== text) {
+            label.textContent = text
+            label.setAttribute('title', text)
+          }
+        }
+      }
+    } catch {
+      // Keep the last good title and the action usable if the index is unavailable.
+    } finally {
+      request.finish(performance.now())
+    }
+  }, 90)
+}
 function segmentTip(data: TargetInfo) {
   const hits = choices.map((key) => byKey.get(key)?.piece).filter((piece) => piece !== undefined)
   if (!hits.length) hits.push(data.piece)
@@ -1737,7 +1805,13 @@ function segmentTip(data: TargetInfo) {
   // Reserve space for every hit, even when the cursor is near the end of a long cluster.
   let remaining = MAX_TIP_PARTS - current.size
   const visible = data.cluster ? list.filter((piece) => current.has(piece) || remaining-- > 0) : list
-  const rows = visible.map((piece) => tipRow(piece, sharedGroup, count > 1 && current.has(piece)))
+  const rows = visible.map(piece => {
+    const row = tipRow(piece, sharedGroup, count > 1 && current.has(piece))
+    if (data.host !== 'local' || !piece.part.span.sid) return row
+    const label = esc(workflowLabels.text(piece.key, ui))
+    return row + `<div class="workflow-tip"><strong title="${label}">${label}</strong>
+      <button data-workflow="${esc(piece.key)}">${t('wfView')} ↗</button></div>`
+  })
   html += `<div class="tip-parts">${rows.join('')}</div>` + tipNotes(list)
   if (data.cluster && !pinned) {
     const hidden = count - visible.length
@@ -1867,14 +1941,15 @@ function showTip(button: HTMLElement) {
   }
   $('tipText').setAttribute('role', 'tooltip')
   $('tipText').removeAttribute('aria-label')
-  $('tipText').innerHTML = segmentTip(data)
+  updateActions($('tipText'), segmentTip(data))
+  labelWorkflows()
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
-  tip.style.left = '0px'
-  tip.style.top = '0px'
   const rect = button.getBoundingClientRect()
-  const width = tip.offsetWidth,
-    height = tip.offsetHeight
+  const room = Math.max(rect.top, innerHeight - rect.bottom) - 12
+  tip.style.setProperty('--segment-room', Math.max(80, room) + 'px')
+  // offsetHeight rounds up fractional room and can flip a tall card onto its trigger.
+  const { width, height } = tip.getBoundingClientRect()
   tip.style.left = Math.max(5, Math.min(innerWidth - width - 10, rect.x + rect.width / 2 - width / 2)) + 'px'
   tip.style.top =
     Math.max(5, rect.bottom + height + 12 > innerHeight ? rect.top - height - 6 : rect.bottom + 6) + 'px'
@@ -1959,6 +2034,7 @@ document.addEventListener('visibilitychange', clearProbe)
 let centeredView:
   | { width: number; visible: number; focus: number; applied: number; client: number }
   | undefined
+let layoutScroll: { left: number; top: number } | undefined
 // Measure text against the unobstructed viewport, keeping the tick and the
 // corresponding grid line in their true positions. Visibility retains size
 // for the next scroll event and does not move the ticks underneath.
@@ -1994,6 +2070,11 @@ function placeRolling(width: number, visible: number) {
   centeredView = { width, visible, focus, applied: viewport.scrollLeft, client: viewport.clientWidth }
 }
 viewport.addEventListener('scroll', () => {
+  // Scroll events arrive after layout. Only ignore the position actually set by
+  // the redraw, so a wheel or scrollbar movement in the same frame still wins.
+  const automatic = layoutScroll?.left === viewport.scrollLeft && layoutScroll.top === viewport.scrollTop
+  layoutScroll = undefined
+  if (!automatic) dismiss()
   if (viewport.hidden) return
   if (zoom > 1) clipLabels()
   updateProbe()
@@ -2034,6 +2115,7 @@ function folderTrack({ id, name, color, rows }: FolderSection, rail: string) {
   )
 }
 function draw(rows: Row[]) {
+  const { scrollLeft, scrollTop } = viewport
   const vw = viewport.clientWidth
   const member = vw < 450 ? Math.max(78, Math.min(108, Math.round(vw * 0.29))) : vw < 850 ? 126 : 155
   const visible = vw - member - (vw < 510 ? 9 : 16)
@@ -2280,7 +2362,7 @@ function draw(rows: Row[]) {
           ].join('|')
           const shape = clusterAt(target.a)
           const cluster = shape.entries
-          const piece = { part, start: target.start, end: target.end }
+          const piece = { key, part, start: target.start, end: target.end }
           cluster?.push(piece)
           byKey.set(key, { name: r.bot.name, host: r.bot.host, piece, cluster })
           const d = description(part, ui)
@@ -2374,19 +2456,30 @@ function draw(rows: Row[]) {
       }
     })
   }
-  patch(chart, next.content)
-  placeRolling(width, visible)
-  clipLabels()
-  updateProbe()
-  if (activeKey && !chart.contains(document.activeElement))
-    Array.from(chart.querySelectorAll('button'))
-      .find((b) => focusKey(b) === activeKey)
-      ?.focus({ preventScroll: true })
+  // Removing the focused bar fires focusout synchronously. Treat that and the
+  // replacement's focusin as one redraw, preserving open, pinned and dismissed tips.
+  restoringSegment = focus instanceof HTMLButtonElement && focus.dataset.key === hot && byKey.has(hot)
+    ? focus : undefined
+  try {
+    patch(chart, next.content)
+    placeRolling(width, visible)
+    clipLabels()
+    updateProbe()
+    if (activeKey && !chart.contains(document.activeElement)) {
+      const replacement = Array.from(chart.querySelectorAll('button')).find((b) => focusKey(b) === activeKey)
+      if (replacement?.dataset.key) restoringSegment = replacement
+      replacement?.focus({ preventScroll: true })
+    }
+  } finally {
+    restoringSegment = undefined
+  }
+  if (viewport.scrollLeft !== scrollLeft || viewport.scrollTop !== scrollTop)
+    layoutScroll = { left: viewport.scrollLeft, top: viewport.scrollTop }
   if (hotMember) showMemberCard(hotMember, !languageChanged)
   else if (hot) {
     const btn = Array.from(chart.querySelectorAll('button')).find((b) => b.dataset.key === hot)
-    if (btn) showTip(btn)
-    else dismiss()
+    if (!btn) dismiss()
+    else if (!tipCloseTimer) showTip(btn)
   }
 }
 function memberButton(e: Event) {
@@ -2448,6 +2541,7 @@ function hit(e: MouseEvent): HTMLButtonElement | null {
 }
 function hover(e: PointerEvent) {
   if (pinned || resizingPopover || e.pointerType !== 'mouse') return
+  if (e.type === 'pointerover' && focusedSegmentTip()) return
   const ny = needSegment(e)
   if (ny) {
     cancelDismiss()
@@ -2464,6 +2558,7 @@ function hover(e: PointerEvent) {
   const old = choices,
     wasGap = overGap
   const b = hit(e)
+  if (b) cancelDismiss()
   if (
     b &&
     (b.dataset.key !== hot ||
@@ -2473,14 +2568,17 @@ function hover(e: PointerEvent) {
   )
     showTip(b)
   else if (!b && (interactiveMode === 'needs-seg' || interactiveMode === 'member-card')) scheduleDismiss()
-  else if (!b && hot && !segmentFocused()) dismiss()
+  else if (!b && hot && !segmentFocused()) {
+    if (tip.querySelector('[data-workflow]')) scheduleDismiss()
+    else dismiss()
+  }
 }
 const segmentFocused = () => document.activeElement?.matches('.target:focus-visible')
 chart.addEventListener('pointerover', hover)
 chart.addEventListener('pointermove', hover)
 chart.addEventListener('pointerleave', () => {
   if (pinned || resizingPopover) return
-  if (interactiveMode === 'needs-seg' || interactiveMode === 'member-card') {
+  if (interactiveMode === 'needs-seg' || interactiveMode === 'member-card' || tip.querySelector('[data-workflow]')) {
     scheduleDismiss()
     return
   }
@@ -2488,7 +2586,7 @@ chart.addEventListener('pointerleave', () => {
 })
 tip.addEventListener('pointerenter', cancelDismiss)
 tip.addEventListener('pointerleave', () => {
-  if (!pinned && interactiveMode) scheduleDismiss()
+  if (!pinned && (interactiveMode || hot)) scheduleDismiss()
 })
 const needsPillEl = $<HTMLButtonElement>('needsPill')
 const unreadPillEl = $<HTMLButtonElement>('unreadPill')
@@ -2525,13 +2623,30 @@ unreadPillEl.onclick = (e) => {
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot]'
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot],[data-workflow],#workflowCurrent'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
 // nor a button scrolled out of view may consume the pending key release.
 let spaceAction: HTMLElement | null = null
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' && e.altKey) {
+    const trigger = segment(e)
+    const key = trigger?.dataset.key
+    if (!trigger || !key) return
+    const data = byKey.get(key)
+    if (data?.host !== 'local' || !data.piece.part.span.sid) return
+    e.preventDefault()
+    // Hover may have replaced the focused row in a truncated cluster. Reserve
+    // that row before choosing an action, even if another tip is showing.
+    choices = [key]
+    overGap = false
+    pinned = true
+    showTip(trigger)
+    const actions = Array.from(tip.querySelectorAll<HTMLButtonElement>('[data-workflow]'))
+    actions.find((button) => button.dataset.workflow === key)?.focus()
+    return
+  }
   if (e.key !== ' ' && e.key !== 'Enter') return
   if (e.key === ' ' && !e.repeat) spaceAction = null
   const button = actionButton(e)
@@ -2595,6 +2710,8 @@ function handleInteractiveAction(e: MouseEvent) {
   return false
 }
 tip.onclick = (e) => {
+  const key = (e.target as Element).closest<HTMLButtonElement>('[data-workflow]')?.dataset.workflow
+  if (key && byKey.has(key)) return void openWorkflow(workflowTarget(key))
   void handleInteractiveAction(e)
   if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
 }
@@ -2627,7 +2744,7 @@ tip.addEventListener('keydown', (e) => {
 })
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
-  if (e.target === cardTrigger) return // Returning focus must not reopen the card.
+  if (e.target === cardTrigger || e.target === restoringSegment) return
   const ny = needSegment(e)
   if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
   const member = memberButton(e)
@@ -2643,6 +2760,7 @@ chart.addEventListener('focusin', (e) => {
   }
 })
 chart.addEventListener('focusout', (e) => {
+  if (e.target === restoringSegment && !e.relatedTarget) return
   if (!pinned && !tip.contains(e.relatedTarget as Node | null)) dismiss()
 })
 document.addEventListener('pointerdown', (e) => {
@@ -2669,7 +2787,6 @@ document.addEventListener('keydown', (e) => {
     if (!drawer.open) openFilters(false)
   }
 })
-viewport.addEventListener('scroll', dismiss)
 document.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => (el.innerHTML = icon(el.dataset.i!)))
 function showMember(e: MouseEvent) {
   const id = (e.target as Element).closest<HTMLButtonElement>('[data-folder-toggle]')?.dataset.folderToggle
@@ -3087,6 +3204,7 @@ async function unpack(value: unknown): Promise<Book> {
     ![data.bots, data.groups, data.history, data.sessions, data.warnings].every(Array.isArray)
   )
     throw Error('invalid snapshot')
+  data.warnings = data.warnings.filter(isCurrentWarning)
   return data
 }
 async function sync(manual = false, open = false) {

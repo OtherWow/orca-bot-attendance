@@ -1,0 +1,275 @@
+// Shared wire types. Full communication text lives only in the reader response.
+export type Target = {
+  sid?: string
+  chatId?: string
+  turn?: string
+  dispatch?: string
+  task?: string
+  uid?: string
+  number?: number
+  run?: string
+  start?: number
+  end?: number
+}
+export type Candidate = {
+  id: string
+  uid: string
+  number: number
+  title: string
+  owner: string
+  bot: string
+  sid: string
+  start: number
+  end: number
+  status: string
+  version: number
+  task?: string
+  dispatch?: string
+  run?: string
+  parent?: string
+  retry?: string
+}
+export type Match = { basis: 'session' | 'dispatch' | 'item' | 'run' | 'time' | 'turn'; choices: Candidate[] }
+export type WorkflowRevision = { epoch: string; seq: number }
+// An editor can outlive its worker. Sequence numbers only order opens within one boot.
+export const newerWorkflowTarget = (next: WorkflowRevision, previous: WorkflowRevision) =>
+  next.epoch !== previous.epoch || next.seq > previous.seq
+export type Period = { id: string; start: number; end: number; turn?: string }
+export const sessionId = (s = '') => s.replace(/^orca_session_id:/, '')
+
+export function associate(all: Candidate[], t: Target, periods: Period[] = []): Match {
+  const sid = sessionId(t.sid || t.chatId)
+  const empty: Match = { basis: 'session', choices: [] }
+  if (sid && t.chatId && sid !== sessionId(t.chatId)) return empty
+  let choices = all
+  let basis: Match['basis'] | undefined
+  // Narrow by each supplied identifier. A conflict must never broaden a search.
+  if (sid) {
+    choices = choices.filter((c) => c.sid === sid)
+    basis = 'session'
+  }
+  if (t.dispatch || t.task) {
+    choices = choices.filter(
+      (c) => (!t.dispatch || c.dispatch === t.dispatch) && (!t.task || c.task === t.task)
+    )
+    basis = 'dispatch'
+  }
+  if (t.uid || t.number) {
+    choices = choices.filter((c) => (!t.uid || c.uid === t.uid) && (!t.number || c.number === t.number))
+    basis = 'item'
+  }
+  if (t.run && t.run !== 'run_unbound') {
+    choices = choices.filter((c) => c.run === t.run)
+    basis = 'run'
+  }
+  if (sid && t.turn) {
+    const links = periods.filter((p) => p.turn === t.turn)
+    const linked = choices.filter((c) => links.some((p) => p.id === c.id))
+    if (linked.length) return { basis: 'turn', choices: linked }
+  }
+  if (t.start && t.end && t.start <= t.end && !t.dispatch && !t.task && !t.uid && !t.number) {
+    const overlaps = (c: Omit<Period, 'id'>) => c.start <= t.end! && (!c.end || c.end >= t.start!)
+    const during = periods.filter(overlaps)
+    const matches = choices.filter((c) => during.some((p) => p.id === c.id) || overlaps(c))
+    return { basis: 'time', choices: matches }
+  }
+  return basis ? { basis, choices } : empty
+}
+
+export type Result = 'passed' | 'failed' | 'unknown' | 'notRun'
+export type Evidence = {
+  source: 'machine' | 'reported' | 'unknown'
+  ref: string
+  script?: string
+  revision?: string
+  args?: string
+  exit?: number
+  result: Result
+  rules: { name: string; result: Result }[]
+  note?: string
+}
+export type NodeData = Candidate & {
+  request: string
+  input: string
+  output: string
+  evidence: Evidence[]
+  source: string
+}
+export type Mail = {
+  id: string
+  from: string
+  to: string
+  type: string
+  subject: string
+  reply: string
+  at: number
+  task: string
+  dispatch: string
+  run: string
+  root: string
+}
+export type Edge = {
+  id: string
+  from: string
+  to: string
+  kind: 'handoff' | 'rework' | 'dispatch' | 'reply'
+  mail?: string
+}
+export type Graph = {
+  selected: string
+  nodes: NodeData[]
+  edges: Edge[]
+  messages: Mail[]
+  line: string
+  gaps: string[]
+  receiptDir: string
+}
+export type Letter = {
+  body: string
+  attachments: string[]
+  redacted: number
+  state: 'complete' | 'summary' | 'partial' | 'unavailable'
+}
+
+// An orchestration root can fan out to several tasks. Never let a shared
+// session or run select an adjacent round from a different item.
+export function threadFor(g: Graph, active: Mail) {
+  const tasks = new Map(g.nodes.map((n) => [n.id, n]))
+  const conflict = (m: Mail) =>
+    [m.from, m.to].some((id) => {
+      const n = tasks.get(id)
+      return (
+        n?.uid &&
+        n.sid &&
+        [active.from, active.to].some((other) => {
+          const peer = tasks.get(other)
+          return peer?.uid && peer.sid === n.sid && peer.id !== n.id
+        })
+      )
+    })
+  const thread = new Set([active.id])
+  const all = g.messages.filter((m) => m.id === active.id || !conflict(m))
+  let size = 0
+  while (size !== thread.size) {
+    size = thread.size
+    for (const m of all) {
+      if (thread.has(m.id) && m.reply) thread.add(m.reply)
+      if (
+        thread.has(m.reply) ||
+        (active.root && active.root === m.root) ||
+        (active.dispatch && active.dispatch === m.dispatch && active.task === m.task) ||
+        (m.from === active.from &&
+          m.to === active.to &&
+          tasks.get(m.to)?.uid &&
+          tasks.get(m.from)?.uid &&
+          !m.reply &&
+          !active.reply)
+      )
+        thread.add(m.id)
+    }
+  }
+  return all.filter((m) => thread.has(m.id)).sort((a, b) => a.at - b.at)
+}
+export function previousRound(g: Graph, active: Mail) {
+  const list = threadFor(g, active)
+  const prior = list.slice(0, list.indexOf(active)).reverse()
+  const same = (a: string, b: string) =>
+    a === b || g.nodes.some((n) => n.id === a && n.sid && g.nodes.some((p) => p.id === b && p.sid === n.sid))
+  return prior.find((m) => same(m.from, active.from) && same(m.to, active.to) && !!m.reply === !!active.reply)
+}
+export type Check = { name: string; mode: 'warn' | 'block' }
+export type Version = {
+  v: number
+  at: number
+  checks: Check[]
+  added: number
+  removed: number
+  changed: number
+}
+export const subjective = (name: string) =>
+  /审美|審美|风格|風格|主观|主觀|美感|观感|觀感|好看|美观|美觀|视觉|視覺|品味|美学|美學|配色|氛围|氛圍|好听|好聽|质感|質感|aesthetic|style|stylistic|subjective|beauty|beautiful|attractiv|artistic|visual|lookandfeel|taste|appeal|prettiness|elegance|mood/i.test(
+    name.normalize('NFKC').replace(/[\s_.\u200b-\u200f\ufeff-]/g, '')
+  )
+export function validChecks(value: unknown): value is Check[] {
+  return (
+    Array.isArray(value) &&
+    value.length <= 40 &&
+    new Set(value.map((c) => c?.name)).size === value.length &&
+    value.every(
+      (c) =>
+        c &&
+        typeof c.name === 'string' &&
+        c.name.trim() === c.name &&
+        c.name.length &&
+        c.name.length <= 80 &&
+        !/[\r\n\0]/.test(c.name) &&
+        (c.mode === 'warn' || (c.mode === 'block' && !subjective(c.name)))
+    )
+  )
+}
+export function snapshot(history: Version[], checks: Check[], at: number): Version {
+  if (!validChecks(checks)) throw Error('Invalid checks')
+  const prior = history.at(-1)
+  const before = new Map(prior?.checks.map((c) => [c.name, c.mode]))
+  const added = checks.filter((c) => !before.has(c.name)).length
+  return {
+    v: (prior?.v || 0) + 1,
+    at,
+    checks: checks.map(({ name, mode }) => ({ name, mode })),
+    added,
+    removed: before.size - checks.length + added,
+    changed: checks.filter((c) => before.has(c.name) && before.get(c.name) !== c.mode).length
+  }
+}
+export function simulate(checks: Check[], evidence: Evidence[]) {
+  if (!validChecks(checks)) throw Error('Invalid checks')
+  return checks.map((check) => {
+    const observations = evidence
+      .filter((e) => e.source === 'machine')
+      .flatMap((e) => e.rules.filter((r) => r.name === check.name).map((r) => r.result))
+    const actual: Result = observations.includes('failed')
+      ? 'failed'
+      : observations.length && observations.every((r) => r === observations[0])
+        ? observations[0]
+        : 'unknown'
+    return {
+      ...check,
+      actual,
+      simulated:
+        actual === 'passed'
+          ? 'passed'
+          : check.mode === 'warn'
+            ? 'warn'
+            : actual === 'failed'
+              ? 'block'
+              : 'unknown'
+    }
+  })
+}
+
+// Full, line-preserving comparison. Bound the LCS table for very long mails.
+export function lineDiff(before: string, after: string) {
+  const a = before.split('\n'),
+    b = after.split('\n')
+  if (a.length * b.length > 500000 || a.length + b.length > 12000)
+    return [
+      { sign: '-', text: before },
+      { sign: '+', text: after }
+    ]
+  const d = Array.from({ length: a.length + 1 }, () => new Uint16Array(b.length + 1))
+  for (let i = a.length - 1; i >= 0; i--)
+    for (let j = b.length - 1; j >= 0; j--)
+      d[i][j] = a[i] === b[j] ? d[i + 1][j + 1] + 1 : Math.max(d[i + 1][j], d[i][j + 1])
+  const out: { sign: string; text: string }[] = []
+  let i = 0,
+    j = 0
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && a[i] === b[j]) {
+      out.push({ sign: ' ', text: a[i++] })
+      j++
+    } else if (j === b.length || (i < a.length && d[i + 1][j] >= d[i][j + 1]))
+      out.push({ sign: '-', text: a[i++] })
+    else out.push({ sign: '+', text: b[j++] })
+  }
+  return out
+}

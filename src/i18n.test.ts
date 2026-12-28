@@ -51,6 +51,18 @@ test('host locale resolution respects explicit scripts, regions and unsupported 
     assert.equal(resolveLocale(tag), 'en')
 })
 
+test('the workflow action has a short label and a full accessible name in every locale', () => {
+  for (const [locale, short, full] of [
+    ['en', 'Workflow', 'View Current Chat Workflow'],
+    ['zh-Hans', '工作流', '查看当前聊天工作流'],
+    ['zh-Hant', '工作流', '檢視目前聊天工作流']
+  ]) {
+    const ui = createI18n(locale)
+    assert.equal(ui.t('wfCurrentShort'), short)
+    assert.equal(ui.t('wfCurrent'), full)
+  }
+})
+
 test('all dictionaries have the exact same nonempty keys and interpolation parameters', () => {
   const fields = (text: string) => (text.match(/\{\w+\}/g) ?? []).sort()
   for (const [locale, dict] of Object.entries(dictionaries)) {

@@ -36,7 +36,7 @@ import {
   sidebarHost
 } from './source.ts'
 import { computeUnreadReplies } from './native.ts'
-import { layoutNeeds } from './timeline.ts'
+import { layoutNeeds, workflowTipLabels } from './timeline.ts'
 import { restore, start, fromEvent } from './worker.ts'
 
 const t = Date.parse('2026-12-10T12:00:00+08:00')
@@ -83,6 +83,89 @@ function run() {
   return b
 }
 const row = (b: Book, now: number, group = '') => describe(b, b.bots[0], group, now)
+test('live workflow labels survive ticks, a slow refresh, lookup failure and locale changes', () => {
+  const labels = workflowTipLabels()
+  const zh = createI18n('zh-Hans')
+  const lookup = (at: number) => labels.begin('live', ['live'], at)
+  const first = lookup(0)!
+  assert.equal(labels.text('live', zh), '…')
+  assert.equal(lookup(1000), undefined)
+  first.apply(0, [{ basis: 'time', choices: [{ number: 12, title: 'Review' }] }])
+  first.finish(1200)
+  for (const at of [2000, 3000, 4000]) {
+    assert.equal(lookup(at), undefined)
+    assert.equal(labels.text('live', zh), '时间推断 · #12 Review')
+  }
+  const refresh = lookup(7000)!
+  assert.equal(lookup(14000), undefined)
+  assert.equal(labels.text('live'), 'Time-inferred · #12 Review')
+  refresh.finish(15000)
+  assert.equal(labels.text('live', zh), '时间推断 · #12 Review')
+})
+
+test('a dense tip keeps all active workflow titles and releases excess cache entries on close', () => {
+  const labels = workflowTipLabels()
+  const keys = Array.from({ length: 65 }, (_, i) => 'piece-' + i)
+  const matches = keys.map((title, number) => ({ basis: 'turn', choices: [{ number, title }] }))
+  for (const at of [0, 6000]) {
+    const request = labels.begin(keys[0], keys, at)!
+    for (let i = 0; i < keys.length; i += 16) {
+      request.apply(i, matches.slice(i, i + 16))
+      assert.equal(labels.text(keys[i]), '#' + i + ' ' + keys[i])
+      assert.equal(labels.begin(keys[0], keys, at + 6000), undefined)
+    }
+    request.finish(at + 100)
+    keys.forEach((key, i) => assert.equal(labels.text(key), '#' + i + ' ' + key))
+  }
+  labels.cancel()
+  assert.equal(labels.text(keys[0]), '…')
+  assert.equal(labels.text(keys[1]), '#1 piece-1')
+})
+
+test('switching after only the first workflow batch always bounds cached titles', () => {
+  const labels = workflowTipLabels()
+  const seen: string[] = []
+  const matches = Array.from({ length: 16 }, (_, number) => ({
+    basis: 'turn', choices: [{ number, title: 'Review' }]
+  }))
+  for (let i = 0; i < 128; i++) {
+    const keys = Array.from({ length: 17 }, (_, j) => i + '-' + j)
+    const request = labels.begin(keys[0], keys, i)!
+    request.apply(0, matches)
+    seen.push(...keys.slice(0, 16))
+    assert.equal(labels.text(keys[15]), '#15 Review')
+    assert.equal(labels.text(keys[16]), '…')
+    assert.equal(seen.filter((key) => labels.text(key) !== '…').length, Math.min(64, seen.length))
+    // The pointer moves before the second batch or finish can run.
+  }
+  const oldest = seen[seen.length - 64]
+  const next = [...matches.map((_, i) => 'new-' + i), oldest]
+  labels.begin(next[0], next, 200)!.apply(0, matches)
+  assert.equal(labels.text(oldest), '#0 Review', 'a later batch still needs this cached title')
+  assert.equal(labels.text(seen[seen.length - 63]), '…')
+})
+
+test('workflow label replies cannot cross pieces or overwrite a reopened target', () => {
+  const labels = workflowTipLabels()
+  const late = labels.begin('a', ['a'], 0)!
+  const other = labels.begin('b', ['b'], 100)!
+  assert.equal(late.current(), false)
+  assert.equal(labels.text('b'), '…')
+  other.apply(0, [{ basis: 'session', choices: [] }])
+  other.finish(200)
+  assert.equal(labels.text('b'), 'No linked task')
+  const newer = labels.begin('a', ['a'], 300)!
+  newer.apply(0, [{ basis: 'turn', choices: [{ number: 13, title: 'Follow up' }] }])
+  newer.finish(400)
+  late.apply(0, [{ basis: 'session', choices: [] }])
+  late.finish(500)
+  assert.equal(labels.text('a'), '#13 Follow up')
+  const merged = labels.begin('a', ['a', 'b'], 600)!
+  labels.cancel()
+  assert.equal(merged.current(), false)
+  assert.equal(labels.text('a'), '#13 Follow up')
+})
+
 test('exact group member, idle peer and ordinary pane isolation', () => {
   const b = run()
   assert.equal(b.groups[0].members.length, 2)
@@ -357,6 +440,33 @@ function native(start = t, end = 0, uid = '1/3'): LocalTurn {
 function local(b: Book, ts: LocalTurn[], now: number) {
   syncLocal(b, { ...input(), turns: ts, page: null }, now)
 }
+test('native and legacy history keep the newest 1800 records without a retention warning', () => {
+  const history = Array.from({ length: 1805 }, (_, i) => {
+    const end = t - (1804 - i) * 1000
+    return span(end - 500, end)
+  })
+  const newest = history.slice(5).reverse()
+  for (const native of [true, false]) {
+    const b = { ...empty(), history: history.slice() }
+    if (native) local(b, [], t)
+    else apply(b, assemble(input(), t), t)
+    assert.equal(b.history.length, 1800)
+    assert.deepEqual(b.history, newest)
+    assert.deepEqual(b.warnings, [])
+
+    const missing = { ...input(), members: null }
+    if (native) syncLocal(b, missing, t)
+    else apply(b, assemble(missing, t), t)
+    assert.deepEqual(b.history, newest)
+    assert.deepEqual(b.warnings, [native ? '本机群成员名册未同步' : '本机群名册不可用'])
+  }
+})
+test('restore drops only the old retention notice from saved warnings', async () => {
+  const { deflateRawSync } = await import('node:zlib')
+  const saved = { ...empty(), warnings: ['本机轮次记录已截断', '仅保留最近 1,800 条记录'] }
+  const restored = restore(deflateRawSync(JSON.stringify(saved)).toString('base64'))
+  assert.deepEqual(restored.warnings, ['本机轮次记录已截断'])
+})
 test('accepted and requested are not separate turns; only exact opener and endpoint links migrate', () => {
   const b = empty()
   b.history = [
@@ -1544,7 +1654,10 @@ import { pathToFileURL } from 'node:url'
 // source.ts captures the data directory at import time. Load fresh modules for
 // each temporary profile and restore env before starting any worker.
 async function loadProfileModules(home: string, dataDir: string) {
-  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts'])
+  for (const file of [
+    'source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts',
+    'workflow-worker.ts', 'workflow-data.ts', 'workflow-evidence.ts', 'workflow-model.ts'
+  ])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
   const prevData = process.env.ORCA_USER_DATA_PATH
@@ -7403,4 +7516,495 @@ test('reopenLocalBotChat verifies display-name-only UUID responses against lates
     { ok: true, focused: true }
   )
   assert.equal(rosterReads, 1)
+})
+
+import {
+  associate,
+  lineDiff,
+  simulate,
+  snapshot,
+  validChecks,
+  type Candidate,
+  type Evidence
+} from './workflow-model.ts'
+import { focusedChat, indexTurns, workflowData } from './workflow-data.ts'
+import { commandEvidence, letter, parseReceipt, receipts, redact, reported } from './workflow-evidence.ts'
+
+const wfRound = (number: number, start: number, end: number): Candidate => ({
+  number,
+  start,
+  end,
+  uid: 'u' + number,
+  id: 'u' + number,
+  sid: 'chat',
+  bot: 'local/test',
+  owner: 'A',
+  version: 1,
+  title: 'Shared title',
+  status: 'done'
+})
+test('workflow exact IDs, overlapping ambiguity, same chat distinct rounds and stale links', () => {
+  const a = wfRound(9002, 10, 15),
+    b = wfRound(9003, 30, 50)
+  const data = [a, b]
+  assert.deepEqual(associate(data, { sid: 'orca_session_id:chat' }).choices, data)
+  assert.deepEqual(associate(data, { sid: 'chat', uid: b.uid }).choices, [b])
+  assert.deepEqual(associate(data, { sid: 'chat', number: a.number }).choices, [a])
+  assert.deepEqual(associate(data, { sid: 'other', uid: b.uid }).choices, [])
+  assert.deepEqual(associate(data, { sid: 'chat', start: 16, end: 20 }).choices, [])
+  assert.deepEqual(associate(data, { sid: 'chat', start: 33, end: 46 }), { basis: 'time', choices: [b] })
+  assert.deepEqual(associate(data, { start: 13, end: 35 }).choices, data)
+  assert.deepEqual(
+    associate(data, { sid: 'chat', turn: '1/9', start: 11, end: 12 }, [
+      { id: a.id, turn: '1/9', start: 9, end: 15 }
+    ]),
+    { basis: 'turn', choices: [a] }
+  )
+  assert.deepEqual(associate(data, { run: 'run_unbound' }).choices, [])
+  const workers = [
+    { ...a, task: 'a', dispatch: 'd1', run: 'r' },
+    { ...b, task: 'b', dispatch: 'd2', run: 'r' }
+  ]
+  assert.deepEqual(associate(workers, { run: 'r' }).choices, workers)
+  assert.deepEqual(associate(workers, { task: 'a', dispatch: 'd2' }).choices, [])
+  assert.deepEqual(associate(workers, { task: 'b' }).choices, [workers[1]])
+})
+test('workflow journal binds structured messages to one item per turn and ignores ambiguous tool output', () => {
+  const a = wfRound(9002, 10, 15),
+    b = wfRound(9003, 30, 50)
+  const turns = [a, b].flatMap((n) => {
+    const r = { sid: 'chat', turn: n.id, at: n.start, end: n.end, output: '', code: null, id: n.id }
+    return [
+      { ...r, kind: 'turn', value: JSON.stringify([{ messageId: 'msg_' + n.number }]) },
+      { ...r, kind: 'bot-item-note', value: JSON.stringify([{ uid: n.uid }]) },
+      { ...r, kind: 'tool-call', value: 'orca orchestration send', output: 'messageId=msg_out' + n.number },
+      { ...r, kind: 'tool-call', value: 'echo message', output: 'messageId=msg_fake' }
+    ]
+  })
+  const indexed = indexTurns(turns, [a, b])
+  assert.equal(indexed.received.get('msg_9002'), a.id)
+  assert.equal(indexed.received.get('msg_9003'), b.id)
+  assert.equal(indexed.sent.get('msg_out9003'), b.id)
+  assert.equal(indexed.sent.has('msg_fake'), false)
+  assert.equal(
+    indexTurns([...turns, { ...turns[1], value: JSON.stringify([{ uid: b.uid }]) }], [a, b]).received.has(
+      'msg_9002'
+    ),
+    false
+  )
+})
+test('workflow batches reuse the catalog and journal until a WAL commit or expiry', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile
+      .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
+      .run(JSON.stringify([{ id: 'bot', folderWorkspaceId: 'w', hostId: 'local', name: 'Editor' }]))
+    const items = join(root, 'bot-items.sqlite')
+    const bot = new DatabaseSync(items)
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    try {
+      bot.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version);
+        INSERT INTO items VALUES ('a',1,'Draft','bot','chat',1,0,'working',1);`)
+      agent.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);`)
+      orch.exec(`
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope);
+        CREATE TABLE tasks(id, task_title);`)
+      let now = 1000
+      const reads: string[] = []
+      const read = <T>(...args: Parameters<typeof querySqlite>) => {
+        reads.push(path.basename(args[0]))
+        return querySqlite<T>(...args)
+      }
+      const data = workflowData(root, read, () => now)
+      const targets = Array.from({ length: 257 }, (_, i) => ({ sid: 'chat', start: i + 1, end: i + 2 }))
+      for (let i = 0; i < targets.length; i += 16) {
+        const batch = targets.slice(i, i + 16)
+        const matches = await data.match(batch)
+        assert.deepEqual(matches.map((m) => m.choices[0]?.id), batch.map(() => 'a'))
+      }
+      assert.deepEqual(reads.sort(), [
+        'agent-session-domain.db', 'bot-items.sqlite', 'orchestration.db', 'profile-state.db'
+      ])
+      const before = await stat(items)
+      bot.exec("INSERT INTO items VALUES ('b',2,'Cut','bot','new',1,0,'working',1)")
+      assert.equal((await stat(items)).mtimeMs, before.mtimeMs)
+      const next = [{ sid: 'new', start: 3, end: 4, turn: '8/7' }]
+      assert.equal((await data.match(next))[0].choices[0]?.id, 'b')
+      assert.equal(reads.length, 8)
+      agent.exec(`
+        INSERT INTO journal_items VALUES
+          ('new','t',8,7,'turn',NULL,0,'{"body":{"startedAt":3}}'),
+          ('new','n',8,8,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b"}]}}');`)
+      assert.equal((await data.match(next))[0].basis, 'turn')
+      assert.deepEqual(reads.slice(8), ['agent-session-domain.db'])
+      now += 2000
+      assert.equal((await data.match(next))[0].choices[0]?.id, 'b')
+      assert.equal(reads.length, 13)
+    } finally {
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
+test('workflow turn without a time range resolves the right item and preserves contact message IDs', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    const seed = (name: string, sql: string) => {
+      const db = new DatabaseSync(join(root, name))
+      try {
+        db.exec(sql)
+      } finally {
+        db.close()
+      }
+    }
+    profile
+      .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
+      .run(JSON.stringify([{ id: 'bot', folderWorkspaceId: 'w', hostId: 'local', name: 'Editor' }]))
+    seed(
+      'bot-items.sqlite',
+      `
+      CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+      INSERT INTO items VALUES ('a',1,'Draft','bot','chat',1,2,'done',1,'','',''), ('b',2,'Edit','bot','chat',3,4,'done',1,'','','');
+      CREATE TABLE item_events(item_uid,id,kind,data);`
+    )
+    seed(
+      'agent-session-domain.db',
+      `
+      CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+      INSERT INTO journal_items VALUES
+        ('chat','t',7,3,'turn',NULL,0,'{"body":{"startedAt":3}}'),
+        ('chat','n',7,4,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b"}]}}');`
+    )
+    seed(
+      'orchestration.db',
+      `
+      CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+      CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,record);
+      CREATE TABLE message_dispatch_provenance(message_id,dispatch_id,task_id);
+      CREATE TABLE dispatch_contexts(id,assignee_handle,assignee_orca_session_id);
+      CREATE TABLE runs(id,coordinator_orca_session_id);
+      CREATE TABLE peer_mail_messages(message_id);
+      INSERT INTO messages VALUES ('msg_full-id-42','handoff','Review',NULL,'2026-01-01','other-chat','chat','r','{}',1);
+      INSERT INTO bot_requests VALUES ('msg_full-id-42','root',NULL,'bot','{"item":"b"}');`
+    )
+    const data = workflowData(root)
+    const [match] = await data.match([{ sid: 'chat', turn: '7/3' }])
+    assert.equal(match.basis, 'turn')
+    assert.deepEqual(
+      match.choices.map((item) => item.id),
+      ['b']
+    )
+    const graph = await data.graph('b')
+    assert.equal(graph.nodes.find((n) => n.sid === 'other-chat')?.source, 'messages · msg_full-id-42')
+  })
+})
+test('workflow active local tab wins and ambiguous or paired focus is refused', async () => {
+  const bots = [{ id: 'test', workspace: 'w', name: 'B', host: 'local' }]
+  const tabs = [
+    { id: 'a', entityId: 'chat-a' },
+    { id: 'b', entityId: 'chat-b' },
+    { id: 'c', entityId: 'chat-c', executionHostId: 'remote' }
+  ]
+  const get = (id: string) =>
+    focusedChat(
+      { activeWorktreeId: 'w', activeTabIdByWorktree: { w: id }, unifiedTabs: { w: tabs } },
+      null,
+      bots,
+      async () => ['chat-b']
+    )
+  assert.equal(await get('a'), 'chat-a')
+  assert.equal(await get('b'), 'chat-b')
+  assert.equal(await get('c'), '')
+  assert.equal(await get('missing'), '')
+  assert.equal(
+    await focusedChat({ activeWorktreeId: 'w' }, { hostId: 'ssh:test' }, bots, async () => ['x']),
+    ''
+  )
+})
+test('workflow evidence never infers a successful check from a claim, silence or a missing exit', () => {
+  assert.equal(reported('PASS', 'note').source, 'reported')
+  assert.equal(reported('PASS', 'note').result, 'unknown')
+  assert.equal(reported('not run', 'note').result, 'notRun')
+  assert.equal(commandEvidence('python lint.py --secret hidden', null, 'row')?.result, 'unknown')
+  assert.equal(commandEvidence('python lint.py', 1, 'row')?.result, 'failed')
+  assert.equal(commandEvidence('python lint.py ; exit 0', 0, 'row'), undefined)
+  const r = { node: 'abc', script: 'lint.py' }
+  assert.equal(parseReceipt(r, 'r')?.evidence.result, 'unknown')
+  assert.equal(
+    parseReceipt({ ...r, exit: 0, rules: [{ name: 'r', result: 'failed' }] }, 'r')?.evidence.result,
+    'failed'
+  )
+  assert.equal(parseReceipt({ ...r, exit: 0, extra: true }, 'r'), undefined)
+  assert.equal(parseReceipt({ ...r, exit: '0' }, 'r'), undefined)
+  assert.equal(parseReceipt({ ...r, script: 'ghp_foo' }, 'r'), undefined)
+  assert.equal(parseReceipt({ ...r, result: 'notRun', exit: 0 }, 'r'), undefined)
+})
+test('workflow local receipts validate JSON and JSONL independently and mask argument values', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'attendance-receipts-'))
+  try {
+    const raw = JSON.stringify({
+      node: 'item',
+      revision: 'v2',
+      script: 'test.py',
+      args: ['--key', 'raw-secret'],
+      exit: 0
+    })
+    await writeFile(join(dir, 'one.json'), raw)
+    await writeFile(join(dir, 'two.jsonl'), raw + '\nnot-json\n{}')
+    await writeFile(join(dir, 'ignore.txt'), raw)
+    const r = await receipts(dir)
+    assert.equal(r.records.length, 2)
+    assert.equal(r.rejected, 2)
+    assert.equal(r.records[0].evidence.result, 'passed')
+    assert.equal(JSON.stringify(r).includes('raw-secret'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+test('workflow rejects subjective gates, versions can revert without mutating records, simulation is read-only', () => {
+  for (const name of ['审美', '風格', '美感', '主觀觀感', 'Style check', 'AESTHETIC appeal', 'subjective']) {
+    assert.equal(validChecks([{ name, mode: 'block' }]), false)
+    assert.throws(() => snapshot([], [{ name, mode: 'block' }], 0))
+    assert.equal(validChecks([{ name, mode: 'warn' }]), true)
+  }
+  const v1 = snapshot([], [{ name: 'lint', mode: 'block' }], 1)
+  const v2 = snapshot(
+    [v1],
+    [
+      { name: 'lint', mode: 'warn' },
+      { name: '审美', mode: 'warn' }
+    ],
+    2
+  )
+  const v3 = snapshot([v1, v2], v1.checks, 3)
+  assert.equal(v3.v, 3)
+  assert.equal(v3.removed, 1)
+  assert.equal(v2.changed, 1)
+  const evidence: Evidence[] = [
+    { source: 'machine', result: 'failed', ref: 'local', rules: [{ name: 'lint', result: 'failed' }] }
+  ]
+  const frozen = JSON.stringify(evidence)
+  assert.equal(simulate(v1.checks, evidence)[0].simulated, 'block')
+  assert.equal(simulate(v2.checks, evidence)[0].simulated, 'warn')
+  assert.equal(simulate(v1.checks, [])[0].simulated, 'unknown')
+  assert.equal(simulate(v1.checks, [{ ...evidence[0], source: 'reported' }])[0].actual, 'unknown')
+  assert.equal(JSON.stringify(evidence), frozen)
+})
+test('workflow reader keeps literal text, masks credentials, compares lines and never reconstructs missing bodies', () => {
+  const secret = [
+    'Bearer token1',
+    'OAuth token2',
+    'ghp_token3',
+    'github_pat_token4',
+    'sk-token5',
+    'AIzatoken6',
+    '-----BEGIN PRIVATE KEY-----\ntoken7\n-----END PRIVATE KEY-----',
+    '?password=token8',
+    'X-Api-Key: token9',
+    'authorization: Bearer token10',
+    '"password":"token11"',
+    'access_token=token12'
+  ].join('\n')
+  const masked = redact(secret)
+  assert.equal(masked.redacted, 12)
+  assert.equal(redact('--task-id task_123').body, '--task-id task_123')
+  assert.ok(!/token\d/.test(masked.body))
+  const body = 'line\n<script>alert(1)</script>\n' + 'x'.repeat(32000)
+  assert.equal(letter({ body, delivered: 'now' }).body, body)
+  assert.equal(letter().state, 'unavailable')
+  assert.equal(letter({ payload: '{"summary":"missing"}' }).body, '')
+  assert.equal(letter({ body: 'summary', payload: '{"summaryOnly":true}' }).state, 'summary')
+  assert.equal(letter({ body, delivered: 'yes', payload: '{"truncated":true}' }).state, 'partial')
+  assert.deepEqual(letter({ body, delivered: 'yes', payload: '{"images":["/tmp/a.png"]}' }).attachments, [
+    'a.png'
+  ])
+  assert.deepEqual(
+    lineDiff('one\ntwo', 'one\nthree').map((x) => x.sign),
+    [' ', '-', '+']
+  )
+})
+
+test('workflow redaction skips long hyphen runs quickly and masks hyphenated keys and flags', () => {
+  const run = '-'.repeat(20000)
+  const start = performance.now()
+  const result = redact(run)
+  assert.ok(performance.now() - start < 500, 'hyphens triggered excessive backtracking')
+  assert.deepEqual(result, { body: run, redacted: 0 })
+  for (const key of ['api-key', '--token'])
+    assert.deepEqual(redact(key + '=secret123'), { body: key + '=[REDACTED]', redacted: 1 })
+})
+
+import { newerWorkflowTarget, previousRound, threadFor, type Graph, type Mail } from './workflow-model.ts'
+import { workflowHandlers } from './workflow-worker.ts'
+test('workflow chronological prompt navigation follows exact chains and skips same-chat different items for diffs', () => {
+  const nodes = [wfRound(9002, 1, 4), wfRound(9003, 10, 20), { ...wfRound(9001, 0, 30), sid: 'other' }].map(
+    (n) => ({ ...n, source: 'items', request: '', output: '', input: '', evidence: [] })
+  )
+  const first: Mail = {
+    id: 'msg_1',
+    from: 'u9001',
+    to: 'u9003',
+    subject: '',
+    at: 10,
+    reply: '',
+    run: 'unbound',
+    root: 'chain',
+    type: 'handoff',
+    task: '',
+    dispatch: ''
+  }
+  const second = { ...first, id: 'msg_2', at: 18 }
+  const reply = {
+    ...first,
+    id: 'msg_reply',
+    at: 13,
+    from: first.to,
+    to: first.from,
+    reply: first.id,
+    root: '',
+    type: 'status'
+  }
+  const unrelated = { ...first, id: 'msg_other', to: 'u9002', at: 16 }
+  const g: Graph = {
+    nodes,
+    messages: [second, reply, unrelated, first],
+    edges: [],
+    selected: first.to,
+    line: first.from,
+    gaps: [],
+    receiptDir: ''
+  }
+  assert.deepEqual(
+    threadFor(g, first).map((m) => m.id),
+    [first.id, reply.id, second.id]
+  )
+  assert.equal(previousRound(g, second)?.id, first.id)
+  assert.equal(previousRound(g, reply), undefined)
+  assert.equal(previousRound(g, first), undefined)
+})
+test('workflow accepts seq 1 after restart and falls back to a unique tab when agents.list fails', async () => {
+  const handlers = new Map<string, Function>()
+  const hook = { dispose() {} }
+  let calls = 0
+  const api = {
+    host: {
+      call: async (name: string) => {
+        if (name === 'workspace.readContext') return { workspaceId: 'w' }
+        if (++calls === 1) throw Error('agents.list unavailable')
+        return { agents: {} }
+      }
+    },
+    commands: { register: () => hook },
+    panels: {
+      post() {},
+      handle(name: string, fn: Function) {
+        handlers.set(name, fn)
+        return hook
+      }
+    }
+  } as unknown as Parameters<typeof workflowHandlers>[0]
+  const start = () =>
+    workflowHandlers(
+      api,
+      {
+        focus: (context, agents) =>
+          focusedChat(
+            { unifiedTabs: { w: [{ id: 'tab', entityId: 'chat' }] } },
+            context,
+            [{ id: 'test', workspace: 'w', name: 'Editor', host: 'local' }],
+            agents
+          ),
+        match: async (targets) => targets.map((t) => associate([wfRound(1, 1, 2)], t)),
+        graph: async () => {
+          throw Error('unexpected graph request')
+        },
+        message: async () => letter()
+      },
+      async () => true
+    )
+  const open = async () => {
+    assert.equal(await handlers.get('attendance.workflowOpen')!({}), true)
+    const result = await handlers.get('attendance.workflowTarget')!()
+    assert.equal(result.choices[0]?.sid, 'chat')
+    return result
+  }
+  let stop = start()
+  const first = await open()
+  const last = await open()
+  assert.equal(last.seq, 2)
+  assert.equal(newerWorkflowTarget(last, first), true)
+  assert.equal(newerWorkflowTarget(first, last), false)
+  assert.equal(newerWorkflowTarget(last, last), false)
+  stop()
+  stop = start()
+  const restarted = await open()
+  assert.equal(restarted.seq, 1)
+  assert.equal(newerWorkflowTarget(restarted, last), true)
+  assert.equal(calls, 3)
+  stop()
+})
+test('workflow bridge retargets one editor, gates lazy bodies, and rejects stale writes and subjective gates', async () => {
+  const handlers = new Map<string, Function>()
+  const posted: string[] = []
+  const stored = new Map<string, unknown>()
+  const hook = { dispose() {} }
+  let calls = 0,
+    launches = 0
+  const item = wfRound(9003, 10, 50)
+  const host = {
+    storage: {
+      get: (key: string) => structuredClone(stored.get(key)),
+      set: (key: string, v: unknown) => stored.set(key, structuredClone(v))
+    },
+    commands: { register: () => hook },
+    panels: {
+      handle: (key: string, handler: Function) => {
+        handlers.set(key, handler)
+        return hook
+      },
+      post: (key: string) => posted.push(key)
+    }
+  } as unknown as Parameters<typeof workflowHandlers>[0]
+  const dispose = workflowHandlers(
+    host,
+    {
+      focus: async () => item.sid,
+      match: async () => [{ basis: 'session', choices: [item] }],
+      graph: async () => ({ nodes: [item], messages: [{ id: 'msg_a' }] }) as unknown as Graph,
+      message: async () => {
+        calls++
+        return letter({ body: 'private mail', delivered: 'yes' })
+      }
+    },
+    async () => {
+      launches++
+      return true
+    }
+  )
+  const req = (method: string, body: unknown, contributionId = 'workflow-board') =>
+    handlers.get('attendance.workflow' + method)!(body, { panel: { contributionId } })
+  await Promise.all([req('Open', { sid: item.sid }), req('Open', { sid: item.sid })])
+  assert.equal(launches, 1)
+  assert.deepEqual(posted, ['attendance.workflowChanged'])
+  await req('Graph', { id: item.id })
+  assert.equal((await req('Message', { id: 'msg_other' })).state, 'unavailable')
+  assert.equal((await req('Message', { id: 'msg_a' }, 'attendance-board')).state, 'unavailable')
+  assert.equal(calls, 0)
+  assert.equal((await req('Message', { id: 'msg_a' })).body, 'private mail')
+  const request = { id: item.id, scope: 'task', base: 0, checks: [{ name: 'style', mode: 'block' }] }
+  await assert.rejects(req('Draft', request))
+  const safe = { ...request, checks: [{ name: 'lint', mode: 'block' }] }
+  await req('Draft', safe)
+  await assert.rejects(req('Draft', safe))
+  assert.equal((await req('Draft', { scope: 'task', id: item.id })).length, 1)
+  assert.equal(JSON.stringify([...stored]).includes('private mail'), false)
+  dispose()
 })

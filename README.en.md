@@ -83,20 +83,27 @@ The status bar follows the saved host selection. Search, folder, group and statu
 | Execution, permission or event | Purpose |
 | --- | --- |
 | `trusted-worker` | Runs in a separate Node.js process with the local access of your system account. Approve only code you trust. |
+| `workspace:read` | Identify the focused local workspace and its active tab when you click Current chat workflow. |
 | `agent:read` | Receives `agent.status.changed` and reads live workspace sessions to update status, timing and exact tab targeting. |
 | `storage:own` | Saves work records, filters, ignored items and display preferences in local plugin storage. |
 | `workspace:write` | The plugin calls `workspace.open` or `terminal.focus` to switch local windows only when you click Go to or Open window. If the full list of live sessions has no matching direct chat, the plugin may use the local chat ID to open or focus its tab and fall back to the bot’s home workspace if needed. |
 
 Each entry in `orca-plugin.json`’s `capabilities` array accepts only `kind`. Orca rejects additional fields, so the table explains their uses.
 
-- Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), `conversationName` (up to 80 characters), view timestamps and task ownership metadata. Item titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. The plugin does not read item descriptions, comments or conversation bodies. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
+- Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), `conversationName` (up to 80 characters), view timestamps and task ownership metadata. Item titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
 - The read-only `orca bot list --json` command supplies the public role description (`specialty`, up to 240 characters). Other fields taken from this command are identifiers, names, hosts, agent types and pause status. The plugin does not read memory files or save chat lists or associations from this command.
-- The plugin does not read, open, change or delete project files, collect message bodies, terminal output or credentials, call models or modify bots or paired hosts.
+- The plugin does not read, open, change or delete project files, persist message bodies, terminal output or credentials, call models or modify bots or paired hosts.
 - Local plugin storage holds work records, filters including search text, ignored and read markers, card width and display preferences. It retains up to 1,800 records and 600 blocked intervals from the last 30 days. The first standalone launch creates an empty document for Orca in `~/Library/Application Support/Bot 工作面板/` on macOS or `%APPDATA%\Bot 工作面板\` on Windows. The document contains no work records.
 
 ## Contribute translations
 
 Edit or add a [local dictionary](src/locales.ts) against the English keys. Preserve placeholders such as `{count}` and `{version}` and singular/plural key pairs. For a new language, register the locale, matching rules and formats in [the localization module](src/i18n.ts). Pass UI messages as keys and arguments. Keep translations out of work records. Update all three READMEs, run the dictionary, documentation and browser checks in the [local test guide](tests/README.md), and inspect narrow and standalone layouts in light and dark themes. Use only synthetic examples in submissions.
+
+## Local workflows
+
+Open the same workflow tab from a local segment card (Alt+↓) or the header. Pick a task, pan, zoom, inspect handoffs and compare messages. Read-only queries use item descriptions, comments, dispatches, commands and send receipts. Message bodies load on demand with common credentials masked before display. Task and pipeline drafts stay in local plugin storage and never change history or production runs. Keep sensitive information out of rule names.
+
+Optional receipts go in `bot-attendance-receipts` under the Orca data directory. Use one object per JSON file or JSONL line. Provide `node` (item UID or dispatch ID) and `script`. Optional fields include `revision`, `args` (string[]), `exit` (integer), `result`, `rules` ([{name, result}]). `result` ∈ `passed | failed | unknown | notRun`.
 
 ## Contributors
 
