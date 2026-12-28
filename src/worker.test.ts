@@ -8392,9 +8392,30 @@ test('global topology sorts filtered swimlanes and isolates identical session ID
 })
 
 import { request as httpRequest } from 'node:http'
-import { stripTypeScriptTypes } from 'node:module'
+import * as nodeModule from 'node:module'
 import { readFile } from 'node:fs/promises'
-import { workflowServer } from './workflow-server.ts'
+import { createStripTs, workflowServer } from './workflow-server.ts'
+
+test('workflow TypeScript uses one lazy Bun transpiler, falls back to Node, and reports missing support', () => {
+  let instances = 0
+  class Transpiler {
+    constructor(options: { loader: 'ts' }) {
+      assert.deepEqual(options, { loader: 'ts' })
+      instances++
+    }
+    transformSync(source: string) {
+      return 'bun:' + source
+    }
+  }
+  const source = 'export const count: number = 1'
+  const bun = createStripTs({ Transpiler })
+  assert.equal(instances, 0)
+  assert.equal(bun(source), 'bun:' + source)
+  assert.equal(bun('second'), 'bun:second')
+  assert.equal(instances, 1)
+  assert.equal(createStripTs({})(source), nodeModule.stripTypeScriptTypes(source))
+  assert.throws(() => createStripTs({}, {})(source), /ts_transpiler_unavailable/)
+})
 
 async function enterWorkflow(url: string) {
   const { origin } = new URL(url)
@@ -8478,7 +8499,7 @@ test('workflow server binds on demand, restricts hosts, consumes tickets and ser
       assert.equal(js.headers.get('cache-control'), 'no-store')
       assert.equal(
         await js.text(),
-        stripTypeScriptTypes(await readFile(new URL(file, import.meta.url), 'utf8'))
+        nodeModule.stripTypeScriptTypes(await readFile(new URL(file, import.meta.url), 'utf8'))
       )
     }
   } finally {

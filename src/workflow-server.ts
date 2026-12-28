@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { stripTypeScriptTypes } from 'node:module'
+import * as nodeModule from 'node:module'
 import type { PluginRequestInput } from 'orca'
 import type { WorkflowRevision } from './workflow-model.ts'
 
@@ -20,6 +20,29 @@ const methods = [
 type Method = (typeof methods)[number]
 type RequestArgs = { [K in Method]: [K, PluginRequestInput<K>] }[Method]
 type Theme = 'light' | 'dark'
+
+interface Transpiler {
+  transformSync(source: string): string
+}
+type BunRuntime = { Transpiler?: new (options: { loader: 'ts' }) => Transpiler }
+
+// Orca's Bun worker cannot link a named import of Node's type stripper.
+export function createStripTs(
+  Bun = (globalThis as { Bun?: BunRuntime }).Bun,
+  node = nodeModule as { stripTypeScriptTypes?: (code: string) => string }
+) {
+  let transpiler: Transpiler | undefined
+  return function stripTs(source: string): string {
+    if (Bun?.Transpiler) {
+      transpiler ??= new Bun.Transpiler({ loader: 'ts' })
+      return transpiler.transformSync(source)
+    }
+    if (node.stripTypeScriptTypes) return node.stripTypeScriptTypes(source)
+    throw Error('ts_transpiler_unavailable')
+  }
+}
+const stripTs = createStripTs()
+
 const token = () => randomBytes(32).toString('base64url')
 function matches(actual: string, expected: string) {
   return (
@@ -267,7 +290,7 @@ export function workflowServer(
     const { mtimeMs } = await stat(file)
     let entry = cache.get(path)
     if (entry?.mtimeMs !== mtimeMs) {
-      entry = { mtimeMs, js: stripTypeScriptTypes(await readFile(file, 'utf8')) }
+      entry = { mtimeMs, js: stripTs(await readFile(file, 'utf8')) }
       cache.set(path, entry)
     }
     res.end(entry.js)
