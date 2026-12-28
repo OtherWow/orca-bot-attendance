@@ -1,5 +1,6 @@
 // Shared wire types. Full communication text lives only in the reader response.
 export type Target = {
+  id?: string
   sid?: string
   chatId?: string
   turn?: string
@@ -54,8 +55,10 @@ export function associate(all: Candidate[], t: Target, periods: Period[] = []): 
     )
     basis = 'dispatch'
   }
-  if (t.uid || t.number) {
-    choices = choices.filter((c) => (!t.uid || c.uid === t.uid) && (!t.number || c.number === t.number))
+  if (t.id || t.uid || t.number) {
+    choices = choices.filter(
+      (c) => (!t.id || c.id === t.id) && (!t.uid || c.uid === t.uid) && (!t.number || c.number === t.number)
+    )
     basis = 'item'
   }
   if (t.run && t.run !== 'run_unbound') {
@@ -67,7 +70,7 @@ export function associate(all: Candidate[], t: Target, periods: Period[] = []): 
     const linked = choices.filter((c) => links.some((p) => p.id === c.id))
     if (linked.length) return { basis: 'turn', choices: linked }
   }
-  if (t.start && t.end && t.start <= t.end && !t.dispatch && !t.task && !t.uid && !t.number) {
+  if (t.start && t.end && t.start <= t.end && !t.dispatch && !t.task && !t.id && !t.uid && !t.number) {
     const overlaps = (c: Omit<Period, 'id'>) => c.start <= t.end! && (!c.end || c.end >= t.start!)
     const during = periods.filter(overlaps)
     const matches = choices.filter((c) => during.some((p) => p.id === c.id) || overlaps(c))

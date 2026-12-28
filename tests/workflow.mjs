@@ -6,6 +6,7 @@ import { deflateRawSync } from 'node:zlib'
 import { findChrome } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
+import { workflowServer } from '../src/workflow-server.ts'
 import { workflowHandlers } from '../src/workflow-worker.ts'
 import { associate } from '../src/workflow-model.ts'
 import { focusedChat } from '../src/workflow-data.ts'
@@ -385,6 +386,124 @@ async function checkLiveTip(page) {
   console.log('PASS live workflow title, 3 ticks, push, held Space, fresh interval, late replies and unmatched period')
 }
 
+async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
+  await panel.evaluate(() => {
+    window.externalUrls = []
+    window.fallbacks = []
+    const request = orca.plugin.request
+    orca.plugin.request = (name, input) => {
+      if (name === 'attendance.workflowOpen') window.fallbacks.push(input)
+      return request(name, input)
+    }
+    orca.shell = {
+      async openExternal(url) {
+        window.externalUrls.push(url)
+        if (window.reason === 'throw') throw Error('unavailable')
+        return { opened: !window.reason, reason: window.reason }
+      }
+    }
+  })
+  const outcomes = [
+    ['', 0],
+    ['cancelled', 0],
+    ['consent-unavailable', 1],
+    ['throw', 2]
+  ]
+  for (const [i, [reason, fallbacks]] of outcomes.entries()) {
+    await panel.evaluate((value) => {
+      window.reason = value
+    }, reason)
+    await panel.click('#workflowCurrent')
+    await panel.waitForFunction((count) => window.externalUrls.length === count, i + 1)
+    const url = await panel.evaluate(() => window.externalUrls.at(-1))
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/\?ticket=[\w-]{43}$/)
+    assert.deepEqual(await panel.evaluate(() => window.fallbacks), Array(fallbacks).fill({}))
+    assert.ok(await panel.isHidden('#toast'))
+  }
+  console.log('PASS panel browser opening, cancellation, unavailable consent and shell error fallback', theme)
+
+  // Opening from the editor must retain a specific round of the multi-round chat.
+  await canvas.evaluate(() => {
+    orca.shell = {
+      async openExternal(url) {
+        window.entry = url
+        return { opened: true }
+      }
+    }
+  })
+  await canvas.click('[data-action="choose:0"]')
+  const open = canvas.locator('#actions [data-action=browser]')
+  assert.equal(await open.innerText(), '浏览器打开 ↗')
+  await open.click()
+  await canvas.waitForFunction(() => !!window.entry)
+  const url = await canvas.evaluate(() => window.entry)
+  const page = await panel.context().newPage()
+  page.setDefaultTimeout(5000)
+  const errors = []
+  page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push(msg.text())
+  })
+  const readCount = reads.length
+  const jumpCount = jumps.length
+  const action = (name) =>
+    page
+      .locator('[data-action="' + name + '"]')
+      .first()
+      .click()
+  // No request interception or injected scripts on this page.
+  await page.goto(url)
+  assert.equal(page.url(), new URL(url).origin + '/')
+  await page.waitForSelector('.node.selected')
+  assert.equal(await page.locator('.node').count(), nodes.length)
+  assert.match(await page.innerText('#subject'), /9003/)
+  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), theme)
+  assert.equal(await page.evaluate(() => orca.locale), 'zh-Hans')
+  assert.equal(await page.locator('[data-action=browser]').count(), 0)
+  assert.equal(await page.evaluate(() => document.cookie), '')
+  assert.equal(await page.evaluate(() => orca.shell), undefined)
+  await action('node:u9003')
+  assert.equal(reads.length, readCount)
+  await page.locator('#inspector [data-action="prompt:msg_2"]').first().click()
+  await page.locator('#body').filter({ hasText: '[REDACTED]' }).waitFor()
+  assert.deepEqual(reads.slice(readCount), ['msg_2'])
+  await action('close')
+  await action('node:u9004')
+  const jumped = page.waitForResponse(
+    (res) => res.url().endsWith('/api/rpc') && res.request().postDataJSON().name === 'attendance.jump'
+  )
+  await action('jump:u9004')
+  assert.equal((await jumped).status(), 200)
+  assert.deepEqual(jumps.slice(jumpCount), [{ kind: 'chat', botId: bot, chatId: 'sound' }])
+  await action('draft')
+  await page.fill('#name', 'Audio format')
+  await page.click('#new button')
+  await action('save')
+  await page.waitForSelector('[data-action="restore:1"]')
+  assert.equal(store.get('workflow.v1.task.u9004').at(-1).checks.at(-1).name, 'Audio format')
+
+  const opposite = theme === 'dark' ? 'light' : 'dark'
+  await panel.evaluate((colorScheme) => {
+    orca.locale = 'en'
+    window.events.theme({ colorScheme })
+  }, opposite)
+  await page.waitForFunction(
+    (expected) =>
+      document.documentElement.lang === 'en' &&
+      document.title === 'Workflow' &&
+      getComputedStyle(document.documentElement).colorScheme === expected,
+    opposite
+  )
+  await panel.evaluate(() => orca.plugin.request('attendance.workflowOpen', { sid: 'sound' }))
+  await page.locator('#subject').filter({ hasText: '9004' }).waitFor()
+  assert.deepEqual(errors, [])
+  await page.close()
+  console.log(
+    'PASS real loopback workflow, ticket redirect, graph, message, jump, draft and SSE updates',
+    theme
+  )
+}
+
 try {
   for (const theme of ['dark', 'light']) {
     const ctx = await browser.newContext({
@@ -402,6 +521,10 @@ try {
     const hook = { dispose() {} }
     let active = 'studio',
       ready = false
+    const jump = async (input) => {
+      jumps.push(input)
+      return { ok: true }
+    }
     const workerArgs = [
       {
         storage: {
@@ -450,7 +573,9 @@ try {
       async () => {
         tabs.add('workflow')
         return true
-      }
+      },
+      jump,
+      (rpc) => workflowServer(rpc, { port: 0 })
     ]
     let stop = workflowHandlers(...workerArgs)
     for (const page of [panel, canvas]) {
@@ -471,16 +596,14 @@ try {
       })
       await page.exposeFunction('request', async (name, input) => {
         if (name === 'attendance.snapshot') return snapshot
-        if (name === 'attendance.jump') {
-          jumps.push(input)
-          return { ok: true }
-        }
+        if (name === 'attendance.jump') return jump(input)
         return handlers.get(name)(input, { panel: { contributionId: 'workflow-board' } })
       })
       await page.addInitScript((theme) => {
         window.events = {}
         window.orca = {
           locale: 'zh-Hans',
+          on: (name, fn) => (window.events[name] = fn),
           plugin: {
             on: (name, fn) => (window.events[name] = fn),
             request: (...args) => window.request(...args)
@@ -667,9 +790,13 @@ try {
       await click('close')
     }
     assert.equal(JSON.stringify([...store]).includes('旁白与字幕'), false)
-    assert.deepEqual(errors, [])
-    stop()
-    await ctx.close()
+    try {
+      await checkBrowser(panel, canvas, theme, reads, jumps, store)
+      assert.deepEqual(errors, [])
+    } finally {
+      stop()
+      await ctx.close()
+    }
     console.log('PASS workflow', theme)
   }
 } finally {

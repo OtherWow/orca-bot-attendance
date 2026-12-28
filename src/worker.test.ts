@@ -1661,7 +1661,7 @@ import { pathToFileURL } from 'node:url'
 async function loadProfileModules(home: string, dataDir: string) {
   for (const file of [
     'source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts',
-    'workflow-worker.ts', 'workflow-data.ts', 'workflow-evidence.ts', 'workflow-model.ts'
+    'workflow-worker.ts', 'workflow-server.ts', 'workflow-data.ts', 'workflow-evidence.ts', 'workflow-model.ts'
   ])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
@@ -8389,4 +8389,279 @@ test('global topology sorts filtered swimlanes and isolates identical session ID
     assert.ok(nodes.every((n) => n.x + n.w <= width && dividers.every((y) => n.y > y || n.y + n.h < y)))
     if (direction === 'TB') assert.equal(width, 244)
   }
+})
+
+import { request as httpRequest } from 'node:http'
+import { stripTypeScriptTypes } from 'node:module'
+import { readFile } from 'node:fs/promises'
+import { workflowServer } from './workflow-server.ts'
+
+async function enterWorkflow(url: string) {
+  const { origin } = new URL(url)
+  const entry = await fetch(url, { redirect: 'manual' })
+  assert.equal(entry.status, 302)
+  assert.equal(entry.headers.get('location'), '/')
+  assert.equal(entry.headers.get('cache-control'), 'no-store')
+  const value = entry.headers.get('set-cookie') || ''
+  assert.match(value, /^orca_wf=[\w-]{43}; HttpOnly; SameSite=Strict; Path=\/$/)
+  const cookie = value.split(';')[0]
+  const headers = { cookie, origin, 'X-Orca-Workflow': '1', 'Content-Type': 'application/json' }
+  const rpc = (name: string, input?: unknown) =>
+    fetch(origin + '/api/rpc', { method: 'POST', headers, body: JSON.stringify({ name, input }) })
+  return { origin, cookie, headers, rpc }
+}
+
+test('workflow server binds on demand, restricts hosts, consumes tickets and serves only the canvas', async () => {
+  let now = 0
+  const server = workflowServer(() => null, { port: 0, clock: () => now })
+  assert.throws(() => server.issueEntryUrl())
+  await Promise.all([server.ensureRunning(), server.ensureRunning()])
+  const url = server.issueEntryUrl()
+  const second = workflowServer(() => null, { port: Number(new URL(url).port) })
+  try {
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/\?ticket=[\w-]{43}$/)
+    const { origin, cookie } = await enterWorkflow(url)
+    await second.ensureRunning()
+    assert.notEqual(new URL(second.issueEntryUrl()).origin, origin)
+    const get = (path: string) => fetch(origin + path, { headers: { cookie } })
+    for (const path of [
+      '/',
+      '/workflow.ts',
+      '/api/events',
+      '/api/rpc',
+      '/?ticket=invalid',
+      new URL(url).search
+    ])
+      assert.equal(
+        (await fetch(origin + path, { method: path === '/api/rpc' ? 'POST' : 'GET', redirect: 'manual' }))
+          .status,
+        403
+      )
+    assert.equal((await fetch(url, { redirect: 'manual', headers: { cookie } })).status, 302)
+    const expired = server.issueEntryUrl()
+    now += 60_000
+    assert.equal((await fetch(expired, { redirect: 'manual' })).status, 403)
+    const oldest = server.issueEntryUrl()
+    for (let i = 0; i < 16; i++) server.issueEntryUrl()
+    assert.equal((await fetch(oldest, { redirect: 'manual' })).status, 403)
+    // Preserve the raw path and Host header, both of which fetch can rewrite.
+    const status = (path: string, host = new URL(url).host) =>
+      new Promise<number | undefined>((resolve, reject) => {
+        httpRequest(origin, { path, headers: { host, cookie } }, (res) => {
+          assert.equal(res.socket.remoteAddress, '127.0.0.1')
+          res.resume()
+          resolve(res.statusCode)
+        })
+          .on('error', reject)
+          .end()
+      })
+    assert.equal(await status('/', 'other.invalid'), 403)
+    for (const path of [
+      '/worker.ts',
+      '/../orca-plugin.json',
+      '/%2e%2e/workflow.ts',
+      '/src/workflow.ts',
+      '/a/../workflow.ts'
+    ])
+      assert.equal(await status(path), 404)
+    server.setAppearance('light', 'zh-Hant')
+    const page = await get('/')
+    assert.equal(page.headers.get('content-type'), 'text/html; charset=utf-8')
+    assert.equal(page.headers.get('cache-control'), 'no-store')
+    assert.match(page.headers.get('content-security-policy') || '', /frame-ancestors 'none'/)
+    const html = await page.text()
+    assert.ok(html.includes('<html lang="zh-Hant" class="light">'))
+    assert.match(html, /<script src="\/bridge.js"><\/script>\s*<script type="module" src=".\/workflow.ts">/)
+    for (const file of ['workflow.ts', 'workflow-model.ts', 'i18n.ts', 'locales.ts']) {
+      const js = await get('/' + file)
+      assert.equal(js.headers.get('content-type'), 'text/javascript; charset=utf-8')
+      assert.equal(js.headers.get('cache-control'), 'no-store')
+      assert.equal(
+        await js.text(),
+        stripTypeScriptTypes(await readFile(new URL(file, import.meta.url), 'utf8'))
+      )
+    }
+  } finally {
+    second.dispose()
+    server.dispose()
+  }
+})
+
+test('disposing during a bind cannot leave an old workflow listener running after restart', async () => {
+  const server = workflowServer(() => null, { port: 0 })
+  try {
+    const start = server.ensureRunning()
+    server.dispose()
+    await Promise.all([assert.rejects(start), server.ensureRunning()])
+    await enterWorkflow(server.issueEntryUrl())
+  } finally {
+    server.dispose()
+  }
+})
+
+test('workflow RPC enforces origin, custom header, JSON, method and byte limits and hides errors', async () => {
+  let calls = 0
+  const server = workflowServer(
+    () => {
+      calls++
+      throw Error('private diagnostics')
+    },
+    { port: 0 }
+  )
+  try {
+    await server.ensureRunning()
+    const { rpc, origin, headers, cookie } = await enterWorkflow(server.issueEntryUrl())
+    const post = (headers: Record<string, string>, body = '{"name":"attendance.workflowTarget"}') =>
+      fetch(origin + '/api/rpc', { method: 'POST', headers, body })
+    assert.equal((await post({ cookie, origin, 'Content-Type': 'application/json' })).status, 403)
+    assert.equal((await post({ ...headers, origin: 'https://other.invalid' })).status, 403)
+    assert.equal((await post({ ...headers, 'Content-Type': 'text/plain' })).status, 403)
+    assert.equal((await post(headers, '{')).status, 400)
+    assert.equal((await rpc('attendance.workflowOpen')).status, 404)
+    assert.equal((await rpc('constructor')).status, 404)
+    assert.equal((await rpc('attendance.workflowGraph', { id: '測'.repeat(90000) })).status, 413)
+    assert.equal(calls, 0)
+    const error = await rpc('attendance.workflowTarget')
+    assert.equal(error.status, 500)
+    assert.deepEqual(await error.json(), { ok: false, error: 'request_failed' })
+    assert.equal(calls, 1)
+  } finally {
+    server.dispose()
+  }
+})
+
+test('workflow idle shutdown waits for SSE disconnect, rotates sessions and disposes immediately', async () => {
+  const server = workflowServer(() => null, { port: 0, idleMs: 120 })
+  try {
+    await server.ensureRunning()
+    const { origin, cookie } = await enterWorkflow(server.issueEntryUrl())
+    const events = await fetch(origin + '/api/events', { headers: { cookie } })
+    assert.equal(events.headers.get('content-type'), 'text/event-stream; charset=utf-8')
+    await delay(220)
+    assert.equal((await fetch(origin, { headers: { cookie } })).status, 200)
+    await events.body!.cancel()
+    await delay(250)
+    await assert.rejects(fetch(origin))
+    await server.ensureRunning()
+    const next = await enterWorkflow(server.issueEntryUrl())
+    assert.notEqual(next.cookie, cookie)
+    assert.equal((await fetch(next.origin, { headers: { cookie } })).status, 403)
+    server.dispose()
+    await assert.rejects(fetch(next.origin))
+  } finally {
+    server.dispose()
+  }
+})
+
+test('browser RPC shares graph scope, draft versions and the live worktree jump executor', async () => {
+  const host = mockHost({
+    results: {
+      'agents.list': {
+        agents: [
+          {
+            sessionId: testId(7),
+            terminalId: 'exact',
+            agent: 'codex',
+            state: 'working',
+            title: null,
+            stateStartedAt: t
+          }
+        ]
+      },
+      'terminal.focus': { focused: true }
+    }
+  })
+  const item = { ...wfRound(9003, 10, 50), sid: testId(7), bot: a.bot }
+  const next = { ...item, id: 'next', dispatch: 'next' }
+  const reads: string[] = []
+  let launches = 0
+  let server!: ReturnType<typeof workflowServer>
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => dispatchedInput(),
+          () => t,
+          0,
+          async () => ({ hosts: ['local'], omitted: [], partial: false, rows: [] }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (jump) =>
+            workflowHandlers(
+              orca,
+              {
+                focus: async () => item.sid,
+                match: async (targets) => targets.map((target) => associate([item, next], target)),
+                graph: async () =>
+                  ({
+                    nodes: [item],
+                    messages: [{ id: 'msg_a' }],
+                    receiptDir: join('profile', 'bot-attendance-receipts')
+                  }) as unknown as Graph,
+                message: async (id) => {
+                  reads.push(id)
+                  return letter({ body: 'private mail', delivered: 'yes' })
+                }
+              },
+              async () => {
+                launches++
+                return true
+              },
+              jump,
+              (rpc) => (server = workflowServer(rpc, { port: 0 }))
+            )
+        )
+      }
+    },
+    { host }
+  )
+  try {
+    assert.equal(await worker.command('openWorkflowBoard'), '✓')
+    assert.throws(() => server.issueEntryUrl())
+    const { url } = await worker.request('attendance.workflowBrowser', { uid: item.uid, id: item.id })
+    assert.equal(launches, 1)
+    const { rpc } = await enterWorkflow(url)
+    const target = await worker.request('attendance.workflowTarget')
+    assert.deepEqual(target.choices, [item])
+    assert.deepEqual(await (await rpc('attendance.workflowTarget')).json(), { ok: true, output: target })
+    const message = async (id: string) => (await rpc('attendance.workflowMessage', { id })).json()
+    assert.deepEqual(await message('msg_a'), { ok: true, output: letter() })
+    assert.equal((await rpc('attendance.workflowGraph', { id: next.id })).status, 500)
+    const response = await rpc('attendance.workflowGraph', { id: item.id })
+    assert.equal(response.status, 200)
+    const { output } = (await response.json()) as { output: string }
+    const { inflateRawSync } = await import('node:zlib')
+    const graph = JSON.parse(inflateRawSync(Buffer.from(output, 'base64')).toString())
+    assert.equal(graph.receiptDir, 'bot-attendance-receipts')
+    assert.deepEqual(await message('msg_other'), { ok: true, output: letter() })
+    assert.deepEqual(await message('msg_a'), {
+      ok: true,
+      output: letter({ body: 'private mail', delivered: 'yes' })
+    })
+    assert.deepEqual(reads, ['msg_a'])
+    const draft = {
+      scope: 'task' as const,
+      id: item.id,
+      base: 0,
+      checks: [{ name: 'lint', mode: 'block' as const }]
+    }
+    assert.equal((await rpc('attendance.workflowDraft', draft)).status, 200)
+    await assert.rejects(worker.request('attendance.workflowDraft', draft))
+    const req = { kind: 'chat', botId: item.bot, chatId: item.sid }
+    assert.deepEqual(await (await rpc('attendance.jump', req)).json(), { ok: true, output: { ok: true } })
+    assert.deepEqual(host.callsOf('agents.list'), [{ workspaceId: 'project:worktree' }])
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'exact' }])
+    await worker.request('attendance.workflowOpen', { sid: item.sid })
+    assert.deepEqual(await message('msg_a'), { ok: true, output: letter() })
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
+  assert.throws(() => server.issueEntryUrl())
 })

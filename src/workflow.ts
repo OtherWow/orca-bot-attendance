@@ -206,6 +206,7 @@ function toolbar() {
   $('title').textContent = t('wfTitle')
   $('subject').textContent = task(node(g.selected)) + '   /   ' + node(g.selected).title
   $('actions').innerHTML =
+    (orca.shell?.openExternal ? btn('browser', t('wfOpenBrowser')) : '') +
     (target.choices.length > 1 ? btn('choose', t('wfChoose')) : '') +
     btn('reload', '↻', 'title="' + t('wfReload') + '"') +
     btn('code', t('wfCode'), 'aria-pressed="false"') +
@@ -1011,6 +1012,17 @@ async function action(value: string) {
   if (name === 'choose') return id ? load(target.choices[Number(id)].id) : choose()
   if (name === 'reload') return load(graph!.selected)
   if (name === 'open') return load(id)
+  if (name === 'browser' && orca.shell?.openExternal) {
+    const { id, uid, sid } = node(graph!.selected)
+    const { url } = await orca.plugin.request('attendance.workflowBrowser', {
+      id, uid, sid,
+      theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
+      locale: orca.locale
+    })
+    const out = await orca.shell.openExternal(url)
+    if (!out?.opened && out?.reason !== 'cancelled') notify()
+    return
+  }
   if (name === 'jump') {
     const n = node(id)
     const result = await orca.plugin.request('attendance.jump', {
@@ -1097,9 +1109,13 @@ document.addEventListener('keydown', (e) => {
   }
 })
 orca.plugin.on('attendance.workflowChanged', () => void readTarget().catch(() => notify()))
-orca.on?.('theme', () => {
+orca.on?.('theme', ({ colorScheme }) => {
+  if (orca.shell?.openExternal)
+    void orca.plugin.request('attendance.workflowAppearance', { theme: colorScheme, locale: orca.locale }).catch(() => {})
   if (ui.locale !== createI18n(orca.locale).locale) {
     ui = createI18n(orca.locale)
+    document.documentElement.lang = ui.locale
+    document.title = $('title').textContent = t('wfTitle')
     if (graph) {
       toolbar()
       draw()

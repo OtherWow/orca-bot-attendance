@@ -1796,6 +1796,17 @@ function tipNotes(list: PieceInfo[]) {
   return notes.size ? `<div class="tip-note">${esc([...notes].join(' · '))}</div>` : ''
 }
 async function openWorkflow(target = {}) {
+  if (orca.shell?.openExternal) {
+    try {
+      const { url } = await orca.plugin.request('attendance.workflowBrowser', {
+        ...target,
+        theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
+        locale: orca.locale
+      })
+      const out = await orca.shell.openExternal(url)
+      if (out?.opened === true || out?.reason === 'cancelled') return
+    } catch { /* The browser or worker may be unavailable. Try the built-in editor. */ }
+  }
   try {
     if (await orca.plugin.request('attendance.workflowOpen', target)) return
   } catch { /* The installed worker may still be restarting. */ }
@@ -3759,10 +3770,12 @@ function restoreVisibleAction(action: ReturnType<typeof visibleAction>) {
   if (rect.top !== action.rect.top || rect.bottom !== action.rect.bottom || !centerHit(active, rect))
     active.scrollIntoView({ block: 'nearest' })
 }
-function refreshLanguage() {
+function refreshLanguage(theme?: 'light' | 'dark') {
   const raw = orca.locale
   const locale = resolveLocale(raw)
   const changed = bridgeReady && typeof raw === 'string' && !!raw.trim() && observed !== locale
+  if (orca.shell?.openExternal && (theme || changed))
+    void orca.plugin.request('attendance.workflowAppearance', { theme, locale: raw }).catch(() => {})
   if (changed) {
     const localeAt = observed
       ? Math.max(Math.round((frameTime + performance.now()) * 1000), (latestLocale?.localeAt ?? 0) + 1)
@@ -3792,8 +3805,8 @@ function refreshLanguage() {
 applyPopoverWidth(DEFAULT_POPOVER_WIDTH)
 translateFrame()
 render()
-orca.on?.('theme', () => {
-  if (refreshLanguage()) void sync()
+orca.on?.('theme', (event) => {
+  if (refreshLanguage(event?.colorScheme)) void sync()
 })
 if (orca.storage) {
   void viewMode.read()

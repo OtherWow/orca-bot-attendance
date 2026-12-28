@@ -4,7 +4,7 @@ import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
 import { workflowHandlers } from './workflow-worker.ts'
 import { updater, type UpdateState } from './update.ts'
-import type { JsonValue } from 'orca'
+import type { JsonValue, PluginRequests } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
 import { apply, empty, hostName, isCurrentWarning, observe, statusBarSummary, GAP, type Book } from './model.ts'
@@ -145,6 +145,8 @@ export function peerDelay(failures: number, active: boolean, recentOpen: boolean
   if (stable >= 2) return active ? 25_000 : 27_000
   return active ? 15_000 : 22_000
 }
+type JumpReq = PluginRequests['attendance.jump']['input']
+type JumpResult = PluginRequests['attendance.jump']['output']
 export function start(
   orca: OrcaWorkerApi,
   read: (force?: boolean, profileChanged?: boolean) => Promise<Inputs>,
@@ -159,7 +161,8 @@ export function start(
     open?: (target: string, sidebar?: boolean) => Promise<boolean>
   },
   readDirectory?: typeof botDirectory,
-  reopenChat?: typeof reopenLocalBotChat
+  reopenChat?: typeof reopenLocalBotChat,
+  setupWorkflow?: (jump: (req: JumpReq) => Promise<JumpResult>) => () => void
 ) {
   // The worker has no locale API. Keep the newest observation in memory only.
   let latestLocale: LocaleReport | undefined
@@ -705,8 +708,6 @@ export function start(
     await Promise.all([refresh(true), pollPeers(true)])
     return JSON.parse(JSON.stringify(snapshot())) as Book
   })
-  type JumpReq = { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string }
-  type JumpResult = { ok: boolean; reason?: string; fallback?: 'workspace' }
   type JumpWaiter = {
     signal?: AbortSignal
     resolve: (res: JumpResult) => void
@@ -1010,13 +1011,13 @@ export function start(
         if (reuseWaiters && reuseResult) settleAllWaiters(reuseWaiters, reuseResult)
       })
   }
-  const jump = orca.panels.handle('attendance.jump', async (req, ctx) => {
+  const requestJump = async (req: JumpReq, signal?: AbortSignal): Promise<JumpResult> => {
     if (!req || typeof req !== 'object') return { ok: false, reason: 'invalid' }
     if (req.kind !== 'bot' && req.kind !== 'group' && req.kind !== 'chat') {
       return { ok: false, reason: 'invalid' }
     }
     if (stopped) return { ok: false, reason: 'superseded' }
-    if (ctx?.signal?.aborted) return { ok: false, reason: 'cancelled' }
+    if (signal?.aborted) return { ok: false, reason: 'cancelled' }
     const targetKey = JSON.stringify([
       req.kind,
       typeof req.botId === 'string' ? req.botId : '',
@@ -1024,12 +1025,12 @@ export function start(
       typeof req.chatId === 'string' ? req.chatId : ''
     ])
     if (!activeJump) {
-      const { waiter, promise } = createJumpWaiter(ctx?.signal)
+      const { waiter, promise } = createJumpWaiter(signal)
       startJump(targetKey, req, [waiter])
       return promise
     }
     if (!pendingJump && !activeJump.superseded && activeJump.key === targetKey) {
-      const { waiter, promise } = createJumpWaiter(ctx?.signal)
+      const { waiter, promise } = createJumpWaiter(signal)
       activeJump.waiters.push(waiter)
       return promise
     }
@@ -1037,7 +1038,7 @@ export function start(
     if (pendingJump) {
       if (pendingJump.key === targetKey) {
         const queued = pendingJump
-        const { waiter, promise } = createJumpWaiter(ctx?.signal, () => {
+        const { waiter, promise } = createJumpWaiter(signal, () => {
           if (pendingJump === queued && !hasLiveWaiter(queued.waiters)) {
             pendingJump = null
           }
@@ -1050,7 +1051,7 @@ export function start(
       settleAllWaiters(supersededPending.waiters, { ok: false, reason: 'superseded' })
     }
     const queued: PendingJump = { key: targetKey, req, waiters: [] }
-    const { waiter, promise } = createJumpWaiter(ctx?.signal, () => {
+    const { waiter, promise } = createJumpWaiter(signal, () => {
       if (pendingJump === queued && !hasLiveWaiter(queued.waiters)) {
         pendingJump = null
       }
@@ -1058,7 +1059,9 @@ export function start(
     queued.waiters.push(waiter)
     pendingJump = queued
     return promise
-  })
+  }
+  const jump = orca.panels.handle('attendance.jump', (req, ctx) => requestJump(req, ctx?.signal))
+  const disposeWorkflow = setupWorkflow?.(requestJump)
   const subscription = orca.events.on('agent.status.changed', async (e) => {
     const sid = sessionFromPane(e.paneKey)
     if (!sid || stopped) return
@@ -1147,6 +1150,7 @@ export function start(
     packed.dispose()
     handle.dispose()
     manual.dispose()
+    disposeWorkflow?.()
     jump.dispose()
     subscription.dispose()
     filterSubscription?.dispose()
@@ -1155,8 +1159,7 @@ export function start(
 }
 let close: (() => Promise<void>) | undefined
 export default function activate(orca: OrcaWorkerApi) {
-  const disposeWorkflow = workflowHandlers(orca)
-  const disposeDashboard = start(
+  close = start(
     orca,
     localReader(),
     Date.now,
@@ -1167,12 +1170,9 @@ export default function activate(orca: OrcaWorkerApi) {
     undefined,
     undefined,
     botDirectory,
-    reopenLocalBotChat
+    reopenLocalBotChat,
+    (jump) => workflowHandlers(orca, undefined, undefined, jump)
   )
-  close = async () => {
-    disposeWorkflow()
-    await disposeDashboard()
-  }
 }
 export async function deactivate() {
   await close?.()
