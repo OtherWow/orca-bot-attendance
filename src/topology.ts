@@ -99,7 +99,8 @@ export function buildBotTopology(
       }
     } else if (local && !s.worker && s.sid) {
       // A new turn in a shared chat need not belong to its pending items.
-      const chatMatches = visible.filter((item) => item.chatId === s.sid)
+      // A hidden item still makes the match ambiguous.
+      const chatMatches = items.filter((item) => item.chatId === s.sid)
       const chatWorking = chatMatches.filter((item) => item.status === 'working')
       if (chatWorking.length === 1) parent = visible.indexOf(chatWorking[0])
       else if (!active && chatMatches.length === 1) parent = visible.indexOf(chatMatches[0])
@@ -128,8 +129,8 @@ export function buildBotTopology(
   for (const s of row.waiting) add(s, false)
   execs.sort(
     (a, b) =>
-      Number(a.parentId === 'bot') - Number(b.parentId === 'bot') ||
       Number(b.status === 'working') - Number(a.status === 'working') ||
+      Number(a.parentId === 'bot') - Number(b.parentId === 'bot') ||
       (a.since || now) - (b.since || now)
   )
   return {
@@ -150,7 +151,7 @@ export function buildBotTopology(
   }
 }
 
-type Tier = 'bot' | 'tasks' | 'exec'
+type Tier = 'bot' | 'exec' | 'tasks'
 type Placed = TopoNode & { x: number; y: number; w: number; h: number }
 type Header = { tier: Tier; x: number; y: number; w: number }
 export type TopoEdge = {
@@ -196,7 +197,7 @@ export function layoutGlobalTopology(
 ) {
   const vertical = direction === 'TB'
   const three = graph.tasks > 0 && graph.execs > 0
-  const widths = three ? [164, 224, 232] : [172, 276]
+  const widths = three ? [164, 232, 224] : [172, 276]
   const gap = three ? 44 : 52
   const pad = three ? 14 : 12
   const width = vertical
@@ -210,8 +211,8 @@ export function layoutGlobalTopology(
   const h = 58
   const pitch = h + 10
   const tiers: Tier[] = ['bot']
-  if (graph.tasks) tiers.push('tasks')
   if (graph.execs) tiers.push('exec')
+  if (graph.tasks) tiers.push('tasks')
   let height = 0
   if (!vertical && graph.lanes.length) {
     tiers.forEach((tier, i) => headers.push({ tier, x: columns[i], y: 12, w: widths[i] }))
@@ -222,58 +223,88 @@ export function layoutGlobalTopology(
       dividers.push(height + 9)
       height += 18
     }
-    const children = (id: string) => execs.filter((e) => e.parentId === id)
+    // Keep executions for the same item together. Multiple executions share one item card.
+    const groups = tasks.map((task) => ({ task, runs: execs.filter((e) => e.parentId === task.id) }))
+    const linked = groups.filter((group) => group.runs.length)
+    const independent = groups.filter((group) => !group.runs.length)
+    const rows = execs.length + independent.length
+    // In vertical mode reserve the right gutter for links between the two stacked sections.
+    const railGap = 6
+    const gutter = linked.length ? (linked.length + 1) * railGap : 0
     const prefix = 'lane-' + index + '-'
-    const place = (node: TopoNode, depth: number, row: number) => {
-      const col = node.kind === 'bot' ? 0 : node.kind === 'task' ? 1 : tiers.length - 1
-      const x = vertical ? depth * 24 : columns[col]
-      const w = vertical ? width - x : widths[col]
-      if (vertical && (headers.at(-1)?.tier !== tiers[col] || headers.at(-1)?.x !== x)) {
-        headers.push({ tier: tiers[col], x, w, y: height + 6 })
+    const place = (node: TopoNode, row: number) => {
+      const tier = node.kind === 'bot' ? 'bot' : node.kind === 'task' ? 'tasks' : 'exec'
+      const col = tiers.indexOf(tier)
+      const x = vertical ? (tier === 'bot' ? 0 : 24) : columns[col]
+      const w = vertical ? (tier === 'bot' ? width : width - x - gutter) : widths[col]
+      if (vertical && headers.at(-1)?.tier !== tier) {
+        headers.push({ tier, x, w, y: height + 6 })
         height += 28
       }
       const y = vertical ? height : height + row * pitch
       const link =
         node.kind === 'bot' ? { more: overflowTasks + overflowExecs } : { parentId: prefix + node.parentId }
-      nodes.push({ ...node, ...link, id: prefix + node.id, x, y, w, h })
+      const placed = { ...node, ...link, id: prefix + node.id, x, y, w, h }
+      nodes.push(placed)
       if (vertical) height += pitch
+      return placed
     }
-    const direct = children(bot.id)
-    const branches = tasks.map((task) => ({ task, leaves: children(task.id) }))
-    const rows = branches.reduce((sum, branch) => sum + Math.max(1, branch.leaves.length), direct.length)
-    place(bot, 0, (rows - 1) / 2)
+    const connect = (from: Placed, to: Placed, track = 0) => {
+      if (to.kind === 'bot') return
+      const kind = to.kind === 'task' ? 'owns' : to.kind === 'chat' ? 'chat' : 'executes'
+      const down = vertical && from.kind === 'bot'
+      const x1 = from.x + (down ? 11 : from.w)
+      const y1 = from.y + (down ? h : h / 2)
+      const x2 = to.x
+      const y2 = to.y + h / 2
+      const start = `M ${x1} ${y1}`
+      const dx = Math.round(gap * 0.52)
+      let d: string
+      if (down) {
+        d = `${start} L ${x1} ${y2 - 7} Q ${x1} ${y2} ${x1 + 7} ${y2} L ${x2} ${y2}`
+      } else if (vertical) {
+        const rail = x1 + 9 + track * railGap
+        d =
+          `${start} L ${rail - 6} ${y1} Q ${rail} ${y1} ${rail} ${y1 + 6}` +
+          ` L ${rail} ${y2 - 6} Q ${rail} ${y2} ${rail - 6} ${y2} L ${x2 + to.w} ${y2}`
+      } else if (from.kind === 'bot' && to.kind === 'task' && execs.length) {
+        // Pass below the live cards, then fan out from a single rail beside the items.
+        const freeY = height + execs.length * pitch + h / 2
+        const rail = x2 - dx
+        d = `${start} C ${x1 + dx} ${y1}, ${x1 + dx} ${freeY}, ${columns[1] - 4} ${freeY}`
+        if (y2 > freeY) {
+          d +=
+            ` L ${rail - 7} ${freeY} Q ${rail} ${freeY} ${rail} ${freeY + 7}` +
+            ` L ${rail} ${y2 - 7} Q ${rail} ${y2} ${rail + 7} ${y2}`
+        }
+        d += ` L ${x2} ${y2}`
+      } else {
+        d = `${start} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+      }
+      edges.push({ from: from.id, to: to.id, kind, working: to.status === 'working', x1, y1, d })
+    }
+    // Keep the Bot centered on live activity even when there is a long queue of pending items.
+    const root = place(bot, ((execs.length || rows) - 1) / 2)
     let row = 0
-    for (const { task, leaves } of branches) {
-      const size = Math.max(1, leaves.length)
-      place(task, 1, row + (size - 1) / 2)
-      leaves.forEach((leaf, i) => place(leaf, 2, row + i))
-      row += size
+    const placeRun = (run: Exec) => {
+      const node = place(run, row++)
+      connect(root, node)
+      return node
     }
-    // Reserve a clear horizontal corridor under every task for direct branches.
-    for (const leaf of direct) place(leaf, 1, row++)
+    const branches = linked.map(({ task, runs }) => {
+      const first = row
+      const sources = runs.map(placeRun)
+      return { task, sources, center: first + (sources.length - 1) / 2 }
+    })
+    for (const run of execs) if (run.parentId === bot.id) placeRun(run)
+    branches.forEach(({ task, center, sources }, i) => {
+      const item = place(task, center)
+      for (const source of sources) connect(source, item, i)
+    })
+    for (const { task } of independent) connect(root, place(task, row++))
     if (!vertical) height += rows * pitch
     height -= pitch - h // No trailing gap inside a lane.
   })
   if (height) height += 12
-  const byId = new Map(nodes.map((n) => [n.id, n]))
-  for (const node of nodes) {
-    if (node.kind === 'bot') continue
-    const parent = byId.get(node.parentId)!
-    const kind = node.kind === 'task' ? 'owns' : node.kind === 'chat' ? 'chat' : 'executes'
-    const bypass = !vertical && three && parent.kind === 'bot' && node.kind !== 'task'
-    const x1 = parent.x + (vertical ? 11 : parent.w)
-    const y1 = parent.y + (vertical ? h : h / 2)
-    const x2 = node.x
-    const y2 = node.y + h / 2
-    const dx = Math.round(gap * 0.52)
-    const gutterX = x1 + dx
-    const start = `M ${x1} ${y1}`
-    const d = vertical
-      ? `${start} L ${x1} ${y2 - 7} Q ${x1} ${y2} ${x1 + 7} ${y2} L ${x2} ${y2}`
-      : bypass
-        ? `${start} C ${gutterX} ${y1}, ${gutterX} ${y2}, ${columns[1] - 4} ${y2} L ${x2} ${y2}`
-        : `${start} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
-    edges.push({ from: parent.id, to: node.id, kind, working: node.status === 'working', x1, y1, d })
-  }
   return { width, height, headers, nodes, edges, dividers }
 }

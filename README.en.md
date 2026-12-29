@@ -6,7 +6,7 @@ See when bots worked, what they are doing and how much time they have logged tod
 
 ## What’s new in v1.6.3
 
-Use **Gantt | Topology** in the board toolbar to switch between today’s work history and a live view of bots with activity or open tasks. Each bot has its own swimlane. Follow **Bot → Tasks → Workers** to see who’s handling each task. Active chats connect directly to the bot. Timers update every second. Choose **Horizontal** for a wide window or **Vertical** for a narrow sidebar.
+Use **Gantt | Topology** in the board toolbar to switch between today’s work history and a live view of bots with activity or open tasks. Each bot has its own swimlane. Follow **Bot → Live chats & workers → Tracked items** to see what each bot is doing. Several chats or workers can point to the same item. Items without a clear match appear separately and connect directly to the bot. Timers update every second. Choose **Horizontal** for a wide window or **Vertical** for a narrow sidebar.
 
 Hover over a node or focus it with Tab to highlight its upstream and downstream connections. Click a bot to see its last 30 days of work. Click a local task, worker or chat to jump to its window. For a worker running in a project worktree, the plugin first tries to focus the session in that worktree.
 

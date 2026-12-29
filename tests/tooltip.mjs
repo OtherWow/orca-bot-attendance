@@ -505,7 +505,7 @@ try {
     await load(globalLive)
     assert.equal(await stage.locator('.topo-bot').count(), 3)
     assert.equal(await stage.locator('.topo-node').count(), 14)
-    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 11)
+    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 12)
     assert.equal(await stage.locator('.topo-pulse animateMotion mpath').count(), 5)
     assert.equal(await stage.locator('div.topo-node .topo-host').count(), 2)
     assert.equal(await stage.locator('.paused .topo-pulse').count(), 0)
@@ -513,12 +513,18 @@ try {
     assert.match(await stage.locator('div.topo-worker .topo-detail').textContent(), /受阻/)
     assert.equal(await stage.locator('div.topo-node[data-jump-kind]').count(), 0)
     const linkedChat = stage.locator('.topo-chat[data-jump-chat="notes"]')
-    const parent = await stage.locator('.topo-task').filter({ hasText: '#89' }).getAttribute('data-topo-id')
-    const child = await linkedChat.getAttribute('data-topo-id')
-    const link = stage.locator(`.topo-edge-group.topo-chat[data-from="${parent}"][data-to="${child}"]`)
-    assert.equal(await link.locator('.topo-pulse').count(), 1)
+    const item = stage.locator('.topo-task').filter({ hasText: '#89' })
+    const targetItem = await item.getAttribute('data-topo-id')
+    const chatId = await linkedChat.getAttribute('data-topo-id')
+    const link = stage.locator(`.topo-edge-group.topo-owns[data-from="${chatId}"][data-to="${targetItem}"]`)
+    assert.equal(await stage.locator(`.topo-owns[data-to="${targetItem}"]`).count(), 2)
+    assert.equal(
+      await stage.locator(`.topo-chat[data-from$="-bot"][data-to="${chatId}"] .topo-pulse`).count(),
+      1
+    )
     assert.doesNotMatch(await link.locator('path').getAttribute('d'), / L /)
-    assert.equal(await stage.locator('.topo-chat[data-from$="-bot"] path[d*=" L "]').count(), 3)
+    assert.equal(await stage.locator('.topo-chat[data-from$="-bot"] path[d*=" L "]').count(), 0)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"] path[d*=" L "]').count(), 2)
     const amber = await stage
       .locator('.topo-executes.paused path')
       .evaluate((p) => getComputedStyle(p).stroke)
@@ -545,11 +551,11 @@ try {
           window.themeChanged()
         }, locale)
         const dict = dictionaries[locale]
-        if (dir === 'LR') {
-          assert.deepEqual(await stage.locator('.topo-tier').allTextContents(), [
-            dict.topoTierBot, dict.topoTierTasks, dict.topoTierExec
-          ])
-        }
+        const tiers = [dict.topoTierBot, dict.topoTierExec, dict.topoTierTasks]
+        assert.deepEqual(
+          await stage.locator('.topo-tier').allTextContents(),
+          dir === 'LR' ? tiers : [...tiers, ...tiers, ...tiers.slice(0, 2)]
+        )
         for (const [selector, label] of [
           ['[data-jump-chat="worker"]', dict.topoWorkerLive],
           ['.topo-chat[data-jump-chat="notes"]', dict.topoChatLive],
@@ -563,6 +569,15 @@ try {
         await stage.evaluate((el) => {
           const rect = el.getBoundingClientRect()
           const nodes = [...el.querySelectorAll('.topo-node')].map((n) => n.getBoundingClientRect())
+          for (const path of el.querySelectorAll('.topo-edge-group path')) {
+            const length = path.getTotalLength()
+            for (let i = 1; i < length; i += 3) {
+              const p = path.getPointAtLength(i)
+              const x = rect.x + p.x,
+                y = rect.y + p.y
+              if (nodes.some((n) => x > n.left && x < n.right && y > n.top && y < n.bottom)) return false
+            }
+          }
           return nodes.every(
             (a, i) =>
               a.left >= rect.left &&
@@ -632,11 +647,28 @@ try {
     await linkedChat.hover()
     assert.equal(await link.evaluate((el) => el.classList.contains('is-topo-active')), true)
     assert.deepEqual(await stage.locator('.is-topo-active .topo-number').allTextContents(), ['#89'])
+    await item.hover()
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 4)
+    assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 4)
     await page.mouse.move(1, 1)
     await stage.locator('[data-open-bot="' + bot + '"]').focus()
     await page.keyboard.press('Tab')
-    assert.equal(await stage.locator('button.topo-task:focus.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('button.topo-worker:focus.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 1)
     assert.equal(await stage.locator('.topo-worker.is-topo-active').count(), 1)
+    const pending = stage.locator('[data-topo-task="85"]')
+    await pending.focus()
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 2)
+    assert.equal(await stage.locator('.topo-chat.is-topo-active, .topo-worker.is-topo-active').count(), 0)
+    await page.evaluate(() => {
+      window.orca.locale = 'en'
+      window.themeChanged()
+    })
+    await stage.locator('[data-topo-task="85"]:focus').waitFor()
+    await page.evaluate(() => {
+      window.orca.locale = 'zh-Hans'
+      window.themeChanged()
+    })
     for (const [selector, expected] of [
       ['[data-jump-chat="worker"]', { kind: 'chat', botId: bot, chatId: 'worker' }],
       ['[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item' }],
@@ -656,6 +688,40 @@ try {
     await page.emulateMedia({ reducedMotion: 'reduce' })
     assert.equal(await stage.locator('.topo-pulse:visible').count(), 0)
     await page.emulateMedia({ reducedMotion: 'no-preference' })
+    // A single live chat can share its window with a full queue of pending items.
+    await load({
+      ...live,
+      sessions: [branch('home', 86)],
+      sessionMeta: { home: { title: 'Home' } },
+      activeItems: [
+        '确认验收范围',
+        '选择发布窗口',
+        '确认设计稿',
+        '复核测试结果',
+        '检查发布说明',
+        '确认后续安排'
+      ].map((title, i) => ({
+        bot,
+        uid: 'pending-' + i,
+        number: 106 - i,
+        chatId: 'home',
+        group: '',
+        title,
+        status: 'needs_you'
+      }))
+    })
+    const home = stage.locator('.topo-chat[data-jump-chat="home"]')
+    const root = stage.locator('.topo-bot')
+    assert.equal((await root.boundingBox()).y, (await home.boundingBox()).y)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"]').count(), 6)
+    await home.hover()
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 2)
+    assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 0)
+    await page.mouse.move(1, 1)
+    await stage.screenshot({
+      path: '.dev/topology-pending-' + (light ? 'light' : 'dark') + '.png',
+      animations: 'disabled'
+    })
     await load(globalLive)
     await page.click('#filter')
     await page.fill('#search', 'Iris')

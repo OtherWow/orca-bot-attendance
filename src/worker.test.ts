@@ -8758,6 +8758,17 @@ test('topology links a chat to the only working item and never guesses from shar
 
   b.activeItems = [working, { ...waiting, status: 'working' }]
   assert.equal(build().execs[0].parentId, 'bot')
+  // The second working item in this chat can be outside the six visible cards.
+  b.activeItems.push(
+    ...Array.from({ length: 5 }, (_, i) => ({
+      ...working,
+      uid: 'other-' + i,
+      number: 90 + i,
+      chatId: 'other-' + i
+    }))
+  )
+  assert.equal(build().overflowTasks, 1)
+  assert.equal(build().execs[0].parentId, 'bot')
   b.activeItems = [working, waiting].map((item) => ({ ...item, status: 'needs_you' }))
   assert.equal(build().execs[0].parentId, 'bot')
   b.activeItems = [waiting]
@@ -8778,7 +8789,39 @@ test('topology links a chat to the only working item and never guesses from shar
   assert.equal(build().execs[0].parentId, 'bot')
 })
 
-test('topology keeps worker links explicit and routes only direct chats below all task lanes', () => {
+test('topology keeps live chats next to their bot and pending items on an independent branch', () => {
+  const b = run()
+  b.sessions = [{ ...b.sessions[0], sid: solo, group: '' }]
+  b.activeItems = Array.from({ length: 6 }, (_, i) => ({
+    bot: a.bot,
+    group: '',
+    chatId: solo,
+    uid: 'item-' + i,
+    number: i + 1,
+    status: 'needs_you'
+  }))
+  const graph = buildGlobalTopology([row(b, t)], b, '', t)
+  for (const direction of ['LR', 'TB'] as const) {
+    const { headers, nodes, edges } = layoutGlobalTopology(graph, direction, 280)
+    assert.deepEqual(
+      headers.map((h) => h.tier),
+      ['bot', 'exec', 'tasks']
+    )
+    const [root, chat, ...pending] = nodes
+    assert.equal(chat.kind, 'chat')
+    assert.equal(pending.length, 6)
+    assert.ok(pending.every((n) => n.kind === 'task' && n.y > chat.y + chat.h))
+    assert.equal(edges.length, 7)
+    assert.ok(edges.every((e) => e.from === root.id))
+    if (direction === 'LR') {
+      assert.equal(root.y, chat.y)
+      assert.ok(root.x + root.w < chat.x && chat.x + chat.w < pending[0].x)
+      assert.ok(edges.filter((e) => e.kind === 'owns').every((e) => e.d.includes(' L ')))
+    }
+  }
+})
+
+test('topology routes each live branch from its bot and converges on a shared item only once', () => {
   const b = empty()
   syncLocal(b, input(), t)
   assert.equal(buildBotTopology(row(b, t), b, '', t), null)
@@ -8812,28 +8855,42 @@ test('topology keeps worker links explicit and routes only direct chats below al
   assert.equal(orphan.parentId, 'bot')
   const direct = layoutFor('LR').edges.find((e) => e.to === 'lane-0-' + orphan.id)!
   assert.equal(direct.kind, 'executes')
-  assert.ok(direct.d.includes(' C ') && direct.d.includes(' L '))
+  assert.ok(direct.d.includes(' C ') && !direct.d.includes(' L '))
   worker.itemUid = 'one'
   const layout = layoutFor('LR')
   assert.equal(layout.width, 736)
-  assert.equal(layout.headers.length, 3)
+  assert.deepEqual(
+    layout.headers.map((h) => h.tier),
+    ['bot', 'exec', 'tasks']
+  )
   const tasks = layout.nodes.filter((n) => n.kind === 'task')
-  assert.ok(layout.edges.filter((e) => e.kind === 'owns').every((e) => !e.d.includes(' L ')))
-  const chats = layout.edges.filter((e) => e.kind === 'chat')
-  assert.equal(chats.length, 2)
-  const linked = chats.find((e) => e.from === tasks[0].id)!
-  const child = layout.nodes.find((n) => n.id === linked.to)!
-  assert.ok(child.kind === 'chat' && child.grouped && linked.working)
-  assert.equal(linked.x1, tasks[0].x + tasks[0].w)
-  assert.equal(linked.y1, tasks[0].y + tasks[0].h / 2)
-  assert.ok(linked.d.includes(' C ') && !linked.d.includes(' L '))
-  assert.ok(linked.d.endsWith(`, ${child.x} ${child.y + child.h / 2}`))
-  const bypass = chats.find((e) => e.from === 'lane-0-bot')!
-  const node = layout.nodes.find((n) => n.id === bypass.to)!
-  assert.ok(tasks.every((task) => task.y + task.h < node.y))
-  assert.ok(bypass.d.includes(' C ') && bypass.d.includes(' L '))
+  assert.equal(tasks.length, 2)
+  const runs = layout.nodes.filter((n) => n.kind === 'chat' || n.kind === 'worker')
+  assert.equal(runs.length, 3)
+  assert.ok(runs.every((n) => n.x + n.w < tasks[0].x))
+  assert.ok(runs.every((n) => layout.edges.some((e) => e.from === 'lane-0-bot' && e.to === n.id)))
+  const linked = layout.edges.filter((e) => e.to === tasks[0].id)
+  assert.equal(linked.length, 2)
+  for (const edge of linked) {
+    const source = runs.find((n) => n.id === edge.from)!
+    assert.ok(source.kind === 'worker' || (source.kind === 'chat' && source.grouped))
+    assert.equal(edge.kind, 'owns')
+    assert.equal(edge.x1, source.x + source.w)
+    assert.equal(edge.y1, source.y + source.h / 2)
+    assert.ok(edge.d.endsWith(`, ${tasks[0].x} ${tasks[0].y + tasks[0].h / 2}`))
+  }
+  const bypass = layout.edges.find((e) => e.to === tasks[1].id)!
+  assert.equal(bypass.from, 'lane-0-bot')
+  assert.ok(runs.every((n) => n.y + n.h < tasks[1].y))
+  assert.ok(bypass.d.includes(' L '))
   const vertical = layoutFor('TB')
   assert.equal(vertical.width, 256)
+  assert.deepEqual(
+    vertical.headers.map((h) => h.tier),
+    ['bot', 'exec', 'tasks']
+  )
+  const endpoints = (e: { from: string; to: string }) => [e.from, e.to]
+  assert.deepEqual(vertical.edges.map(endpoints), layout.edges.map(endpoints))
   assert.ok(vertical.edges.every((e) => e.d.includes(' Q ')))
   assert.ok(
     vertical.nodes.every(

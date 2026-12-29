@@ -1971,6 +1971,7 @@ function topoNode(node: TopoNode, style: string) {
   const status = root ? node.state : node.status
   const label = root ? labelText(status) : t(topoStatuses[node.status])
   const attrs = root ? `type="button" data-open-bot="${esc(node.botId)}"` : jumpAttrs(node.jump)
+  const taskKey = task ? ` data-topo-task="${node.number}"` : ''
   const tag = attrs ? 'button' : 'div'
   const prefix = task
     ? node.name === '#' + node.number
@@ -1991,7 +1992,7 @@ function topoNode(node: TopoNode, style: string) {
   const more =
     root && node.more ? `<span class="topo-more">${t('topoMore', { count: node.more })}</span>` : ''
   const title = [node.name, label, !root && node.jump && t('topoJumpHint')].filter(Boolean).join(' · ')
-  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"
+  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${taskKey}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
     <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${badge}${more}${timer}</span>
@@ -2023,8 +2024,8 @@ function renderTopology(rows: Row[]) {
   topoView.dataset.topoSig = signature
   $('topoSummary').textContent = [
     ui.count('topoSummaryBot', 'topoSummaryBots', graph.lanes.length),
-    ui.count('topoSummaryTask', 'topoSummaryTasks', graph.tasks),
-    t('topoSummaryExecs', { count: graph.execs })
+    t('topoSummaryExecs', { count: graph.execs }),
+    ui.count('topoSummaryTask', 'topoSummaryTasks', graph.tasks)
   ].join(' · ')
   $('topoSummary').title = $('topoSummary').textContent || ''
   if (!graph.lanes.length) {
@@ -2053,7 +2054,8 @@ function renderTopology(rows: Row[]) {
     ${nodes.map((n) => topoNode(n, position(n.x, n.y, n.w) + ';height:' + n.h + 'px')).join('')}
   </div>`
   if (focused) {
-    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat']
+    // A chat and several item cards can all open the same window.
+    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask']
     const replacement = Array.from(topoView.querySelectorAll('button')).find((el) =>
       keys.every((key) => el.dataset[key] === focused.dataset[key])
     )
