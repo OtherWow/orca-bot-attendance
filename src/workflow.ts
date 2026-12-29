@@ -5,6 +5,9 @@ import {
   workflowOrigin,
   workflowColumns,
   callTiming,
+  sessionDiagram,
+  sessionLayout,
+  type SessionVertex,
   subjective,
   simulate,
   validChecks,
@@ -393,9 +396,8 @@ function reset() {
   closeReader()
   logFocus = ''
   logFilter = { ...logDefault }
-  logLocate = ''
-  world.classList.remove('log-world')
-  view.classList.remove('log-open')
+  clearDiagram()
+  positions.clear()
   historyMode = false
   turnLinks = []
   choosing = false
@@ -513,9 +515,6 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
           (c) => c.traceIndex != null && g.trace?.entries[c.traceIndex]?.edge === linked.id
         )
       if (typeof hit === 'number' && hit >= 0) logFocus = 'call:' + hit
-      const first = g.log.calls.findIndex((c) => c.traceIndex != null)
-      logLocate =
-        logFocus || (g.log.sessions.some((s) => s.creator) ? 'made' : first >= 0 ? 'call:' + first : '')
     }
     const previous =
       restore &&
@@ -524,11 +523,11 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
           (restore.related && n.context === 'related') ||
           (n.contextCall != null && !!restore.ref && g.activity?.calls[n.contextCall]?.ref === restore.ref)
       )
-    current = linked ? linked.to : previous?.id || id
+    current = g.log ? g.selected : linked ? linked.to : previous?.id || id
     selectedTurn = -1
     turnPage = Math.max(0, (g.turns?.length || 0) - turnPageSize)
     botExpansion.set(node(g.selected).bot, true)
-    selectedEdge = linked ? linked.id : ''
+    selectedEdge = !g.log && linked ? linked.id : ''
     if (ref && !linked) notify('wfCallMoved')
     if (linked) {
       inspectorOpen = true
@@ -613,6 +612,13 @@ function toolbar() {
       .filter(([id]) => id)
       .map(([id, title]) => option(id, title, value === id))
       .join('')
+  $('tools').innerHTML =
+    btn('minus', '−', `aria-label="${t('wfZoomOut')}" title="${t('wfZoomOut')}"`) +
+    '<output id="zoom"></output>' +
+    btn('plus', '+', `aria-label="${t('wfZoomIn')}" title="${t('wfZoomIn')}"`) +
+    tool('fit', 'wfFit', 'M3 7V3h4m6 0h4v4M3 13v4h4m6 0h4v-4M7 8h6v4H7z') +
+    tool('locate', 'wfMiddle', 'M10 1v4m0 10v4M1 10h4m10 0h4M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0M9 10h2') +
+    tool('relayout', 'wfLayout', 'M2 8h5v4H2zM13 3h5v4h-5zM13 13h5v4h-5zM7 10h3m3-5h-3v10h3')
   if (logOpen()) {
     const { sessions, calls } = g.log!
     $('filterToggle').hidden = false
@@ -643,8 +649,7 @@ function toolbar() {
       ) +
       btn('clearFilters', t('wfClear')) +
       (g.gaps.length ? '<small class="amber">' + t('wfLogGap') + '</small>' : '')
-    $('tools').replaceChildren()
-    $('legend').replaceChildren()
+    sessionToolbar()
     return
   }
   const lineIds = new Set([
@@ -694,13 +699,6 @@ function toolbar() {
     (g.gaps.length
       ? '<small class="amber">' + t('wfMissing') + ' · ' + esc(g.gaps.join(', ')) + '</small>'
       : '')
-  $('tools').innerHTML =
-    btn('minus', '−', `aria-label="${t('wfZoomOut')}" title="${t('wfZoomOut')}"`) +
-    '<output id="zoom"></output>' +
-    btn('plus', '+', `aria-label="${t('wfZoomIn')}" title="${t('wfZoomIn')}"`) +
-    tool('fit', 'wfFit', 'M3 7V3h4m6 0h4v4M3 13v4h4m6 0h4v-4M7 8h6v4H7z') +
-    tool('locate', 'wfMiddle', 'M10 1v4m0 10v4M1 10h4m10 0h4M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0M9 10h2') +
-    tool('relayout', 'wfLayout', 'M2 8h5v4H2zM13 3h5v4h-5zM13 13h5v4h-5zM7 10h3m3-5h-3v10h3')
   $('filterToggle').hidden = historyMode
   renderLegend()
   $('line').title = t('wfFilterDescendants')
@@ -708,7 +706,8 @@ function toolbar() {
 $('filters').onchange = (event) => {
   const s = event.target as HTMLSelectElement
   if (logOpen()) {
-    const field = s.id === 'logSession' ? 'chat' : s.id === 'logFrom' ? 'from' : 'to'
+    const field =
+      s.id === 'logMode' ? 'show' : s.id === 'logSession' ? 'chat' : s.id === 'logFrom' ? 'from' : 'to'
     logFilter[field] = s.value
     redrawLog()
     $(s.id).focus()
@@ -738,7 +737,9 @@ const paint = () => {
   const cell = Math.max(7, 16 * zoom)
   view.style.setProperty('--cell', cell + 'px')
   view.style.backgroundPosition = `${x}px ${y}px`
-  if ($('zoom')) $('zoom').textContent = Math.round(zoom * 100) + '%'
+  if ($('zoom'))
+    $('zoom').textContent = (zoom < 0.01 ? (zoom * 100).toFixed(2) : Math.round(zoom * 100)) + '%'
+  paintOverview()
 }
 let fittedWidth = 0,
   fittedHeight = 0
@@ -752,8 +753,10 @@ function canvasArea() {
   const bottom = $('tools').offsetTop - 12
   return { top, height: Math.max(1, bottom - top), width: Math.max(1, view.clientWidth - 32) }
 }
-function center(limit = 1) {
-  const pos = positions.get(selectedTurn >= 0 ? turnKey(selectedTurn) : current)
+function center(limit = 1, id?: string) {
+  const pos = positions.get(
+    id ?? (logOpen() ? logFocus || diagram!.selected : selectedTurn >= 0 ? turnKey(selectedTurn) : current)
+  )
   if (!pos) return
   const area = canvasArea()
   zoom = Math.max(0.015, Math.min(limit, area.width / pos.width, area.height / pos.height))
@@ -762,10 +765,13 @@ function center(limit = 1) {
   paint()
 }
 function fit(initial = false) {
-  if (logOpen()) return
-  if (resizeTurns()) draw()
+  if (logOpen() && initial) return fitSession()
+  if (!logOpen() && resizeTurns()) draw()
   const area = canvasArea()
-  zoom = Math.max(0.015, Math.min(1, (area.width - 16) / width, area.height / height))
+  zoom = Math.max(
+    logOpen() ? 0.00001 : 0.015,
+    Math.min(1, Math.max(1, area.width - 16) / width, area.height / height)
+  )
   if (initial && zoom < 0.58 && positions.has(current)) {
     const origin = !historyMode && graph?.origin && positions.get(graph.origin)
     if (!origin || origin === positions.get(current) || area.width < 460) return center(0.95)
@@ -775,7 +781,7 @@ function fit(initial = false) {
   paint()
 }
 function scale(factor: number, cx = view.clientWidth / 2, cy = view.clientHeight / 2) {
-  const next = Math.max(0.015, Math.min(2.5, zoom * factor))
+  const next = Math.max(logOpen() ? Math.min(0.015, zoom) : 0.015, Math.min(2.5, zoom * factor))
   x = cx - ((cx - x) * next) / zoom
   y = cy - ((cy - y) * next) / zoom
   zoom = next
@@ -786,8 +792,8 @@ let drag: { x: number; y: number } | undefined,
 view.addEventListener(
   'wheel',
   (e) => {
-    if (!graph || logOpen()) return
-    if ((e.target as Element).closest('.node-preview, #tools')) return
+    if (!graph) return
+    if ((e.target as Element).closest('.node-preview, #tools, #legend, #flowMap')) return
     e.preventDefault()
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       x -= e.deltaX || e.deltaY
@@ -835,10 +841,9 @@ view.onpointerdown = (e) => {
   suppressClick = false
   if (
     !graph ||
-    logOpen() ||
     !e.isPrimary ||
     e.button !== 0 ||
-    el.closest('button,select,#tools,.edge,.cable,.cable-hit,.node-preview')
+    el.closest('button,select,input,#tools,#legend,#flowMap,.edge,.cable,.cable-hit,.node-preview')
   )
     return
   const card = !space && el.closest<HTMLElement>('.node')
@@ -870,7 +875,8 @@ view.onpointermove = (e) => {
     view.classList.add('drag')
     manualOffsets.set(d.id, { dx: d.dx + mx / zoom, dy: d.dy + my / zoom })
     place(d.id, { ...d.pos, x: d.pos.x + mx / zoom, y: d.pos.y + my / zoom })
-    route()
+    if (logOpen()) routeSession(d.id)
+    else route()
   } else if (drag) {
     x = e.clientX - drag.x
     y = e.clientY - drag.y
@@ -1412,12 +1418,10 @@ function scrollToRound() {
   if (entry) entry.parentElement!.scrollTop = entry.offsetTop - entry.parentElement!.clientHeight / 2
 }
 
-// Keep the complete session in the document. A large chat scrolls at normal
-// type size, instead of scaling hundreds of calls down to a single screen.
+// Every session occurrence stays available on the canvas, including repeated calls.
 const logDefault = { chat: '', from: '', to: '', show: '' }
 let logFilter = { ...logDefault },
-  logFocus = '',
-  logLocate = ''
+  logFocus = ''
 let times: ReturnType<typeof callTiming> = []
 const logOpen = () => !!graph?.log && !historyMode
 const logCount = () => {
@@ -1431,8 +1435,6 @@ const callFrom = (c: TraceEntry) =>
 const callTo = (c: TraceEntry) => (c.worker ? t('wfWorker') + ' ' + c.worker : c.to || t('wfUnknown'))
 const callNo = (i: number) => ui.t('wfCallNo', { number: i + 1 })
 const textCut = (value: string) => '<span class="cut" title="' + esc(value) + '">' + esc(value) + '</span>'
-const clockAt = (at: number) =>
-  '<time title="' + esc(stamp(at)) + '">' + (at ? ui.clock(at) : t('wfUnknown')) + '</time>'
 const isRelated = (c: SessionCall) => c.scope === 'item' || c.scope === 'turn' || c.scope === 'shared'
 function attribution(c: SessionCall) {
   if (c.scope === 'chat' && !node(graph!.selected).uid) return ''
@@ -1541,208 +1543,562 @@ function parallelChart(i: number, group: number[]) {
       .join('')}</div>`
 }
 
-function logEventCall(c: SessionCall, i: number, reply = false) {
-  const key = (reply ? 'answer:' : 'call:') + i
-  const label = reply
-    ? ui.t(c.endSource === 'outcome' || c.endSource === 'closed' ? 'wfEventResult' : 'wfResponseTo', {
-        number: i + 1
-      })
-    : callNo(i)
-  const tone = reply ? 'amber' : tones[c.kind as Edge['kind']] || 'blue'
-  const kind = t(reply ? 'wfReply' : edgeLabels[c.kind as Edge['kind']] || 'wfMessage')
-  const from = reply ? callTo(c) : callFrom(c),
-    to = reply ? callFrom(c) : callTo(c)
-  const at = reply ? c.end! : c.at
-  const focus = 'logEvent:' + key
-  const related = isRelated(c)
-  const metadata = (c.traceIndex != null ? graph!.trace?.entries[c.traceIndex]?.subject : '') || ''
-  const context = callSession(c)
-  if (reply)
-    return `<button class="event-line event-answer" data-key="${key}" data-action="${focus}">
-    ${clockAt(at)}<span class="log-marker amber"></span><span class="cut">${label} · ${esc(from)} → ${esc(to)}</span>
-    <small>${c.reply ? t('wfLogDetails') + ' ›' : t('wfAnswerMissing')}</small></button>`
-  return `<div class="event-line event-call ${related ? 'relevant' : ''}" data-key="${key}" aria-current="${key === logFocus}">
-    ${clockAt(at)}<span class="log-marker ${tone}"></span>
-    <div class="log-card">
-      <button type="button" class="log-route" data-action="${focus}" aria-label="${esc([label, from, kind, to].join(' · '))}">
-        <span class="log-index">${label}</span>
-        <span class="log-path">${textCut(from)}<span class="log-wire ${tone}"><span>${kind}</span></span>${textCut(to)}</span>
-        ${context ? '<small class="log-session">' + esc(context) + '</small>' : ''}
-      </button>
-      ${metadata ? '<span class="log-subject cut">' + esc(metadata) + '</span>' : ''}
-      <div class="log-footer">
-        <button class="log-badges" data-action="logEvent:${key}" title="${t('wfLogDetails')}">
-          ${attribution(c)}${logTiming(i)}${c.parentCall != null ? '<small>↳ ' + callNo(c.parentCall) + '</small>' : ''}
-          ${at && c.end && c.end - at >= 1000 ? '<small>' + ui.t('wfElapsed', { time: ui.duration(c.end - at) }) + '</small>' : ''}
-        </button>
-        <span class="log-actions">${logButtons(i)}</span>
-      </div>
-    </div>
-  </div>`
+type CanvasDiagram = ReturnType<typeof sessionDiagram>
+let diagram: CanvasDiagram | undefined
+let visibleCalls: number[] = []
+let mainFocus = ''
+let activeMap: HTMLCanvasElement | undefined
+let pathHighlight: string[] = []
+const diagramEdges = new Map<string, SVGPathElement>()
+const nodeIcons = {
+  chat: 'M4 3h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM6 7h8m-8 3h5',
+  item: 'M7 4H4v14h12V4h-3M7 2h6v4H7zM7 11l2 2 4-4',
+  round: 'M5 5a7 7 0 1 1-2 6M2 3v5h5M10 6v4l3 2',
+  answer: 'M8 4 2 10l6 6M3 10h9a5 5 0 0 0 5-5',
+  call: 'M3 5h5a3 3 0 0 1 3 3v4a3 3 0 0 0 3 3h3M14 12l3 3-3 3M2 3h4v4H2z'
 }
-function logRail() {
-  const g = graph!,
-    { sessions, origin } = g.log!,
-    item = node(g.selected)
-  const upstream = origin
-    ? `<section class="record-source upstream"><div class="row">${pill(t('wfRoleChat'), 'violet')}</div>
-    <strong>${esc(origin.owner)}</strong>${textCut(origin.title || short(origin.sid))}
-    ${btn('logJump:upstream', t('wfJump') + ' ↗')}</section>`
-    : ''
-  const sources = sessions
-    .map((s, i) => {
-      const count = s.rounds.filter((r) => !r.missing).length
-      const calls = g.log!.calls.filter((c) => c.sessions.includes(i)).length
-      return `<section class="record-source ${s.creator ? 'creator' : ''}">
-      <div class="row">${pill(logSessionLabel(s), s.creator ? 'blue' : 'indigo')}<small>${esc(short(s.sid))}</small></div>
-      <strong>${esc(s.owner)}</strong>
-      <span class="record-title" title="${esc(s.title)}">${esc(s.title || short(s.sid))}</span>
-      <div class="record-meta">${ui.t('wfAlongsideCount', { count })} · ${ui.t('wfRecordCalls', { count: calls })}</div>
-      <div class="row">${btn('logJump:' + i, t('wfJump') + ' ↗')}${btn('logLocate:chat:' + i, '↓', 'aria-label="' + t('wfLogJump') + '" title="' + t('wfLogJump') + '"')}</div>
-    </section>`
-    })
-    .join('')
-  return `<div class="log-rail">${upstream}${sources}
-    ${item.uid && !sessions.some((s) => s.creator) ? '<small>' + t('wfCreatorUnknown') + '</small>' : ''}
-    ${item.uid ? '<small>' + t('wfLogNote') + '</small>' : ''}
-    ${g.gaps.length ? '<small class="amber">' + t('wfLogGap') + '</small>' : ''}</div>`
+const flowIcon = (key: keyof typeof nodeIcons) =>
+  `<svg class="flow-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="${nodeIcons[key]}"/></svg>`
+function diagramTone(v: SessionVertex) {
+  if (v.kind === 'item') return 'blue'
+  if (v.kind === 'chat' || v.kind === 'origin') return 'indigo'
+  if (v.kind === 'round') return v.relevant ? 'blue' : 'muted'
+  if (v.kind === 'answer') return 'amber'
+  return tones[graph!.log!.calls[v.index].kind as Edge['kind']] || 'violet'
 }
-type LogEvent = { at: number; key: string; render: () => string }
-function logEvents() {
+function diagramCard(v: SessionVertex, hasChildren: boolean) {
   const g = graph!,
-    { sessions, calls } = g.log!,
+    log = g.log!,
     item = node(g.selected)
-  const events: LogEvent[] = []
-  const visible = (i: number) => !logFilter.chat || String(i) === logFilter.chat
-  const onlyCalls = !!(logFilter.from || logFilter.to || logFilter.show)
-  if (!onlyCalls)
-    for (const [i, s] of sessions.entries()) {
-      if (!visible(i)) continue
-      const chat = 'chat:' + i
-      events.push({
-        at: s.start || s.rounds[0]?.start || 0,
-        key: chat,
-        render: () =>
-          `<button class="event-line event-chat" data-key="${chat}" data-action="logJump:${i}">
-        ${clockAt(s.start)}<span class="log-marker indigo"></span>
-        ${textCut(logSessionLabel(s) + ' · ' + (s.title || s.owner))}<span>${t('wfJump')} ↗</span></button>`
-      })
-      if (s.creator && item.uid)
-        events.push({
-          at: item.start,
-          key: 'made',
-          render: () => `<button class="event-line event-made" data-key="made" data-action="logEvent:made">
-      ${clockAt(item.start)}<span class="log-marker blue"></span>${textCut(ui.t('wfCreatedItem', { number: String(item.number) }) + ' · ' + item.title)}
-      <span>${t('wfViewItem')} ›</span></button>`
+  const tone = diagramTone(v)
+  const kind = v.kind,
+    key = v.id,
+    i = v.index,
+    root = key === diagram!.root
+  const time = (at: number) =>
+    at
+      ? '<time title="' + t('wfLogZone') + '">' + esc(stamp(at)) + '</time>'
+      : '<span>' + t('wfTimeMissing') + '</span>'
+  const title = (value: string) =>
+    '<div class="flow-title" title="' + esc(value) + '">' + esc(value) + '</div>'
+  const field = (content: string) => '<div class="flow-field">' + content + '</div>'
+  const foot = (left: string, right = '') => '<div class="flow-foot">' + left + right + '</div>'
+  let heading = '',
+    tag = '',
+    body = '',
+    role = ''
+  if (kind === 'origin' || kind === 'chat') {
+    const s = kind === 'origin' ? diagram!.upstream! : log.sessions[i]
+    heading = s.owner
+    role = 'chat'
+    tag =
+      kind === 'origin'
+        ? t(root ? 'wfRoleChat' : 'wfChatElse')
+        : root && (!item.uid || log.sessions[i].creator)
+          ? t('wfRoleChat')
+          : logSessionLabel(log.sessions[i])
+    const info =
+      kind === 'origin'
+        ? ''
+        : ui.t('wfAlongsideCount', { count: log.sessions[i].rounds.filter((r) => !r.missing).length })
+    const count = log.calls.filter((c) =>
+      kind === 'origin' ? c.sourceSid === s.sid : c.sessions.includes(i)
+    ).length
+    body =
+      title(s.title || short(s.sid)) +
+      field(
+        [info, count ? ui.t('wfRecordCalls', { count }) : ''].filter(Boolean).join(' · ') || esc(short(s.sid))
+      ) +
+      foot(
+        '<code title="' + esc(s.sid) + '">' + esc(short(s.sid)) + '</code>',
+        btn('logJump:' + (kind === 'origin' ? 'upstream' : i), t('wfJump') + ' ↗')
+      )
+  } else if (kind === 'item') {
+    role = 'item'
+    heading = t('wfItem') + ' #' + item.number
+    tag = item.owner
+    body =
+      title(item.title) +
+      field(state(item) + time(item.start)) +
+      foot(
+        textCut(ui.t('wfRelatedCount', { count: log.calls.filter(isRelated).length })),
+        btn('logEvent:made', t('wfDetail') + ' ›')
+      )
+  } else if (kind === 'round') {
+    const session = log.sessions[v.session!],
+      r = session.rounds[i]
+    heading = v.sequence ? roundNumber(v.sequence) : t('wfOrphanNote')
+    tag = session.owner
+    const text = [
+      ...r.events.map((k) => t(turnEvents[k])),
+      r.received ? ui.t('wfRoundInbox', { count: r.received }) : '',
+      r.items.map((n) => '#' + n).join(' ')
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const duration = r.start && r.end > r.start ? r.end - r.start : 0
+    body =
+      (text ? title(text) : '') +
+      foot(
+        time(r.start),
+        duration
+          ? '<span>' + (duration < 1000 ? t('wfLessSecond') : ui.duration(duration)) + '</span>'
+          : r.state !== 'unknown'
+            ? state({ status: r.state })
+            : ''
+      )
+  } else {
+    const c = log.calls[i],
+      reply = kind === 'answer'
+    const trace = c.traceIndex != null ? g.trace?.entries[c.traceIndex] : undefined
+    const from = callFrom(c),
+      to = callTo(c),
+      desc = trace?.subject || c.subject
+    role = reply ? 'return' : c.worker ? 'worker' : 'peer'
+    heading = reply
+      ? ui.t(c.endSource === 'closed' || c.endSource === 'outcome' ? 'wfEventResult' : 'wfResponseTo', {
+          number: i + 1
         })
-      let seq = 0
-      for (const [r, turn] of s.rounds.entries()) {
-        const key = 'round:' + i + ':' + r
-        const label = turn.missing ? t('wfOrphanNote') : roundNumber(++seq)
-        events.push({
-          at: turn.start,
-          key,
-          render: () => {
-            const actions = [
-              sessions.length > 1 ? logSessionLabel(s) : '',
-              label,
-              turn.received ? ui.t('wfRoundInbox', { count: turn.received }) : '',
-              turn.items.map((n) => '#' + n).join(' '),
-              turn.events.map((k) => t(turnEvents[k])).join(' · ')
-            ].filter(Boolean)
-            return `<button class="event-line event-round ${turn.items.includes(item.number) ? 'relevant' : ''}" data-key="${key}" aria-current="${key === logFocus}" data-action="logEvent:${key}">
-          ${clockAt(turn.start)}<span class="log-marker"></span>${textCut(actions.join(' · '))}
-          <small>${turn.end > turn.start && turn.start ? (turn.end - turn.start < 1000 ? t('wfLessSecond') : ui.duration(turn.end - turn.start)) : turn.state !== 'unknown' ? state({ status: turn.state }) : ''}</small></button>`
-          }
-        })
-      }
+      : callNo(i)
+    tag = reply ? '' : t(edgeLabels[c.kind as Edge['kind']] || 'wfMessage')
+    const route = `<div class="flow-route">${textCut(reply ? to : from)}<span>→</span>${textCut(reply ? from : to)}</div>`
+    if (reply) {
+      body =
+        route +
+        foot(
+          time(c.end || 0),
+          c.reply ? btn('logLetter:' + i + ':reply', t('wfCallReply')) : pill(t('wfAnswerMissing'))
+        )
+    } else {
+      const labels = attribution(c) + logTiming(i)
+      const steps = trace?.steps || c.steps
+      const checks =
+        (steps.some((s) => s.kind === 'lint') ? pill(t('wfLint'), 'amber') : '') +
+        (steps.some((s) => s.kind === 'script') ? pill(t('wfCodeFile'), 'blue') : '')
+      body =
+        route +
+        (desc ? title(desc) : '') +
+        (labels || checks ? '<div class="flow-tags">' + labels + checks + '</div>' : '') +
+        foot(
+          time(c.at),
+          c.prompt
+            ? btn('logLetter:' + i + ':prompt', t('wfCallPrompt'), 'class="log-prompt"')
+            : textCut(callSession(c) || t('wfNoMessage'))
+        )
     }
-  for (const [i, c] of calls.entries()) {
-    if (logFilter.chat && !c.sessions.includes(Number(logFilter.chat))) continue
+  }
+  const active = key === (logFocus || diagram!.selected)
+  return `<div class="node flow-node ${role} flow-${kind} ${root ? 'origin' : ''} ${active ? 'selected' : ''}" data-position="${key}" data-key="${key}" data-action="logEvent:${key}" tabindex="0" role="button" aria-current="${active}" aria-pressed="${active}" style="--role:var(--${tone})">
+    <div class="node-head">${flowIcon(kind === 'origin' ? 'chat' : kind)}<strong class="cut" title="${esc(heading)}">${esc(heading)}</strong>${tag ? '<span class="flow-type cut" title="' + esc(tag) + '">' + esc(tag) + '</span>' : ''}</div>
+    ${v.parent ? '<i class="socket flow-in"></i>' : ''}${hasChildren ? '<i class="socket flow-out"></i>' : ''}
+    <div class="flow-body">${body}</div></div>`
+}
+function logFind(key: string) {
+  return positions.get(key)?.el
+}
+function selectVertex(key: string) {
+  if (!diagram) return
+  for (const id of pathHighlight) {
+    const el = logFind(id)
+    el?.classList.remove('selected', 'on-path')
+    el?.setAttribute('aria-current', 'false')
+    el?.setAttribute('aria-pressed', 'false')
+    diagramEdges.get(id)?.classList.remove('selected')
+  }
+  pathHighlight = []
+  for (let v = diagram.vertices.get(key); v; v = v.parent ? diagram.vertices.get(v.parent) : undefined) {
+    const el = logFind(v.id)!
+    const active = v.id === key
+    el.classList.add(active ? 'selected' : 'on-path')
+    if (active) {
+      el.setAttribute('aria-current', 'true')
+      el.setAttribute('aria-pressed', 'true')
+    }
+    diagramEdges.get(v.id)?.classList.add('selected')
+    pathHighlight.push(v.id)
+  }
+  syncCallPicker()
+}
+
+function clearDiagram() {
+  activeMap?.remove()
+  activeMap = undefined
+  diagram = undefined
+  pathHighlight = []
+  diagramEdges.clear()
+  flowBuses.clear()
+  visibleCalls = []
+  mainFocus = ''
+}
+
+const sessionGap = 58
+const boundsOf = (p: Placement) => ({ x: p.x + p.width / 2, y: p.y + p.height / 2 })
+const flowBuses = new Map<string, { trunk: SVGPathElement; targets: string[] }>()
+function routeSession(moved?: string) {
+  if (!diagram || !positions.size) return
+  left = Infinity
+  top = Infinity
+  let right = -Infinity,
+    bottom = -Infinity
+  for (const pos of positions.values()) {
+    left = Math.min(left, pos.x)
+    top = Math.min(top, pos.y)
+    right = Math.max(right, pos.x + pos.width)
+    bottom = Math.max(bottom, pos.y + pos.height)
+  }
+  width = right - left
+  height = bottom - top
+  // A busy chat can have hundreds of outputs. Use one coloured trunk
+  // instead of stacking identical strokes along the whole height.
+  for (const [parent, { trunk, targets }] of flowBuses) {
+    if (moved && moved !== parent && diagram.vertices.get(moved)?.parent !== parent) continue
+    const a = positions.get(parent)!
+    const x1 = a.x + a.width,
+      y1 = a.y + a.height / 2
+    const pin = x1 + sessionGap * 0.46
+    let low = y1,
+      high = y1
+    for (const key of targets) {
+      const b = positions.get(key)!,
+        x2 = b.x,
+        y2 = b.y + b.height / 2
+      const dx = x2 - x1,
+        dy = y2 - y1
+      const path = diagramEdges.get(key)!
+      let d = ''
+      if (dx <= 0) {
+        const cy = Math.min(a.y, b.y) - 32,
+          mid = (x1 + x2) / 2
+        d = `M${x1} ${y1} C${x1 + 56} ${y1} ${x1 + 56} ${cy} ${mid} ${cy} S${x2 - 56} ${y2} ${x2} ${y2}`
+      } else if (targets.length > 5 && Math.abs(dy) > 265 && x2 > pin + 22) {
+        const dir = Math.sign(dy)
+        const hinge = y2 - dir * 26
+        low = Math.min(low, hinge)
+        high = Math.max(high, hinge)
+        d = `M${pin} ${hinge} Q${pin} ${y2} ${pin + 23} ${y2} H${x2}`
+      } else {
+        const bend = Math.min(dx * 0.7, Math.max(dx * 0.45, 50))
+        d = `M${x1} ${y1} C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2} ${y2}`
+      }
+      path.setAttribute('d', d)
+      path.nextElementSibling!.setAttribute('d', d)
+    }
+    trunk.setAttribute(
+      'd',
+      (low < y1 ? `M${x1} ${y1} Q${pin} ${y1} ${pin} ${y1 - 34} V${low} ` : '') +
+        (high > y1 ? `M${x1} ${y1} Q${pin} ${y1} ${pin} ${y1 + 34} V${high}` : '')
+    )
+  }
+  paintOverview()
+}
+function drawSession() {
+  const g = graph!,
+    log = g.log!,
+    item = node(g.selected)
+  visibleCalls = log.calls.flatMap((c, i) => {
+    if (logFilter.chat && !c.sessions.includes(Number(logFilter.chat))) return []
     if ((logFilter.from && logFilter.from !== callFrom(c)) || (logFilter.to && logFilter.to !== callTo(c)))
-      continue
+      return []
     if (
       (logFilter.show === 'item' && !isRelated(c)) ||
       (logFilter.show === 'parallel' && !times[i].parallel.length)
     )
-      continue
-    events.push({ at: c.at, key: 'call:' + i, render: () => logEventCall(c, i) })
-    if (c.end && (c.reply || c.outcome === 'answered') && !onlyCalls)
-      events.push({ at: c.end, key: 'answer:' + i, render: () => logEventCall(c, i, true) })
+      return []
+    return [i]
+  })
+  const showTurns = !(logFilter.from || logFilter.to || logFilter.show)
+  diagram = sessionDiagram(
+    log,
+    item,
+    new Set(visibleCalls),
+    showTurns,
+    logFilter.chat ? Number(logFilter.chat) : undefined
+  )
+  const { vertices, selected } = diagram
+  const first =
+    visibleCalls.find((i) => (item.uid ? isRelated(log.calls[i]) : log.calls[i].traceIndex != null)) ??
+    visibleCalls[0]
+  mainFocus = first != null && (!item.uid || !showTurns) ? 'call:' + first : selected
+  if (logFocus && !vertices.has(logFocus)) {
+    logFocus = ''
+    tab = 'detail'
+    inspect()
   }
-  return events.sort((a, b) => (a.at || Infinity) - (b.at || Infinity))
-}
-function logFind(key: string) {
-  return world.querySelector<HTMLElement>('[data-key="' + CSS.escape(key) + '"]')
-}
-function locateEvent(key: string) {
-  const list = $('logEvents')
-  if (!list) return
-  if (key === 'start' || key === 'end') {
-    list.scrollTop = key === 'start' ? 0 : list.scrollHeight
-    return
+  const list = [...vertices.values()]
+  const links = list.filter((v) => v.parent)
+  const parents = new Set(links.map((v) => v.parent!))
+  const groups = [...parents]
+  world.style.transform = 'none'
+  world.innerHTML =
+    `<svg width="1" height="1" class="flow-wires" aria-hidden="true">${groups.map(() => '<path class="flow-bus"/>').join('')}
+    ${links.map((v) => `<path class="cable flow-wire ${v.relation}" data-to="${v.id}" data-from="${v.parent}" style="stroke:var(--${diagramTone(v)})"/><path class="cable-hit" data-action="logEvent:${v.id}"/>`).join('')}</svg>` +
+    list.map((v) => diagramCard(v, parents.has(v.id))).join('')
+  const cards = world.querySelectorAll<HTMLElement>('.flow-node')
+  const heights = new Map(list.map((v, i) => [v.id, cards[i].offsetHeight]))
+  const layout = sessionLayout(diagram, heights, mainFocus)
+  const cardWidth = cards[0].offsetWidth
+  for (const [i, v] of list.entries()) {
+    const at = layout.get(v.id)!,
+      h = heights.get(v.id)!
+    const offset = manualOffsets.get(v.id)
+    place(v.id, {
+      el: cards[i],
+      x: at.column * (cardWidth + sessionGap) + (offset?.dx || 0),
+      y: at.y - h / 2 + (offset?.dy || 0),
+      width: cardWidth,
+      height: h
+    })
   }
-  const row = logFind(key)
-  if (row) list.scrollTop = Math.max(0, row.offsetTop - Math.min(120, list.clientHeight * 0.27))
+  const paths = world.querySelectorAll<SVGPathElement>('.flow-wire')
+  const trunks = world.querySelectorAll<SVGPathElement>('.flow-bus')
+  groups.forEach((id, i) => flowBuses.set(id, { trunk: trunks[i], targets: [] }))
+  links.forEach((v, i) => {
+    const path = paths[i]
+    diagramEdges.set(v.id, path)
+    flowBuses.get(v.parent!)!.targets.push(v.id)
+    const hit = path.nextElementSibling as SVGPathElement
+    const highlight = (on: boolean) => {
+      path.classList.toggle('hover', on)
+      logFind(v.id)?.classList.toggle('linked', on)
+      logFind(v.parent!)?.classList.toggle('linked', on)
+    }
+    hit.onpointerenter = () => highlight(true)
+    hit.onpointerleave = () => highlight(false)
+  })
+  if (list.length > 24) {
+    activeMap = document.createElement('canvas')
+    activeMap.id = 'flowMap'
+    activeMap.width = 316
+    activeMap.height = 184
+    activeMap.title = t('wfMapHint')
+    activeMap.setAttribute('aria-label', t('wfMapHint'))
+    view.append(activeMap)
+    activeMap.onpointerdown = (e) => {
+      if (e.button !== 0) return
+      activeMap!.setPointerCapture(e.pointerId)
+      seekMap(e.clientX, e.clientY)
+    }
+    activeMap.onpointermove = (e) => {
+      if (activeMap?.hasPointerCapture(e.pointerId)) seekMap(e.clientX, e.clientY)
+    }
+  }
+  selectVertex(logFocus || selected)
+  routeSession()
 }
-function drawLog() {
+function fitSession() {
+  if (!diagram || !positions.size) return
+  const area = canvasArea()
+  const key = logFocus || mainFocus
+  const pos = positions.get(key) || positions.get(diagram.selected)!
+  // Frame the initiating chat and the chosen path at a readable size.
+  // "Fit all" remains explicit for graphs thousands of turns tall.
+  const w = pos.width
+  const columns = Math.max(1, Math.floor((area.width / 0.8 + sessionGap) / (w + sessionGap)))
+  const span = Math.min(width, columns * (w + sessionGap) - sessionGap)
+  zoom = Math.min(1, area.width / span, area.height / Math.max(1, pos.height))
+  const root = positions.get(diagram.root)!
+  const showOrigin = !logFocus && pos.x >= root.x && pos.x + w - root.x <= span
+  const start =
+    showOrigin && !manualOffsets.size
+      ? left
+      : Math.min(left + width - span, Math.max(left, pos.x - Math.floor(columns / 2) * (w + sessionGap)))
+  const cy = Math.max(top - 72 / zoom, boundsOf(pos).y - area.height / (2 * zoom))
+  x = (view.clientWidth - span * zoom) / 2 - start * zoom
+  y =
+    height * zoom <= area.height
+      ? area.top + (area.height - height * zoom) / 2 - top * zoom
+      : area.top - cy * zoom
+  paint()
+}
+function paintOverview() {
+  if (!activeMap || !width || !height || !diagram || !activeMap.clientWidth) return
+  const ctx = activeMap.getContext('2d')!
+  const w = activeMap.width,
+    h = activeMap.height,
+    pad = 10
+  const sx = (w - 2 * pad) / width,
+    sy = (h - 2 * pad) / height
+  const px = (v: number) => pad + (v - left) * sx,
+    py = (v: number) => pad + (v - top) * sy
+  ctx.clearRect(0, 0, w, h)
+  const light = document.documentElement.classList.contains('light')
+  for (const [id, b] of positions) {
+    const v = diagram.vertices.get(id)!
+    ctx.fillStyle = v.relevant ? (light ? '#356caa' : '#80c4ff') : light ? '#a1a6b2' : '#5d606b'
+    ctx.fillRect(px(b.x), py(b.y), b.width * sx, Math.max(1, b.height * sy))
+  }
+  const a = Math.max(2, px(-x / zoom)),
+    b = Math.max(2, py(-y / zoom))
+  const right = Math.min(w - 2, px((view.clientWidth - x) / zoom)),
+    bottom = Math.min(h - 2, py((view.clientHeight - y) / zoom))
+  if (a >= right || b >= bottom) return
+  ctx.fillStyle = light ? '#3579d024' : '#76beff33'
+  ctx.strokeStyle = light ? '#175baa' : '#8accff'
+  ctx.lineWidth = 2
+  const size = Math.max(9, bottom - b)
+  const y0 = (b + bottom - size) / 2
+  ctx.fillRect(a, y0, right - a, size)
+  ctx.strokeRect(a, y0, right - a, size)
+}
+function seekMap(clientX: number, clientY: number) {
+  const map = activeMap!,
+    box = map.getBoundingClientRect()
+  const fraction = (value: number) => Math.max(0, Math.min(1, value))
+  x =
+    view.clientWidth / 2 -
+    (left + width * fraction((((clientX - box.left) / box.width) * map.width - 10) / (map.width - 20))) * zoom
+  y =
+    view.clientHeight / 2 -
+    (top + height * fraction((((clientY - box.top) / box.height) * map.height - 10) / (map.height - 20))) *
+      zoom
+  paint()
+}
+
+function sessionToolbar() {
   const log = graph!.log!,
     item = node(graph!.selected)
-  const scroll = $('logEvents')?.scrollTop || 0
-  const rail = world.querySelector('.log-rail')?.scrollTop || 0
-  const rounds = log.sessions.reduce((n, s) => n + s.rounds.filter((r) => !r.missing).length, 0)
-  const choices: [string, Key][] = [
+  const count = log.sessions.reduce((n, s) => n + s.rounds.filter((r) => !r.missing).length, 0)
+  const controls: [string, Key][] = [
     ['', 'wfRecordAll'],
     ['calls', 'wfCallsOnly']
   ]
-  if (item.uid) choices.push(['item', 'wfRelevant'])
-  choices.push(['parallel', 'wfConcurrentOnly'])
-  const events = logEvents()
-  const rows: string[] = []
-  let date = ''
-  for (const event of events) {
-    const day = event.at ? ui.date(event.at) : t('wfTimeMissing')
-    if (day !== date) {
-      date = day
-      rows.push('<div class="log-day">' + esc(day) + '</div>')
-    }
-    rows.push(event.render())
-  }
-  world.style.transform = 'none'
-  view.style.removeProperty('background-position')
-  view.style.removeProperty('--cell')
+  if (item.uid) controls.push(['item', 'wfRelevant'])
+  controls.push(['parallel', 'wfConcurrentOnly'])
+  $('filters').insertAdjacentHTML(
+    'afterbegin',
+    sel(
+      'logMode',
+      'wfRecordScope',
+      controls
+        .map(([v, k]) =>
+          option(
+            v,
+            t(k) +
+              (v === 'item'
+                ? ' · ' + log.calls.filter(isRelated).length
+                : v === 'parallel'
+                  ? ' · ' + times.filter((c) => c.parallel.length).length
+                  : ''),
+            v === logFilter.show
+          )
+        )
+        .join('')
+    )
+  )
   const back = returnItem ? btn('returnItem', '‹ ' + ui.t('wfBackToItem', { number: returnItem.number })) : ''
-  const related = log.calls.filter(isRelated).length
-  const hasMade = log.sessions.some((s) => s.creator)
-  world.innerHTML = `<div class="log-top">
-    <div class="log-counts">${back}<strong>${t('wfRecord')}</strong>
-      <span>${ui.t('wfAlongsideCount', { count: rounds })}</span><span title="${t('wfCallInfo')}">${ui.t('wfRecordCalls', { count: log.calls.length })}</span>
-      <small>${t('wfLogZone')}</small></div>
-    <div class="log-navigation">
-      <select id="logMode" aria-label="${t('wfRecordScope')}">${choices.map(([id, key]) => option(id, t(key) + (id === 'item' ? ' · ' + related : id === 'parallel' ? ' · ' + times.filter((m) => m.parallel.length).length : ''), logFilter.show === id)).join('')}</select>
-      ${btn('logLocate:start', t('wfAtStart'))}
-      ${hasMade ? btn('logLocate:made', t('wfLocateMade'), 'class="locate-made"') : ''}
-      ${btn('logLocate:end', t('wfAtEnd'))}
-    </div></div>
-    <div class="log-layout">${logRail()}<section id="logEvents" tabindex="0" aria-label="${t('wfRecord')}">
-    ${rows.join('') || '<div class="log-no-events">' + p(t('wfNoEvents')) + btn('clearFilters', t('wfClear')) + '</div>'}</section></div>`
-  world.querySelector('.log-rail')!.scrollTop = rail
-  $('logMode').onchange = (e) => {
-    logFilter.show = (e.target as HTMLSelectElement).value
-    redrawLog()
-    $('logMode').focus({ preventScroll: true })
+  const countText = ui.t('wfRecordCalls', { count: log.calls.length })
+  const choose = log.calls.length
+    ? `<div class="flow-seek" title="${t('wfCallInfo')}">
+    ${btn('seek:prev', '‹', 'aria-label="' + t('wfPrevCall') + '" title="' + t('wfPrevCall') + '"')}
+    <input type="text" id="callNumber" inputmode="numeric" aria-label="${t('wfLocateCall')}" title="${t('wfFindNumber')}" placeholder="${t('wfNumber')}" autocomplete="off"/>
+    <span>/ ${countText}</span>${btn('seek:next', '›', 'aria-label="' + t('wfNextInOrder') + '" title="' + t('wfNextInOrder') + '"')}</div>`
+    : ''
+  $('legend').innerHTML =
+    back +
+    `<div class="flow-home">
+    ${btn('logLocate:root', t('wfRoleChat'), 'title="' + t('wfLogJump') + '"')}
+    ${item.uid ? btn('logLocate:made', t('wfItem') + ' #' + item.number, 'class="flow-item-jump"') : ''}
+    <span>${ui.t('wfAlongsideCount', { count })}</span>
+  </div>` +
+    choose
+  const input = $('callNumber') as HTMLInputElement | null
+  if (input) {
+    input.onfocus = () => input.select()
+    input.onblur = syncCallPicker
+    input.onkeydown = (e) => {
+      if (e.key === 'Escape') {
+        input.blur()
+        return
+      }
+      if (e.key !== 'Enter') return
+      e.preventDefault()
+      const i = Number(input.value.trim()) - 1
+      if (!/^\d+$/.test(input.value.trim()) || !log.calls[i]) {
+        syncCallPicker()
+        input.select()
+        return
+      }
+      input.blur()
+      void action('logEvent:call:' + i)
+    }
   }
-  if (logLocate) locateEvent(logLocate)
-  else $('logEvents').scrollTop = scroll
-  logLocate = ''
+  if (diagram) syncCallPicker()
+}
+function currentCall() {
+  if (logFocus.startsWith('call:') || logFocus.startsWith('answer:')) return Number(logFocus.split(':')[1])
+  return -1
+}
+function syncCallPicker() {
+  const empty = $('legend').querySelector('[data-action="clearFilters"]')
+  if (diagram && logCount() && !visibleCalls.length) {
+    if (!empty)
+      $('legend').insertAdjacentHTML('beforeend', btn('clearFilters', t('wfNoNodes') + ' · ' + t('wfClear')))
+  } else empty?.remove()
+  const input = $('callNumber') as HTMLInputElement | null
+  if (!input) return
+  const i = currentCall(),
+    pos = visibleCalls.indexOf(i)
+  input.value = i >= 0 ? String(i + 1) : ''
+  const seek = (which: string) =>
+    document.querySelector<HTMLButtonElement>('[data-action="seek:' + which + '"]')!
+  seek('prev').disabled = !visibleCalls.length || pos === 0
+  seek('next').disabled = !visibleCalls.length || pos === visibleCalls.length - 1
+}
+function locateEvent(id: string) {
+  const pos = positions.get(id)
+  if (!pos) return
+  center(1, id)
+  world.querySelector('.located')?.classList.remove('located')
+  pos.el.classList.add('located')
 }
 function redrawLog(reset = false) {
-  const key = logFocus || $('logEvents')?.querySelector<HTMLElement>('[aria-current=true]')?.dataset.key
   if (reset) logFilter = { ...logDefault }
-  logLocate = key || 'start'
   toolbar()
-  drawLog()
+  draw()
+  fit(true)
 }
+function sessionDetails(key: string, close: string) {
+  const log = graph!.log!,
+    i = Number(key.split(':')[1]),
+    upstream = key === 'origin'
+  const s = upstream ? diagram!.upstream! : log.sessions[i]
+  const name = upstream
+    ? t(key === diagram!.root ? 'wfRoleChat' : 'wfChatElse')
+    : logSessionLabel(log.sessions[i])
+  const rounds = upstream ? [] : log.sessions[i].rounds
+  const count = rounds.filter((r) => !r.missing).length
+  const last = rounds.length - 1
+  const connections = log.calls.filter((c) => (upstream ? c.sourceSid === s.sid : c.sessions.includes(i)))
+  $('tabs').innerHTML = '<strong>' + name + '</strong>' + close
+  inspector.innerHTML =
+    '<h2>' +
+    esc(s.title || s.owner) +
+    '</h2>' +
+    dl(
+      [
+        ['wfOwner', s.owner],
+        ['wfChatId', s.sid],
+        ['wfCreatedAt', upstream ? '' : stamp(log.sessions[i].start)]
+      ],
+      true
+    ) +
+    '<div class="row">' +
+    btn('logJump:' + (upstream ? 'upstream' : i), t('wfJump') + ' ↗') +
+    btn('logEvent:made', node(graph!.selected).uid ? t('wfViewItem') : t('wfDetail')) +
+    '</div>' +
+    '<div class="row flow-stats">' +
+    (count ? pill(ui.t('wfAlongsideCount', { count }), 'indigo') : '') +
+    pill(ui.t('wfRecordCalls', { count: connections.length }), 'blue') +
+    '</div>' +
+    (last >= 0
+      ? '<div class="row">' +
+        btn('logEvent:round:' + i + ':0', t('wfAtStart')) +
+        btn('logEvent:round:' + i + ':' + last, t('wfAtEnd')) +
+        '</div>'
+      : '')
+  inspector.scrollTop = 0
+}
+
 function logCallLink(j: number, extra = '') {
   const other = graph!.log!.calls[j]
   return `<button class="log-link" data-action="logEvent:call:${j}">
@@ -1754,6 +2110,7 @@ function inspectLog(close: string) {
     log = g.log!,
     item = node(g.selected),
     i = Number(index)
+  if (type === 'origin' || type === 'chat') return sessionDetails(logFocus, close)
   if (type === 'round') {
     const s = log.sessions[i],
       r = s.rounds[Number(n)]
@@ -1820,7 +2177,7 @@ function inspectLog(close: string) {
       <h2>${esc(callFrom(c))} → ${esc(callTo(c))}</h2>
       <div class="row log-details-actions">${logButtons(i)}${btn('logLocate:call:' + i, t('wfLocateCall'))}
       ${c.end && (c.reply || c.outcome === 'answered') ? btn('logLocate:answer:' + i, t('wfLocateReply')) : ''}</div>
-      ${trace?.subject ? p(trace.subject) : ''}${turnLinksFor(c)}
+      ${trace?.subject || c.subject ? p(trace?.subject || c.subject || '') : ''}${turnLinksFor(c)}
       ${dl([
         ['wfType', t(edgeLabels[c.kind as Edge['kind']] || 'wfMessage')],
         ['wfRequestAt', stamp(c.at)],
@@ -1852,7 +2209,7 @@ function inspectLog(close: string) {
       ${timing.nested.length ? section('wfNestedTime', p(t('wfNestedHint')) + parallelChart(i, timing.nested)) : ''}
       ${peers.length ? section('wfOverlapping', p(t('wfPendingInfo')) + peers.map(overlap).join('')) : ''}
       ${timing.ties.length ? section('wfSameSecond', p(t('wfTieNote')) + timing.ties.map((j) => logCallLink(j)).join('')) : ''}
-      ${trace ? callSteps(trace) : ''}`
+      ${callSteps(trace || c)}`
   }
   inspector.scrollTop = 0
 }
@@ -1861,9 +2218,8 @@ function draw() {
   if (!graph) return
   positions.clear()
   cables = []
-  view.classList.toggle('log-open', logOpen())
-  world.classList.toggle('log-world', logOpen())
-  if (logOpen()) return drawLog()
+  clearDiagram()
+  if (logOpen()) return drawSession()
   if (historyMode) return drawTurns(graph.turns!)
   const nodes = subset(graph),
     ids = new Set(nodes.map((n) => n.id))
@@ -2186,6 +2542,7 @@ function activityDetails() {
           '</div>'
       ) +
       p(t('wfLogNote')) +
+      p(t('wfContextLink')) +
       (missing ? p(ui.t('wfPartialHistory', { count: missing })) : '') +
       (g.gaps.length ? p(t('wfLogGap')) : '') +
       '</div>'
@@ -2276,7 +2633,7 @@ function details(n: NodeData) {
     graph!.log!.sessions.some((s) => s.current && s.sid === n.sid && !s.creator)
       ? btn('jump:' + n.id, t('wfOpenCurrent') + ' ↗')
       : jumpBtn(n)) +
-    (!historyMode && n.id === graph!.selected && graph!.turns?.length
+    (!logOpen() && !historyMode && n.id === graph!.selected && graph!.turns?.length
       ? btn('history', ui.t('wfItemLog', { count: graph!.turns.length }))
       : '') +
     (n.uid && graph!.selected !== n.id ? btn('open:' + n.id, t('wfView')) : '') +
@@ -2608,9 +2965,7 @@ function readerSearch(result: Letter) {
 // Stay in the user's current filter when stepping through calls. Load only
 // the chosen side, and only after a click on a specific numbered button.
 function adjacentLetters(index: number, side: 'prompt' | 'reply') {
-  const visible = Array.from(world.querySelectorAll<HTMLElement>('.event-call'), (el) =>
-    Number(el.dataset.key?.split(':')[1])
-  ).filter((i) => graph!.log!.calls[i]?.[side])
+  const visible = visibleCalls.filter((i) => graph!.log!.calls[i]?.[side])
   const at = visible.indexOf(index)
   if (at < 0) return ''
   const before = visible[at - 1],
@@ -2628,14 +2983,12 @@ async function readTrace(index: number, side: 'prompt' | 'reply', session = fals
   const e = entries?.[index]
   const id = e?.[side]
   if (!e || !id || !entries) return
-  if (session && logOpen() && logFocus !== 'call:' + index) {
-    const key = 'call:' + index
-    const selected = logFind(key)
-    if (selected) {
-      if (!reader.hidden) locateEvent(key)
-      world.querySelector('[data-key][aria-current=true]')?.setAttribute('aria-current', 'false')
-      selected.setAttribute('aria-current', 'true')
+  if (session && logOpen()) {
+    const key = (side === 'reply' && logFind('answer:' + index) ? 'answer:' : 'call:') + index
+    if (logFind(key) && logFocus !== key) {
       logFocus = key
+      selectVertex(key)
+      if (!reader.hidden) locateEvent(key)
       if (tab === 'detail' && inspectorOpen) inspect()
     }
   }
@@ -2852,7 +3205,7 @@ async function copy(text: string) {
   }
   notify('wfCopied')
 }
-async function action(value: string) {
+async function action(value: string, fromCanvas = false) {
   const [name, ...args] = value.split(':'),
     id = args.join(':')
   if (name === 'catalog') return setCatalogOpen(!catalogOpen)
@@ -2881,7 +3234,7 @@ async function action(value: string) {
           ? { sid: c.sourceSid, bot: c.sourceBot }
           : { sid: c.targetSid, bot: c.targetBot }
         : id === 'upstream'
-          ? log.origin
+          ? diagram?.upstream
           : log.sessions[Number(id)]
     if (target?.bot && target.sid) {
       const response = await orca.plugin.request('attendance.jump', {
@@ -2899,29 +3252,24 @@ async function action(value: string) {
     if (innerWidth < 1100 && inspectorOpen) await action('inspector')
     return
   }
-  if (name === 'logLocate') {
-    const isEvent = !['start', 'end'].includes(id)
-    if (isEvent && (!logFind(id) || logCount())) redrawLog(true)
-    if (innerWidth < 1100 && inspectorOpen) await action('inspector')
-    locateEvent(id)
-    world.querySelector('.located')?.classList.remove('located')
-    if (isEvent) logFind(id)?.classList.add('located')
+  if (name === 'seek') {
+    const pos = visibleCalls.indexOf(currentCall())
+    const i = visibleCalls[id === 'prev' ? (pos < 0 ? visibleCalls.length - 1 : pos - 1) : pos + 1]
+    if (i != null) return action('logEvent:call:' + i)
     return
   }
-  if (name === 'logEvent') {
-    const fromInspector = inspector.contains(document.activeElement)
-    logFocus = id === 'made' ? '' : id
+  if (name === 'logLocate' || name === 'logEvent') {
+    if (id !== 'root' && id !== 'made' && !logFind(id)) redrawLog(true)
+    const key = id === 'root' ? diagram!.root : id === 'made' ? diagram!.selected : id
+    if (!logFind(key)) return
+    logFocus = id === 'made' ? '' : key
     tab = 'detail'
     selectedEdge = ''
     current = graph!.selected
-    if (!inspectorOpen) await action('inspector')
-    if (fromInspector && logFocus) {
-      if (!logFind(id)) redrawLog(true)
-      locateEvent(id)
-    }
+    if (name === 'logEvent' && !inspectorOpen) await action('inspector')
     world.querySelector('.located')?.classList.remove('located')
-    world.querySelector('[data-key][aria-current=true]')?.setAttribute('aria-current', 'false')
-    logFind(id)?.setAttribute('aria-current', 'true')
+    selectVertex(key)
+    if (!fromCanvas || zoom < 0.48) locateEvent(key)
     inspect()
     return
   }
@@ -2979,7 +3327,7 @@ async function action(value: string) {
   if (name === 'relayout') {
     manualOffsets.clear()
     draw()
-    return fit()
+    return fit(logOpen())
   }
   if (name === 'reload') return load(graph!.selected, returnItem)
   if (name === 'returnItem' && returnItem) return load(returnItem.id)
@@ -3148,7 +3496,7 @@ async function action(value: string) {
 document.addEventListener('click', (e) => {
   if ((e.target as Element).closest('.node-preview')) return
   const button = (e.target as Element).closest<HTMLElement>('[data-action]')
-  if (button) void action(button.dataset.action!).catch(() => notify())
+  if (button) void action(button.dataset.action!, world.contains(button)).catch(() => notify())
 })
 document.addEventListener('keydown', (e) => {
   const el = e.target as HTMLElement
@@ -3173,6 +3521,7 @@ orca.on?.('theme', ({ colorScheme }) => {
     void orca.plugin
       .request('attendance.workflowAppearance', { theme: colorScheme, locale: orca.locale })
       .catch(() => {})
+  paintOverview()
   if (ui.locale !== createI18n(orca.locale).locale) {
     ui = createI18n(orca.locale)
     document.documentElement.lang = ui.locale

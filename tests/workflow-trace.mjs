@@ -291,6 +291,7 @@ const sessionLog = {
       {
         ...entries[0],
         to: '最终验收',
+        outcome: 'posted',
         at: start + 6005000,
         end: undefined,
         reply: undefined,
@@ -375,7 +376,7 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
         const errors = await page.evaluate(() =>
           [
             ...document.querySelectorAll(
-              'body, #reader, #drawer, #inspector, #legend, .call-steps li, .round-focus, .round-focus button, .node-head, .edge-pill, #tabs, .log-rail, .log-navigation, .log-card, #logEvents, .parallel-line, .log-link, .record-source, .event-line, .log-path'
+              'body, #reader, #drawer, #inspector, #legend, .call-steps li, .round-focus, .round-focus button, .node-head, .edge-pill, #tabs, .flow-home, .flow-seek, .flow-body, .flow-field, .flow-foot, .flow-route, .flow-tags, .parallel-line, .log-link'
             )
           ]
             .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 1)
@@ -387,13 +388,15 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       const noViews = async () => {
         assert.equal(
           await page
-            .locator('#flow, .view-switch, [data-action=flow], [data-action=relations], #legend button')
+            .locator(
+              '#flow, .view-switch, [data-action=flow], [data-action=relations], #logEvents, .log-world, .log-rail, .event-line, .log-top'
+            )
             .count(),
           0
         )
         assert.doesNotMatch(
           await page.innerText('body'),
-          /执行流程|协作关系|執行流程|協作關係|Execution flow/
+          /执行流程|协作关系|執行流程|協作關係|Execution flow|会话记录|對話紀錄|Session history/
         )
         assert.ok(await page.isVisible('#world'))
       }
@@ -618,34 +621,110 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       data = sessionLog
       await page.setViewportSize({ width: 1860, height: 850 })
       await click('reload')
-      await page.waitForSelector('#logEvents .event-call')
+      await page.waitForSelector('.flow-call')
       await noViews()
       const count = reads.length
-      assert.match(await page.innerText('.log-counts'), /601 轮/)
-      assert.equal(await page.locator('.event-round').count(), 601)
-      assert.equal(await page.locator('.event-call').count(), 105)
-      assert.equal(await page.locator('.record-source').count(), 3)
-      assert.match(await page.innerText('.record-source.creator'), /最初的会话/)
-      assert.equal(await page.locator('.record-source demo').count(), 0)
-      assert.equal(await page.locator('.event-call').filter({ hasText: '同一位复核人' }).count(), 100)
-      const order = await page
-        .locator('.event-answer,.event-call')
-        .evaluateAll((els) => els.slice(0, 8).map((el) => el.dataset.key))
-      assert.deepEqual(order, [
-        'call:0',
-        'call:1',
-        'call:2',
-        'call:3',
-        'answer:3',
-        'answer:1',
-        'answer:2',
-        'answer:0'
-      ])
+      assert.match(await page.innerText('.flow-home'), /601 轮/)
+      assert.match(await page.innerText('.flow-seek'), /105 次调用/)
+      assert.equal(await page.locator('.flow-round').count(), 601)
+      assert.equal(await page.locator('.flow-call').count(), 105)
+      assert.equal(await page.locator('.flow-answer').count(), 104)
+      assert.equal(await page.locator('.flow-chat,.flow-origin').count(), 3)
+      assert.match(await page.innerText('[data-key="chat:0"]'), /最初的会话/)
+      assert.equal(await page.locator('.flow-node demo').count(), 0)
+      assert.equal(await page.locator('.flow-call').filter({ hasText: '同一位复核人' }).count(), 100)
+      assert.deepEqual(
+        await page.locator('.flow-call').evaluateAll((els) => els.map((el) => el.dataset.key)),
+        Array.from({ length: 105 }, (_, i) => 'call:' + i)
+      )
+      assert.equal(await page.locator('.flow-wire[data-from="call:1"][data-to="call:3"]').count(), 1)
+      assert.equal(await page.locator('.flow-wire[data-from="call:1"][data-to="answer:1"]').count(), 1)
+      assert.equal(await page.locator('.flow-wire[data-from="round:0:10"][data-to="call:0"]').count(), 1)
+      assert.ok(await page.isVisible('#flowMap'))
+      const geometry = async () =>
+        assert.deepEqual(
+          await page.evaluate(() => {
+            const nodes = [...document.querySelectorAll('.flow-node')]
+            const byId = new Map(nodes.map((n) => [n.dataset.key, n]))
+            const errors = []
+            const root = nodes.find((n) => n.classList.contains('origin'))
+            const columns = new Map()
+            for (const n of nodes) {
+              if (n !== root && n.offsetLeft <= root.offsetLeft) errors.push('origin column')
+              if (!columns.has(n.offsetLeft)) columns.set(n.offsetLeft, [])
+              columns.get(n.offsetLeft).push(n)
+            }
+            for (const column of columns.values()) {
+              column.sort((a, b) => a.offsetTop - b.offsetTop)
+              for (let i = 1; i < column.length; i++) {
+                if (column[i - 1].offsetTop + column[i - 1].offsetHeight > column[i].offsetTop)
+                  errors.push('overlap')
+              }
+            }
+            const paths = [...document.querySelectorAll('.flow-wire')]
+            if (paths.length !== nodes.length - 1) errors.push('edges')
+            for (const p of paths) {
+              const from = byId.get(p.dataset.from)
+              const to = byId.get(p.dataset.to)
+              if (from.offsetLeft >= to.offsetLeft) errors.push('backwards')
+              if (!from.querySelector('.flow-out') || !to.querySelector('.flow-in')) errors.push('port')
+              const end = p.getPointAtLength(p.getTotalLength())
+              const b = to.querySelector('.flow-in').getBoundingClientRect()
+              const point = end.matrixTransform(p.getScreenCTM())
+              if (Math.abs(point.x - b.x - b.width / 2) > 1 || Math.abs(point.y - b.y - b.height / 2) > 1)
+                errors.push('detached socket')
+            }
+            return errors.slice(0, 4)
+          }),
+          []
+        )
+      await geometry()
+      const jumpTo = async (n) => {
+        await page.fill('#callNumber', String(n))
+        await page.press('#callNumber', 'Enter')
+        await page.waitForSelector('[data-key="call:' + (n - 1) + '"].selected')
+        const inView = await page.evaluate(() => {
+          const box = document.querySelector('#viewport').getBoundingClientRect()
+          const card = document.querySelector('.flow-node.selected').getBoundingClientRect()
+          return card.x >= box.x && card.y >= box.y && card.right <= box.right && card.bottom <= box.bottom
+        })
+        assert.ok(inView, 'call ' + n + ' in view')
+      }
+      await shot('session-graph')
+      await jumpTo(105)
+      assert.equal(await page.isDisabled('[data-action="seek:next"]'), true)
+      await click('seek:prev')
+      assert.equal(await page.inputValue('#callNumber'), '104')
+      await jumpTo(1)
+      assert.equal(await page.isDisabled('[data-action="seek:prev"]'), true)
+      await click('seek:next')
+      assert.equal(await page.inputValue('#callNumber'), '2')
+      const second = page.locator('[data-key="call:1"]')
+      const wire = page.locator('.flow-wire[data-to="call:1"]')
+      const oldD = await wire.getAttribute('d')
+      const box = await second.boundingBox()
+      await page.mouse.move(box.x + 100, box.y + 12)
+      await page.mouse.down()
+      await page.mouse.move(box.x + 128, box.y + 51, { steps: 3 })
+      await page.mouse.up()
+      const moved = await second.boundingBox()
+      assert.ok(Math.abs(moved.x - box.x - 28) < 1 && Math.abs(moved.y - box.y - 39) < 1)
+      assert.notEqual(await wire.getAttribute('d'), oldD)
+      await click('relayout')
+      assert.equal(await wire.getAttribute('d'), oldD)
+      await click('fit')
+      assert.ok(parseFloat(await page.innerText('#zoom')) < 3)
+      await click('locate')
+      assert.equal(await page.innerText('#zoom'), '100%')
+      await click('minus')
+      assert.ok(parseFloat(await page.innerText('#zoom')) < 100)
+      await click('plus')
+      assert.equal(await page.innerText('#zoom'), '100%')
+      await second.locator('.node-head').click()
       assert.match(await page.innerText('[data-key="call:1"]'), /并发处理/)
       assert.match(await page.innerText('[data-key="call:1"]'), /同秒发出/)
       assert.doesNotMatch(await page.innerText('[data-key="call:2"]'), /并发处理/)
       assert.match(await page.innerText('[data-key="call:2"]'), /请求重叠/)
-      await click('logEvent:call:1', '#logEvents')
       assert.match(await page.innerText('#inspector'), /处理时段重叠/)
       assert.match(await page.innerText('#inspector'), /同一秒/)
       assert.match(await page.innerText('#inspector'), /00:00:27/)
@@ -653,10 +732,14 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.equal(reads.length, count)
       await layout()
       await shot('sessions')
-      await checkContrast(page, theme, '.log-top, .log-rail, #inspector, .event-call[aria-current=true]')
+      await checkContrast(
+        page,
+        theme,
+        '#legend, #inspector, .flow-call[aria-current=true], .flow-node.origin, .flow-item'
+      )
       await page.click('#inspector .call-steps summary')
       assert.match(await page.innerText('#inspector'), /Lint 校验/)
-      await click('logLetter:1:prompt', '#logEvents')
+      await click('logLetter:1:prompt', '#world')
       await page.waitForSelector('#body')
       assert.match(await page.innerText('#body'), /prompt2/)
       await click('compareLog:0:1', '#reader')
@@ -669,16 +752,16 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.deepEqual(reads.slice(count), ['prompt2', 'prompt1', 'answer2'])
       await click('logLocate:answer:1', '#inspector')
       assert.equal(await page.getAttribute('.located', 'data-key'), 'answer:1')
-      await click('logEvent:answer:1', '#logEvents')
+      await page.locator('.flow-answer[data-key="answer:1"] .node-head').click()
       await click('logLocate:call:1', '#inspector')
       assert.equal(await page.getAttribute('.located', 'data-key'), 'call:1')
-      await click('logEvent:call:0', '#logEvents')
+      await jumpTo(1)
       await click('logEvent:round:0:10', '#inspector')
       assert.match(await page.innerText('#inspector'), /#9001 · #9002/)
       assert.match(await page.innerText('#inspector'), /本轮调用/)
       assert.equal(await page.locator('#inspector .log-link').count(), 1)
       await click('logEvent:call:0', '#inspector')
-      assert.equal(await page.getAttribute('.event-call[aria-current=true]', 'data-key'), 'call:0')
+      assert.equal(await page.getAttribute('.flow-call[aria-current=true]', 'data-key'), 'call:0')
       await click('logEvent:round:0:10', '#inspector')
       await Promise.all([
         page.waitForResponse(
@@ -689,9 +772,10 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.equal(jumps.at(-1).chatId, 'original-chat')
       await click('logEvent:made', '#inspector')
       await click('logRelated', '#inspector')
-      assert.equal(await page.locator('.event-call').count(), 2)
+      assert.equal(await page.locator('.flow-call').count(), 2)
       assert.match(await page.innerText('[data-key="call:1"]'), /关联 #9001/)
-      await click('logLetter:0:prompt', '#logEvents')
+      await jumpTo(1)
+      await click('logLetter:0:prompt', '#world')
       await page.waitForSelector('#body')
       await click('logLetter:1:prompt', '#reader')
       await page.waitForSelector('#body')
@@ -699,28 +783,29 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.equal(await page.locator('#reader [data-action="logLetter:2:prompt"]').count(), 0)
       await click('close')
       assert.deepEqual(reads.slice(-2), ['prompt1', 'prompt2'])
-      assert.equal(await page.getAttribute('.event-call[aria-current=true]', 'data-key'), 'call:1')
-      await page.selectOption('#logMode', 'parallel')
-      assert.equal(await page.locator('.event-call').count(), 3)
-      await page.selectOption('#logMode', 'calls')
-      assert.equal(await page.locator('.event-call').count(), 105)
-      assert.equal(await page.locator('.event-round').count(), 0)
+      assert.equal(await page.getAttribute('.flow-call[aria-current=true]', 'data-key'), 'call:1')
       await click('filters')
+      await page.selectOption('#logMode', 'parallel')
+      assert.equal(await page.locator('.flow-call').count(), 3)
+      await page.selectOption('#logMode', 'calls')
+      assert.equal(await page.locator('.flow-call').count(), 105)
+      assert.equal(await page.locator('.flow-round').count(), 0)
       await page.selectOption('#logSession', '1')
-      assert.equal(await page.locator('.event-call').count(), 1)
+      assert.equal(await page.locator('.flow-call').count(), 1)
       await page.keyboard.press('Escape')
       await click('logLocate:made')
-      assert.equal(await page.locator('.event-round').count(), 601)
+      assert.equal(await page.locator('.flow-call').count(), 1)
       assert.equal(await page.getAttribute('.located', 'data-key'), 'made')
-      await click('logLocate:end')
-      assert.ok(
-        await page
-          .locator('#logEvents')
-          .evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2)
-      )
-      await click('logLocate:start')
-      assert.equal(await page.locator('#logEvents').evaluate((el) => el.scrollTop), 0)
-      await click('logEvent:call:1', '#logEvents')
+      await click('filters')
+      await click('clearFilters', '#filters')
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('.flow-round').count(), 601)
+      await click('logLocate:root')
+      assert.equal(await page.getAttribute('.located', 'data-key'), 'chat:0')
+      await page.locator('.flow-node.origin .node-head').click()
+      await click('logEvent:round:0:599', '#inspector')
+      assert.equal(await page.getAttribute('.flow-node.selected', 'data-key'), 'round:0:599')
+      await jumpTo(2)
       for (const locale of ['en', 'zh-Hant', 'zh-Hans']) {
         server.setAppearance(theme, locale)
         await page.waitForFunction((lang) => document.documentElement.lang === lang, locale)
@@ -729,8 +814,103 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
           await layout()
         }
       }
+      // Creation can happen late in a long chat. Verify the actual upstream
+      // handoff and the item fit together, without a second view to switch to.
+      const delivery = {
+        ...entries[3],
+        at: start - 2000,
+        end: start + 2000,
+        sourceSid: startChat.sid,
+        sourceBot: startChat.bot,
+        targetSid: 'original-chat',
+        targetBot: from.bot,
+        targetTurn: [0, 10],
+        prompt: 'initial',
+        reply: 'initial-reply',
+        sessions: [0],
+        scope: 'turn',
+        traceIndex: 3
+      }
+      const creator = structuredClone(sessionLog.log.sessions[0])
+      creator.rounds[10].received = 1
+      data = {
+        ...sessionLog,
+        log: {
+          ...sessionLog.log,
+          sessions: [creator],
+          calls: [delivery, ...sessionLog.log.calls.slice(0, 3)]
+        }
+      }
+      await click('reload')
+      // A horizontal SVG curve has a zero-height geometry box.
+      await page.waitForSelector('.flow-wire[data-from="call:0"][data-to="chat:0"]', { state: 'attached' })
+      await noViews()
+      await geometry()
+      await layout()
+      const sequence = await page.evaluate(() => {
+        const view = document.querySelector('#viewport').getBoundingClientRect()
+        const nodes = ['origin', 'call:0', 'chat:0', 'made'].map((key) =>
+          document.querySelector('[data-key="' + key + '"]').getBoundingClientRect()
+        )
+        return nodes.every(
+          (box, i) =>
+            box.left >= view.left &&
+            box.right <= view.right &&
+            box.top >= view.top &&
+            box.bottom <= view.bottom &&
+            (!i || box.left > nodes[i - 1].right)
+        )
+      })
+      assert.ok(
+        sequence,
+        'the first frame shows the starting chat, its call, the creation chat, then the selected item'
+      )
+      await shot('handoff-cards')
+      await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON().name === 'attendance.jump'
+        ),
+        click('logJump:upstream', '#world')
+      ])
+      assert.equal(jumps.at(-1).chatId, startChat.sid)
+      const map = await page.locator('#flowMap').boundingBox()
+      const tx = () => page.locator('#world').evaluate((el) => el.style.transform)
+      const originalTransform = await tx()
+      await page.mouse.click(map.x + map.width / 2, map.y + map.height * 0.7)
+      assert.notEqual(await tx(), originalTransform)
+      await click('logLocate:made')
+      assert.equal(await page.getAttribute('.flow-node.selected', 'data-key'), 'made')
+      // Chat collaborations use the same cards. An empty filter must leave a
+      // working way back and switching away must remove the old controls.
+      data = {
+        ...chat,
+        log: {
+          sessions: [{ ...creator, creator: false, current: true, rounds: [] }],
+          calls: sessionLog.log.calls
+            .slice(0, 2)
+            .map((c) => ({ ...c, scope: 'chat', sourceTurn: undefined, processing: undefined }))
+        }
+      }
+      await click('reload')
+      await page.waitForSelector('.flow-chat.origin')
+      await noViews()
+      assert.equal(await page.locator('.flow-item,#flowMap').count(), 0)
+      assert.equal(await page.locator('.flow-call').count(), 2)
+      await geometry()
+      await click('filters')
+      await page.selectOption('#logMode', 'parallel')
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('.flow-call').count(), 0)
+      await click('clearFilters', '#legend')
+      assert.equal(await page.locator('.flow-call').count(), 2)
+      assert.equal(await page.locator('#legend [data-action="clearFilters"]').count(), 0)
+      data = chat
+      await click('reload')
+      await page.waitForSelector('.node:not(.flow-node)')
+      assert.equal(await page.locator('.flow-node, .flow-home, .flow-seek, #flowMap, #logMode').count(), 0)
+      await noViews()
       console.log(
-        'PASS complete chat, repeated calls, chronological replies, overlap, prompt comparison, timeline navigation',
+        'PASS single node canvas, all turns, repeated calls, replies, concurrency, message comparison and navigation',
         theme
       )
       assert.deepEqual(errors, [])

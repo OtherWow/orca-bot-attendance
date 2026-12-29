@@ -9832,7 +9832,128 @@ test('browser RPC shares graph scope, draft versions and the live worktree jump 
 
 import { traceStep, traceReceipt } from './workflow-evidence.ts'
 import { sessionReaders, traceReaders } from './workflow-trace.ts'
-import { callTiming, type SessionCall } from './workflow-model.ts'
+import { callTiming, sessionDiagram, sessionLayout, type SessionCall, type SessionLog } from './workflow-model.ts'
+
+function cardSession(): SessionLog {
+  const request: SessionCall = {
+    kind: 'handoff',
+    scope: 'item',
+    item: 9,
+    steps: [],
+    at: 1000,
+    from: 'Editor',
+    to: 'Reviewer',
+    sessions: [0],
+    targetTurn: [0, 1],
+    sourceSid: 'first',
+    targetSid: 'review',
+    sourceBot: 'local/editor'
+  }
+  const round: SessionLog['sessions'][number]['rounds'][number] = {
+    start: 1110,
+    end: 1190,
+    received: 1,
+    shared: false,
+    state: 'completed',
+    events: ['made'],
+    items: [9]
+  }
+  const followUp: SessionCall = {
+    kind: 'question',
+    scope: 'turn',
+    steps: [],
+    from: 'Reviewer',
+    to: 'Checker',
+    sessions: [0],
+    sourceSid: 'review',
+    targetSid: 'verify',
+    at: 1130,
+    sourceTurn: [0, 1],
+    reply: 'one',
+    end: 1170
+  }
+  return {
+    origin: { sid: 'first', bot: 'local/editor', owner: 'Editor', title: 'Start' },
+    sessions: [
+      {
+        sid: 'review',
+        bot: 'local/review',
+        owner: 'Reviewer',
+        title: 'Review',
+        start: 20,
+        creator: true,
+        current: true,
+        rounds: [
+          { ...round, received: 0, events: [], items: [], start: 20, end: 100 },
+          round,
+          { ...round, start: 1200, end: 1300, events: ['commented'] }
+        ]
+      }
+    ],
+    calls: [request, followUp, { ...followUp, reply: 'two', at: 1140, end: 1160 }]
+  }
+}
+const cardItem = { uid: 'item', number: 9, start: 1120 }
+test('a session canvas keeps every occurrence and places its verified starting chat in a separate first column', () => {
+  const log = cardSession()
+  const g = sessionDiagram(log, cardItem, new Set([0, 1, 2]), true)
+  assert.equal(g.root, 'origin')
+  assert.equal(g.selected, 'made')
+  const path = ['origin', 'call:0', 'chat:0', 'made', 'round:0:1', 'call:1', 'answer:1']
+  assert.equal(g.vertices.size, 11)
+  for (const [i, id] of path.entries()) assert.equal(g.vertices.get(id)?.parent, path[i - 1], id)
+  assert.equal(g.vertices.get('answer:2')?.parent, 'call:2')
+  assert.equal(g.vertices.get('round:0:0')?.parent, 'chat:0')
+  const boxes = sessionLayout(
+    g,
+    new Map([
+      ['call:1', 225],
+      ['call:2', 182]
+    ]),
+    g.selected
+  )
+  assert.equal(boxes.size, g.vertices.size)
+  for (const [i, key] of path.entries()) assert.equal(boxes.get(key)?.column, i)
+  assert.ok(boxes.get('call:2')!.y - boxes.get('call:1')!.y > 204)
+  assert.equal([...boxes.values()].filter((p) => p.column === 0).length, 1)
+  const filtered = sessionDiagram(log, cardItem, new Set([1]), false)
+  assert.equal(filtered.root, g.root)
+  assert.equal(filtered.vertices.get('chat:0')?.relation, 'context')
+  assert.deepEqual([...filtered.vertices.keys()].sort(), ['answer:1', 'call:1', 'chat:0', 'made', 'origin'])
+  delete log.origin
+  assert.equal(sessionDiagram(log, cardItem, new Set([0, 1, 2]), true).upstream?.sid, 'first')
+})
+
+test('later or ambiguous handoffs cannot claim creation and missing ancestors cannot hide calls', () => {
+  const log = cardSession()
+  const visible = new Set([0, 1, 2])
+  log.calls[0].targetTurn = [0, 2]
+  log.calls[0].at = 1195
+  const g = sessionDiagram(log, cardItem, visible, true)
+  assert.equal(g.root, 'chat:0')
+  assert.equal(g.vertices.get('made')?.parent, 'chat:0')
+  assert.equal(g.vertices.get('round:0:2')?.parent, 'call:0')
+  assert.equal(g.vertices.get('origin')?.relation, 'context')
+  log.calls[0].targetTurn = [0, 1]
+  log.sessions[0].rounds[1].received = 2
+  assert.equal(sessionDiagram(log, cardItem, visible, true).root, 'chat:0')
+  log.calls[1].parentCall = 2
+  log.calls[2].parentCall = 1
+  const cyclic = sessionDiagram(log, cardItem, visible, true)
+  const positions = sessionLayout(cyclic, new Map(), cyclic.selected)
+  assert.equal(positions.size, cyclic.vertices.size)
+  for (const v of cyclic.vertices.values())
+    if (v.parent) assert.ok(positions.get(v.parent)!.column < positions.get(v.id)!.column)
+  const single = sessionDiagram(
+    { sessions: log.sessions, calls: [] },
+    { uid: '', number: 0, start: 0 },
+    new Set(),
+    true
+  )
+  assert.equal(single.root, 'chat:0')
+  assert.equal(single.selected, 'chat:0')
+  assert.equal(single.vertices.size, 4)
+})
 
 test('call timing uses receiving turns, separates queueing and nesting, and never unions overlap chains', () => {
   const call = (at: number, end: number, start?: number, stop?: number): SessionCall => ({

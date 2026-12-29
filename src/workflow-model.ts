@@ -342,6 +342,265 @@ export function callTiming(calls: SessionCall[]) {
   )
   return times
 }
+
+// A session is a graph of individual occurrences. Never turn a shared Bot
+// name, a neighbouring timestamp or two simultaneous requests into an edge.
+export type SessionVertex = {
+  id: string
+  kind: 'origin' | 'chat' | 'item' | 'round' | 'call' | 'answer'
+  index: number
+  session?: number
+  sequence?: number
+  at: number
+  parent?: string
+  relation: 'context' | 'created' | 'request' | 'reply' | 'received' | 'turn'
+  relevant: boolean
+}
+export function sessionDiagram(
+  log: SessionLog,
+  item: Pick<Candidate, 'uid' | 'number' | 'start'>,
+  visible: Set<number>,
+  showTurns: boolean,
+  onlyChat?: number
+) {
+  const { sessions, calls } = log
+  const vertices = new Map<string, SessionVertex>()
+  const add = (v: SessionVertex) => vertices.set(v.id, v)
+  const creator = sessions.findIndex((s) => s.creator)
+  const first =
+    creator >= 0
+      ? creator
+      : Math.max(
+          0,
+          sessions.findIndex((s) => s.current)
+        )
+  const primary = 'chat:' + first
+  const selected = item.uid ? 'made' : primary
+  const roundId = ([s, r]: [number, number]) => 'round:' + s + ':' + r
+  const related = (c: SessionCall) => c.scope === 'item' || c.scope === 'turn' || c.scope === 'shared'
+  const incoming = new Map<string, number[]>()
+  for (const [i, c] of calls.entries()) {
+    if (!c.targetTurn) continue
+    const key = roundId(c.targetTurn)
+    if (!incoming.has(key)) incoming.set(key, [])
+    incoming.get(key)!.push(i)
+  }
+  // Follow a delivery into the creation turn, not a later handoff to
+  // the same chat. A batch does not identify one initiating sender.
+  const entryPath: number[] = []
+  if (creator >= 0 && item.uid) {
+    const entries = calls.flatMap((c, i) => {
+      const loc = c.targetTurn
+      if (!loc || loc[0] !== creator || c.targetSid !== sessions[creator].sid) return []
+      const r = sessions[creator].rounds[loc[1]]
+      return r?.events.includes('made') &&
+        r.items.includes(item.number) &&
+        r.received <= 1 &&
+        incoming.get(roundId(loc))?.length === 1
+        ? [i]
+        : []
+    })
+    if (entries.length === 1) {
+      const seen = new Set<number>()
+      for (let i: number | undefined = entries[0]; i != null && calls[i]; i = calls[i].parentCall) {
+        if (seen.has(i)) {
+          entryPath.length = 0
+          break
+        }
+        seen.add(i)
+        entryPath.push(i)
+      }
+      entryPath.reverse()
+    }
+  }
+  const initial = calls[entryPath[0]]
+  const initiator = initial?.sourceSid
+  const local = initiator ? sessions.findIndex((s) => s.sid === initiator) : -1
+  const upstream =
+    local < 0 && initiator && initial.sourceBot && initiator !== log.origin?.sid
+      ? { sid: initiator, bot: initial.sourceBot, owner: initial.from, title: '' }
+      : log.origin
+  const startsOutside = !!upstream && (item.uid ? initiator === upstream.sid : true)
+  const root = startsOutside ? 'origin' : local >= 0 ? 'chat:' + local : primary
+  if (root === primary || !entryPath.every((i) => visible.has(i))) entryPath.length = 0
+  if (upstream)
+    add({
+      id: 'origin',
+      kind: 'origin',
+      index: -1,
+      at: 0,
+      relation: 'context',
+      parent: startsOutside ? undefined : primary,
+      relevant: startsOutside
+    })
+  for (const [i, s] of sessions.entries()) {
+    const id = 'chat:' + i
+    const receives = i === first && entryPath.length > 0
+    add({
+      id,
+      kind: 'chat',
+      index: i,
+      at: s.start,
+      parent: id === root ? undefined : receives ? 'call:' + entryPath.at(-1) : i === first ? root : selected,
+      relation: receives ? 'received' : 'context',
+      relevant: true
+    })
+    if (!showTurns || (onlyChat != null && i !== onlyChat)) continue
+    let sequence = 0
+    for (const [j, r] of s.rounds.entries()) {
+      const relevant = !!item.uid && r.items.includes(item.number)
+      add({
+        id: roundId([i, j]),
+        kind: 'round',
+        session: i,
+        index: j,
+        sequence: r.missing ? undefined : ++sequence,
+        at: r.start,
+        parent: relevant && i === first ? 'made' : id,
+        relation: r.shared || r.missing ? 'context' : 'turn',
+        relevant
+      })
+    }
+  }
+  if (item.uid)
+    add({
+      id: 'made',
+      kind: 'item',
+      index: 0,
+      at: item.start,
+      parent: primary,
+      relation: creator >= 0 ? 'created' : 'context',
+      relevant: true
+    })
+  for (const [i, c] of calls.entries()) {
+    if (!visible.has(i)) continue
+    const id = 'call:' + i,
+      entry = entryPath.indexOf(i)
+    const parentIndex = c.parentCall
+    const source = c.sourceTurn && roundId(c.sourceTurn)
+    const target = c.targetTurn && roundId(c.targetTurn)
+    const session = c.sessions.find((n) => sessions[n]?.sid === c.sourceSid) ?? c.sessions[0]
+    const relevant = related(c)
+    let parent: string,
+      relation: SessionVertex['relation'] = 'request'
+    if (entry >= 0) parent = entry === 0 ? root : 'call:' + entryPath[entry - 1]
+    else if (parentIndex != null && visible.has(parentIndex) && parentIndex !== i)
+      parent = 'call:' + parentIndex
+    else if (upstream && c.sourceSid === upstream.sid) parent = 'origin'
+    else if (source && vertices.has(source)) parent = source
+    else {
+      parent = relevant && item.uid ? 'made' : session != null ? 'chat:' + session : primary
+      if (c.scope !== 'item' && (!c.sourceSid || c.sourceSid !== sessions[session]?.sid || relevant))
+        relation = 'context'
+    }
+    add({ id, kind: 'call', index: i, at: c.at, parent, relation, relevant })
+    // Only an unambiguous received message may point to its receiving turn.
+    if (entry < 0 && target && target !== source && incoming.get(target)?.length === 1) {
+      const r = vertices.get(target)
+      if (r) {
+        r.parent = id
+        r.relation = 'received'
+      }
+    }
+    if (c.reply || c.outcome === 'answered')
+      add({
+        id: 'answer:' + i,
+        kind: 'answer',
+        index: i,
+        at: c.end || 0,
+        parent: id,
+        relation: 'reply',
+        relevant
+      })
+  }
+  // Imported or partial records can contain a cycle. Keep every occurrence
+  // and mark the uncertain connection instead of inventing a caller.
+  const checked = new Set([root])
+  for (const vertex of vertices.values()) {
+    const path = new Set<string>()
+    let v = vertex
+    while (!checked.has(v.id)) {
+      path.add(v.id)
+      const next = v.parent && vertices.get(v.parent)
+      if (!next || path.has(next.id)) {
+        v.parent = root
+        v.relation = 'context'
+        break
+      }
+      v = next
+    }
+    for (const id of path) checked.add(id)
+  }
+  return { vertices, root, selected, upstream }
+}
+
+// Place an occurrence once, after its caller. Keep creation on the main
+// path even if hundreds of other turns precede or follow it in this chat.
+// Work from leaves up so sibling subtrees have disjoint vertical extents.
+export function sessionLayout(
+  diagram: ReturnType<typeof sessionDiagram>,
+  heights: Map<string, number>,
+  anchor: string
+) {
+  const { vertices, root } = diagram
+  const children = new Map<string, SessionVertex[]>()
+  for (const v of vertices.values())
+    if (v.parent) {
+      if (!children.has(v.parent)) children.set(v.parent, [])
+      children.get(v.parent)!.push(v)
+    }
+  const backbone = new Set<string>()
+  for (let v = vertices.get(anchor); v; v = v.parent ? vertices.get(v.parent) : undefined) backbone.add(v.id)
+  const traversal = [vertices.get(root)!]
+  for (const v of traversal) for (const c of children.get(v.id) || []) traversal.push(c)
+  const band = new Map<string, { low: number; high: number; rank: number; offset: number }>()
+  const gap = 34
+  for (let i = traversal.length - 1; i >= 0; i--) {
+    const v = traversal[i],
+      kids = children.get(v.id) || []
+    const half = (heights.get(v.id) || 120) / 2
+    const range = (n: SessionVertex) => band.get(n.id)!
+    let rank = backbone.has(v.id) ? 0 : v.kind === 'call' ? (v.relevant ? 1 : 3) : v.relevant ? 2 : 4
+    for (const c of kids) rank = Math.min(rank, range(c).rank)
+    const pin = kids.find((c) => backbone.has(c.id))
+    kids.sort((a, b) => {
+      // Replies stay adjacent to their initiating request. A reply beside
+      // the main path belongs above the receiving chat's other branches.
+      if (a.kind === 'answer' || b.kind === 'answer') return a.kind === 'answer' ? -1 : 1
+      return range(a).rank - range(b).rank || (a.at || Infinity) - (b.at || Infinity)
+    })
+    let end = 0
+    for (const child of kids) {
+      const box = range(child)
+      box.offset = end - box.low
+      end = box.offset + box.high + gap
+    }
+    const priority = kids.filter((c) => range(c).rank === range(kids[0]).rank)
+    const first = priority[0],
+      last = priority.at(-1)
+    let midpoint = first ? range(first).offset : 0
+    if (pin) midpoint = range(pin).offset
+    else if (last && last !== first && range(last).offset - midpoint < 620)
+      midpoint = (midpoint + range(last).offset) / 2
+    for (const child of kids) range(child).offset -= midpoint
+    band.set(v.id, {
+      low: Math.min(-half, -midpoint),
+      high: Math.max(half, end - gap - midpoint),
+      rank,
+      offset: 0
+    })
+  }
+  const result = new Map<string, { column: number; y: number }>()
+  for (const v of traversal) {
+    const parent = v.parent && result.get(v.parent)
+    result.set(v.id, {
+      column: parent ? parent.column + 1 : 0,
+      y: (parent ? parent.y : 0) + band.get(v.id)!.offset
+    })
+  }
+  return result
+}
+
 export type Graph = {
   selected: string
   // A chat can precede the first item. Keep the item-based draft scope (line) separate.
