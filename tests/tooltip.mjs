@@ -255,7 +255,7 @@ try {
         async request(name, payload) {
           if (name === 'attendance.jump') {
             window.jump = payload
-            return { ok: true }
+            return window.jumpResult ?? { ok: true }
           }
           if (name !== 'attendance.snapshot') throw Error('unexpected request')
           return window.snapshot
@@ -543,8 +543,8 @@ try {
     )
     await load(globalLive)
     assert.equal(await stage.locator('.topo-bot').count(), 3)
-    assert.equal(await stage.locator('.topo-node').count(), 14)
-    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 12)
+    assert.equal(await stage.locator('.topo-node').count(), 15)
+    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 14)
     assert.equal(await stage.locator('.topo-pulse animateMotion mpath').count(), 5)
     assert.equal(await stage.locator('div.topo-node .topo-host').count(), 2)
     assert.equal(await stage.locator('.paused .topo-pulse').count(), 0)
@@ -552,6 +552,8 @@ try {
     assert.match(await stage.locator('div.topo-worker .topo-detail').textContent(), /受阻/)
     assert.equal(await stage.locator('div.topo-node[data-jump-kind]').count(), 0)
     const linkedChat = stage.locator('.topo-chat[data-jump-chat="notes"]')
+    assert.equal(await linkedChat.count(), 1)
+    assert.equal(await linkedChat.locator('.topo-reply').innerText(), '已答复待看')
     const item = stage.locator('.topo-task').filter({ hasText: '#89' })
     const targetItem = await item.getAttribute('data-topo-id')
     const chatId = await linkedChat.getAttribute('data-topo-id')
@@ -561,25 +563,26 @@ try {
       await stage.locator(`.topo-chat[data-from$="-bot"][data-to="${chatId}"] .topo-pulse`).count(),
       1
     )
-    // Wide layouts route spare items around the live cards.
+    // Pending items stay on their owner chat. Linked workers retain their own arrows.
     await page.setViewportSize({ width: 825, height: 880 })
     await page.waitForSelector('.topo-stage[data-direction="LR"]')
     assert.doesNotMatch(await link.locator('path').getAttribute('d'), / L /)
     assert.equal(await stage.locator('.topo-chat[data-from$="-bot"] path[d*=" L "]').count(), 0)
-    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"] path[d*=" L "]').count(), 2)
-    // Compare rendered SVG strokes for all five cases in both themes.
+    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"]').count(), 0)
+    assert.equal(await stage.locator('.topo-node[data-status="idle"].topo-chat').count(), 1)
+    // Compare rendered SVG strokes for all six cases in both themes.
     const samples = await page.evaluate(() => {
       const style = (el) => {
         const { stroke, strokeDasharray } = getComputedStyle(el)
         return [stroke, strokeDasharray]
       }
-      return ['.topo-executes:not(.paused)', '.topo-chat:not(.paused)', '.topo-executes.paused',
+      return ['.topo-executes:not(.paused)', '.topo-chat:not(.paused):not(.idle)', '.topo-chat.idle', '.topo-executes.paused',
         '.topo-chat.paused', '.topo-owns'].map((kind) => ({
         sample: style(document.querySelector('.topo-key path' + kind)),
         edges: [...document.querySelectorAll('.topo-edge-group' + kind + ' path')].map(style)
       }))
     })
-    assert.equal(new Set(samples.map((s) => s.sample.join('|'))).size, 5)
+    assert.equal(new Set(samples.map((s) => s.sample.join('|'))).size, 6)
     for (const { sample, edges } of samples) {
       assert.ok(edges.length)
       for (const edge of edges) assert.deepEqual(edge, sample)
@@ -623,7 +626,7 @@ try {
           ['.topo-chat[data-jump-chat="notes"]', dict.topoChatLive],
           ['.topo-chat[data-jump-group]', dict.topoGroupLive]
         ]) {
-          assert.equal(await stage.locator(selector + ' .topo-detail > span').textContent(), label)
+          assert.equal(await stage.locator(selector + ' .topo-detail > span:first-of-type').textContent(), label)
         }
         await checkTip(view)
       }
@@ -712,7 +715,7 @@ try {
     await page.clock.setFixedTime(new Date(now))
     await linkedChat.hover()
     assert.equal(await link.evaluate((el) => el.classList.contains('is-topo-active')), true)
-    assert.deepEqual(await stage.locator('.is-topo-active .topo-number').allTextContents(), ['#89'])
+    assert.deepEqual(await stage.locator('.is-topo-active .topo-number').allTextContents(), ['#89', '#85'])
     await item.hover()
     assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 4)
     assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 4)
@@ -724,8 +727,9 @@ try {
     assert.equal(await stage.locator('.topo-worker.is-topo-active').count(), 1)
     const pending = stage.locator('[data-topo-task="85"]')
     await pending.focus()
-    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 2)
-    assert.equal(await stage.locator('.topo-chat.is-topo-active, .topo-worker.is-topo-active').count(), 0)
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 3)
+    assert.equal(await stage.locator('.topo-node.topo-chat.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('.topo-worker.is-topo-active').count(), 0)
     await page.evaluate(() => {
       window.orca.locale = 'en'
       window.themeChanged()
@@ -737,7 +741,7 @@ try {
     })
     for (const [selector, expected] of [
       ['[data-jump-chat="worker"]', { kind: 'chat', botId: bot, chatId: 'worker' }],
-      ['[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item' }],
+      ['.topo-task[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item' }],
       ['[data-jump-chat="direct"]', { kind: 'chat', botId: bot, chatId: 'direct' }],
       ['.topo-chat[data-jump-group]', { kind: 'group', groupId: 'one' }]
     ]) {
@@ -754,8 +758,8 @@ try {
     await page.emulateMedia({ reducedMotion: 'reduce' })
     assert.equal(await stage.locator('.topo-pulse:visible').count(), 0)
     await page.emulateMedia({ reducedMotion: 'no-preference' })
-    // A single live chat can share its window with a full queue of pending items.
-    await load({
+    // A single chat owns all six pending items, including while idle.
+    const pendingBook = {
       ...live,
       sessions: [branch('home', 86)],
       sessionMeta: { home: { title: 'Home' } },
@@ -775,19 +779,78 @@ try {
         title,
         status: 'needs_you'
       }))
-    })
+    }
+    await load(pendingBook)
     const home = stage.locator('.topo-chat[data-jump-chat="home"]')
     const root = stage.locator('.topo-bot')
     assert.equal((await root.boundingBox()).y, (await home.boundingBox()).y)
-    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"]').count(), 6)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"]').count(), 0)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-exec-0"]').count(), 6)
     await home.hover()
-    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 2)
-    assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 0)
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 8)
+    assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 6)
+    const quiet = {
+      ...pendingBook, sessions: [], sessionMeta: {},
+      bots: [...live.bots, local, peer, { ...peer, id: 'peer/offline', name: 'Offline', ok: false }]
+    }
+    await load(quiet)
+    assert.equal(await home.getAttribute('data-status'), 'idle')
+    assert.equal(await home.locator('.topo-name').innerText(), '主聊天')
+    assert.equal(await stage.locator('.topo-tier').nth(1).innerText(), '会话 / 子任务')
+    assert.equal(await stage.locator('.topo-pulse, .topo-elapsed').count(), 0)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-exec-0"]').count(), 6)
+    const idle = view.locator('details[data-group="idle"]')
+    const inactive = idle.locator('summary')
+    assert.equal(await inactive.innerText(), '空闲 Bot（2）')
+    assert.equal(await view.locator('details[data-group="unknown"] summary').innerText(), '待核实 Bot（1）')
+    assert.equal(await idle.locator('button:visible').count(), 0)
+    await inactive.focus()
+    await page.keyboard.press('Enter')
+    assert.equal(await idle.locator('button:visible').count(), 2)
     await page.mouse.move(1, 1)
     await stage.screenshot({
       path: '.dev/topology-pending-' + (light ? 'light' : 'dark') + '.png',
       animations: 'disabled'
     })
+    const entry = { bot, sid: 'home', group: '', key: 'local/home', end: now - 9000, ackAt: 0 }
+    const reply = { ...entry, bot: local.id, sid: 'followup', title: 'Review <input>', key: 'local/check' }
+    const withUnread = { ...quiet, unreadReplies: [entry, reply] }
+    await load(withUnread)
+    assert.equal(await idle.locator('button:visible').count(), 1)
+    assert.equal(await inactive.innerText(), '空闲 Bot（1）')
+    assert.equal(await stage.locator('.topo-node.topo-chat').count(), 2)
+    assert.equal(await stage.locator('.topo-node[data-status="unread"]').count(), 2)
+    assert.equal(await stage.locator('.topo-chat input, .topo-pulse, .topo-elapsed').count(), 0)
+    assert.equal(await home.locator('.topo-detail').innerText(), '已答复待看')
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+    await view.evaluate((el) => { el.scrollTop = 0 })
+    await checkTip(view)
+    await view.screenshot({
+      path: '.dev/topology-unread-' + (light ? 'light' : 'dark') + '.png',
+      animations: 'disabled'
+    })
+    for (const result of [{ ok: false, reason: 'failed' }, { ok: true, fallback: 'workspace' }]) {
+      await page.evaluate((r) => { window.jumpResult = r }, result)
+      await home.click()
+      await page.waitForSelector('#toast:visible')
+      assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+    }
+    await page.evaluate(() => { delete window.jumpResult })
+    await home.click()
+    await stage.locator('.topo-chat[data-status="idle"]').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'home' })
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
+    assert.equal(await stage.locator('.topo-task').count(), 6)
+    await stage.locator('[data-jump-chat="followup"]').click()
+    await stage.locator('[data-jump-chat="followup"]').waitFor({ state: 'detached' })
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+    assert.equal(await idle.locator('button:visible').count(), 2)
+    await load({ ...quiet, activeItems: [] })
+    assert.equal(await stage.count(), 0)
+    assert.equal(await idle.locator('button:visible').count(), 3)
+    await idle.locator('[data-open-bot="local/iris"]').click()
+    assert.equal(await page.innerText('#detail .name'), 'Iris')
+    await page.click('#close')
     await load(globalLive)
     await page.click('#filter')
     await page.fill('#search', 'Iris')

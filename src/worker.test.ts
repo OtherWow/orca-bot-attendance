@@ -8991,6 +8991,48 @@ test('workflow bridge retargets one editor, gates lazy bodies, and rejects stale
   dispose()
 })
 
+test('idle item chats get only their own local workspace title and never persist it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'attendance-item-chat-'))
+  const items = new DatabaseSync(join(root, 'bot-items.sqlite'))
+  const db = new DatabaseSync(join(root, 'agent-session-domain.db'))
+  try {
+    items.exec(`CREATE TABLE items(uid, number, owner_bot_id, chat_id, title, status, snoozed_until, updated_at);
+      CREATE TABLE item_links(item_uid, kind, ref)`)
+    db.exec('CREATE TABLE agent_session_records(session_id PRIMARY KEY, record_json)')
+    const data = input()
+    for (const [index, chat] of [solo, testId(2), testId(3), testId(4), sid].entries()) {
+      items.prepare("INSERT INTO items VALUES(?,?,'b',?,'Item','needs_you',NULL,?)").run(chat, index, chat, index)
+      const location = {
+        workspaceId: index === 2 ? 'folder:c' : 'folder:b',
+        executionHostId: index === 3 ? 'remote' : 'local'
+      }
+      const conversationName = index === 1 ? 'Follow   up ' + 'x'.repeat(90) : 'Wrong title'
+      db.prepare('INSERT INTO agent_session_records VALUES(?,?)').run(chat, JSON.stringify({ location, conversationName }))
+    }
+    data.activeItems = await readActiveItems(root, t, data.roster)
+    const named = data.activeItems.filter((item) => item.chatTitle)
+    assert.equal(named.length, 1)
+    assert.equal(named[0].chatId, testId(2))
+    assert.equal(named[0].chatTitle?.startsWith('Follow up '), true)
+    assert.ok(named[0].chatTitle!.length <= 80)
+    assert.equal(data.activeItems.find((i) => i.chatId === solo)?.homeChat, true)
+    const b = empty()
+    syncLocal(b, data, t)
+    const lane = buildBotTopology(row(b, t), b, '', t, createI18n('zh-CN'))!
+    assert.equal(lane.execs.length, 5)
+    assert.equal(lane.execs.filter((e) => e.name === '主聊天').length, 1)
+    assert.equal(lane.execs.filter((e) => e.name === named[0].chatTitle).length, 1)
+    assert.equal(lane.execs.some((e) => e.name === 'Wrong title'), false)
+    assert.equal(JSON.stringify(persistable(b)).includes('Follow up'), false)
+    db.exec('DROP TABLE agent_session_records')
+    assert.equal((await readActiveItems(root, t, data.roster)).length, 5)
+  } finally {
+    items.close()
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('active items and worker contexts read only linked metadata and keep dispatch ordering', async () => {
   const root = await mkdtemp(join(tmpdir(), 'attendance-topology-'))
   try {
@@ -9213,7 +9255,7 @@ test('live worker jumps focus the worktree, then prefer its workspace over Bot h
   }
 })
 
-test('topology links a chat to the only working item and never guesses from shared or pending work', () => {
+test('chat membership follows the item owner across working, idle and waiting turns', () => {
   const b = run()
   const working = { bot: a.bot, group: '', chatId: solo, uid: 'a', number: 89, status: 'working' } as const
   const waiting = { ...working, uid: 'b', number: 85, status: 'waiting' } as const
@@ -9221,12 +9263,9 @@ test('topology links a chat to the only working item and never guesses from shar
   b.sessions = [chat]
   const build = () => buildBotTopology(row(b, t), b, '', t)!
   b.activeItems = [waiting, working]
-  const topo = build()
-  assert.equal(topo.execs[0].parentId, topo.tasks.find((task) => task.number === 89)!.id)
-
+  assert.deepEqual(build().execs[0].taskIds, ['task-0', 'task-1'])
   b.activeItems = [working, { ...waiting, status: 'working' }]
-  assert.equal(build().execs[0].parentId, 'bot')
-  // The second working item in this chat can be outside the six visible cards.
+  assert.deepEqual(build().execs[0].taskIds, ['task-0', 'task-1'])
   b.activeItems.push(
     ...Array.from({ length: 5 }, (_, i) => ({
       ...working,
@@ -9236,57 +9275,108 @@ test('topology links a chat to the only working item and never guesses from shar
     }))
   )
   assert.equal(build().overflowTasks, 1)
-  assert.equal(build().execs[0].parentId, 'bot')
-  b.activeItems = [working, waiting].map((item) => ({ ...item, status: 'needs_you' }))
-  assert.equal(build().execs[0].parentId, 'bot')
+  assert.deepEqual(build().execs[0].taskIds, ['task-5'])
   b.activeItems = [waiting]
-  assert.equal(build().execs[0].parentId, 'bot')
-  for (const state of ['waiting', 'blocked'] as const) {
+  for (const state of ['working', 'waiting', 'blocked'] as const) {
     b.sessions = [{ ...chat, state }]
-    const paused = build()
-    assert.equal(paused.execs[0].parentId, paused.tasks[0].id)
-    assert.equal(paused.execs[0].status, state)
+    const lane = build()
+    assert.equal(lane.execs.length, 1)
+    assert.deepEqual(lane.execs[0].taskIds, [lane.tasks[0].id])
+    assert.equal(lane.execs[0].status, state)
   }
-  b.activeItems.push({ ...working, status: 'needs_you' })
-  assert.equal(build().execs[0].parentId, 'bot')
-  b.activeItems = [working]
+  b.sessions = []
+  assert.equal(build().execs[0].status, 'idle')
   b.sessions = [{ ...chat, worker: true }]
-  assert.equal(build().execs[0].parentId, 'bot')
+  assert.deepEqual(build().execs[0].taskIds, [])
   b.activeItems = [{ ...working, chatId: '' }]
   b.sessions = [{ ...chat, sid: '' }]
-  assert.equal(build().execs[0].parentId, 'bot')
+  assert.deepEqual(build().execs[0].taskIds, [])
+  b.sessions = []
+  const missing = build()
+  assert.equal(missing.execs[0].status, 'unknown')
+  assert.equal(missing.execs[0].jump, undefined)
+  assert.equal(missing.tasks[0].jump, undefined)
+  assert.deepEqual(missing.execs[0].taskIds, [missing.tasks[0].id])
+  const graph = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
+  assert.ok(graph.edges.every((e) => e.kind !== 'owns' || !e.from.endsWith('-bot')))
 })
 
-test('topology keeps live chats next to their bot and pending items on an independent branch', () => {
+test('six open items share one owner even after the turn ends or a reply is unread', () => {
   const b = run()
-  b.sessions = [{ ...b.sessions[0], sid: solo, group: '' }]
+  const chat = { ...b.sessions[0], sid: solo, group: '' }
   b.activeItems = Array.from({ length: 6 }, (_, i) => ({
     bot: a.bot,
     group: '',
     chatId: solo,
     uid: 'item-' + i,
     number: i + 1,
-    status: 'needs_you'
+    status: 'needs_you',
+    chatTitle: 'Review'
   }))
-  const graph = buildGlobalTopology([row(b, t)], b, '', t)
-  for (const direction of ['LR', 'TB'] as const) {
-    const { headers, nodes, edges } = layoutGlobalTopology(graph, direction, 280)
-    assert.deepEqual(
-      headers.map((h) => h.tier),
-      ['bot', 'exec', 'tasks']
-    )
-    const [root, chat, ...pending] = nodes
-    assert.equal(chat.kind, 'chat')
-    assert.equal(pending.length, 6)
-    assert.ok(pending.every((n) => n.kind === 'task' && n.y > chat.y + chat.h))
-    assert.equal(edges.length, 7)
-    assert.ok(edges.every((e) => e.from === root.id))
-    if (direction === 'LR') {
-      assert.equal(root.y, chat.y)
-      assert.ok(root.x + root.w < chat.x && chat.x + chat.w < pending[0].x)
-      assert.ok(edges.filter((e) => e.kind === 'owns').every((e) => e.d.includes(' L ')))
+  const reply = { key: 'key', bot: a.bot, group: '', sid: solo, end: t - 100, ackAt: 0, title: 'Review' }
+  for (const status of ['working', 'idle', 'unread']) {
+    b.sessions = status === 'working' ? [chat] : []
+    b.unreadReplies = status === 'unread' ? [reply] : []
+    const graph = buildGlobalTopology([row(b, t)], b, '', t)
+    assert.equal(graph.execs, status === 'working' ? 1 : 0)
+    assert.equal(graph.lanes[0].bot.activeCount, graph.execs)
+    assert.equal(graph.lanes[0].bot.waitingCount, 0)
+    for (const direction of ['LR', 'TB'] as const) {
+      const { headers, nodes, edges } = layoutGlobalTopology(graph, direction, 280)
+      assert.deepEqual(headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
+      const [root, owner, ...pending] = nodes
+      assert.ok(owner.kind === 'chat')
+      assert.equal(owner.status, status)
+      if (status !== 'working') {
+        assert.equal(owner.name, 'Review')
+        assert.equal(owner.since, 0)
+      }
+      assert.deepEqual(owner.jump, { kind: 'chat', botId: a.bot, chatId: solo })
+      assert.equal(pending.length, 6)
+      assert.ok(pending.every((n) => n.kind === 'task' && edges.some((e) => e.from === owner.id && e.to === n.id)))
+      assert.equal(edges.length, 7)
+      assert.equal(edges[0].from, root.id)
+      assert.equal(edges[0].to, owner.id)
+      if (direction === 'LR') {
+        assert.equal(root.y, owner.y)
+        assert.equal(owner.y, (pending[0].y + pending[5].y) / 2)
+        assert.ok(root.x + root.w < owner.x && owner.x + owner.w < pending[0].x)
+      } else {
+        assert.ok(pending.every((n) => n.y > owner.y + owner.h))
+        assert.ok(edges.every((e) => e.d.includes(' Q ')))
+      }
     }
   }
+  b.activeItems[0].chatId = testId(8)
+  const reassigned = buildGlobalTopology([row(b, t)], b, '', t)
+  assert.deepEqual(reassigned.lanes[0].execs.map((e) => e.taskIds.length), [5, 1])
+})
+
+test('unread chats follow the filtered badge and quiet bots remain separate from unverified bots', () => {
+  const b = empty()
+  syncLocal(b, input(), t)
+  const idle = row(b, t)
+  const peer = { ...idle, bot: { ...idle.bot, id: 'peer/b', host: 'peer' } }
+  const unknown = { ...idle, state: 'unknown' as const, bot: { ...idle.bot, id: 'peer/offline' } }
+  const reply = { key: 'a', bot: a.bot, group: '', sid: solo, end: t, ackAt: 0, title: 'Follow up' }
+  b.unreadReplies = [reply, { ...reply, bot: peer.bot.id, key: 'peer' }]
+  const rows = [idle, peer, unknown]
+  const build = (end: number) =>
+    buildGlobalTopology(rows, b, '', t, createI18n('en'), scopedUnreadReplies(b, { a: end }))
+  const unread = build(t - 1)
+  assert.equal(unread.lanes.length, 1)
+  assert.equal(unread.lanes[0].execs[0].reply?.key, 'a')
+  assert.equal(unread.tasks + unread.execs, 0)
+  assert.deepEqual(unread.idle.map((n) => n.botId), [peer.bot.id])
+  assert.deepEqual(unread.unknown.map((n) => n.botId), [unknown.bot.id])
+  assert.equal(build(t).lanes.length, 0)
+  assert.equal(build(t).idle.length, 2)
+  assert.equal(buildGlobalTopology(rows, b, 'local/g', t).lanes.length, 0)
+  assert.equal(buildGlobalTopology([peer], b, '', t).lanes.length, 0)
+  const { nodes, edges } = layoutGlobalTopology(unread, 'LR', 700)
+  assert.equal(nodes.length, 2)
+  assert.equal(edges[0].status, 'unread')
+  assert.equal(edges[0].kind, 'chat')
 })
 
 test('topology routes each live branch from its bot and converges on a shared item only once', () => {
@@ -9303,10 +9393,10 @@ test('topology routes each live branch from its bot and converges on a shared it
     [5, 7]
   )
   const workerNode = (graph = build()) => graph.execs.find((e) => e.kind === 'worker')!
-  assert.equal(workerNode(topo).parentId, topo.tasks[0].id)
+  assert.deepEqual(workerNode(topo).taskIds, [topo.tasks[0].id])
   assert.equal(workerNode(topo).name, 'Private worker')
-  assert.equal(topo.execs.find((e) => e.kind === 'chat' && e.grouped)!.parentId, topo.tasks[0].id)
-  assert.equal(topo.execs.find((e) => e.name === 'Direct chat')!.parentId, 'bot')
+  assert.deepEqual(topo.execs.find((e) => e.kind === 'chat' && e.grouped)!.taskIds, [topo.tasks[0].id])
+  assert.deepEqual(topo.execs.find((e) => e.name === 'Direct chat')!.taskIds, [])
   const scoped = build('local/g')
   assert.equal(scoped.tasks.length, 1)
   assert.deepEqual(
@@ -9315,12 +9405,12 @@ test('topology routes each live branch from its bot and converges on a shared it
   )
   const worker = b.sessionMeta![testId(7)]
   delete worker.itemUid
-  assert.equal(workerNode().parentId, topo.tasks[0].id)
+  assert.deepEqual(workerNode().taskIds, [topo.tasks[0].id])
   b.activeItems![1].dispatches = [worker.dispatch!]
-  assert.equal(workerNode().parentId, 'bot')
+  assert.deepEqual(workerNode().taskIds, [])
   delete worker.dispatch
   const orphan = workerNode()
-  assert.equal(orphan.parentId, 'bot')
+  assert.deepEqual(orphan.taskIds, [])
   const direct = layoutFor('LR').edges.find((e) => e.to === 'lane-0-' + orphan.id)!
   assert.equal(direct.kind, 'executes')
   assert.ok(direct.d.includes(' C ') && !direct.d.includes(' L '))
@@ -9334,7 +9424,7 @@ test('topology routes each live branch from its bot and converges on a shared it
   const tasks = layout.nodes.filter((n) => n.kind === 'task')
   assert.equal(tasks.length, 2)
   const runs = layout.nodes.filter((n) => n.kind === 'chat' || n.kind === 'worker')
-  assert.equal(runs.length, 3)
+  assert.equal(runs.length, 4)
   assert.ok(runs.every((n) => n.x + n.w < tasks[0].x))
   assert.ok(runs.every((n) => layout.edges.some((e) => e.from === 'lane-0-bot' && e.to === n.id)))
   const linked = layout.edges.filter((e) => e.to === tasks[0].id)
@@ -9347,10 +9437,10 @@ test('topology routes each live branch from its bot and converges on a shared it
     assert.equal(edge.y1, source.y + source.h / 2)
     assert.ok(edge.d.endsWith(`, ${tasks[0].x} ${tasks[0].y + tasks[0].h / 2}`))
   }
-  const bypass = layout.edges.find((e) => e.to === tasks[1].id)!
-  assert.equal(bypass.from, 'lane-0-bot')
-  assert.ok(runs.every((n) => n.y + n.h < tasks[1].y))
-  assert.ok(bypass.d.includes(' L '))
+  const pending = layout.edges.find((e) => e.to === tasks[1].id)!
+  const inactive = runs.find((n) => n.id === pending.from)!
+  assert.ok(inactive.kind === 'chat' && inactive.grouped && inactive.status === 'idle')
+  assert.deepEqual(inactive.jump, { kind: 'chat', botId: a.bot, chatId: other })
   const vertical = layoutFor('TB')
   assert.equal(vertical.width, 256)
   assert.deepEqual(
@@ -9366,12 +9456,9 @@ test('topology routes each live branch from its bot and converges on a shared it
     )
   )
   const tasksOnly = layoutFor('LR', '?')
-  assert.deepEqual(
-    tasksOnly.headers.map((h) => h.tier),
-    ['bot', 'tasks']
-  )
-  assert.equal(tasksOnly.width, 524)
-  assert.ok(tasksOnly.edges.every((e) => e.kind === 'owns'))
+  assert.deepEqual(tasksOnly.headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
+  assert.equal(tasksOnly.width, 736)
+  assert.deepEqual(tasksOnly.edges.map((e) => e.kind), ['chat', 'owns'])
   b.activeItems = []
   const compact = layoutFor('LR')
   assert.equal(compact.width, 524)
@@ -9417,11 +9504,11 @@ test('topology caps, priority, session deduplication, unknown starts and paired 
   assert.equal(topo.overflowExecs, 1)
   assert.equal(topo.execs.length, 8)
   assert.equal(topo.execs[0].since, t - 6000)
-  const { nodes } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
+  const { nodes, edges } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
   const parent = nodes.find((n) => n.id === 'lane-0-' + topo.tasks[0].id)!
-  const leaves = nodes.filter((n) => n.kind !== 'bot' && n.parentId === parent.id)
-  assert.equal(leaves.length, 8)
-  assert.equal(parent.y, (leaves[0].y + leaves.at(-1)!.y) / 2)
+  assert.equal(edges.filter((e) => e.to === parent.id).length, 8)
+  assert.equal(edges.filter((e) => e.kind === 'owns').length, 13)
+  assert.equal(nodes.filter((n) => n.kind === 'chat').length, 1)
   b.sessions = [worker]
   assert.equal(buildBotTopology(row(b, t), b, '', t, createI18n('zh-CN'))!.execs[0].name, '子任务')
   b.bots[0].host = 'peer'
@@ -9431,7 +9518,7 @@ test('topology caps, priority, session deduplication, unknown starts and paired 
   assert.equal(paired.tasks.length, 0)
   assert.equal(paired.execs[0].name, 'Worker')
   assert.equal(paired.execs[1].since, 0)
-  assert.ok(paired.execs.every((e) => !e.jump && e.parentId === 'bot'))
+  assert.ok(paired.execs.every((e) => !e.jump && !e.taskIds.length))
 })
 
 test('global topology sorts filtered swimlanes and isolates identical session IDs across bots', () => {

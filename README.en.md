@@ -6,9 +6,9 @@ See when bots worked, what they are doing and how much time they have logged tod
 
 ## What’s new in v1.6.3
 
-Use **Gantt** and **Topology** to switch between today’s work history and a live view of bots with activity or open tasks. **Workflow** opens the current chat’s canvas separately and keeps your selected view. Each bot has its own swimlane. Follow **Bot → Live chats & workers → Tracked items** to see what each bot is doing. Several chats or workers can point to the same item. Items without a clear match appear separately and connect directly to the bot. Timers update every second. The layout automatically stacks the cards when the columns no longer fit.
+Use **Gantt** to review today’s work history and **Topology** to see **Bot → Chats / Workers → Tracked items**. **Workflow** opens the current chat’s canvas separately and keeps your selected view. Each chat appears once and stays connected to its items even when idle. An unread chat matches the Unread badge. Click it to open the conversation. Idle bots without items or unread replies are collapsed at the bottom. Bots with unverified status are grouped separately. The layout stacks the cards when the columns no longer fit.
 
-Solid green lines lead to running workers. Dashed blue lines lead to active chats, including group chats. Moving dots show activity. When a worker or chat is waiting or blocked, its line turns amber and keeps its solid or dashed pattern. Gray arrows point to tracked items. Hover over a legend entry for details.
+Solid lines lead to workers and dashed lines lead to chats, including groups. Green indicates a running worker. Blue indicates a running chat or an unread reply. Only running sessions have moving dots. Gray dashes indicate idle chats. Amber lines indicate waiting or blocked sessions. Gray arrows connect each item to its owning chat and any explicitly linked workers. Each item appears once, even when several arrows point to it.
 
 The board refreshes automatically. Open **Customize** to check local and paired host sync times or refresh manually. Gantt, Overview, Topology and member details show local Orca avatars, including uploads, built-in mascots and emoji. Paired bots and bots without a usable avatar display the default icon.
 

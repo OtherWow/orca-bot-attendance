@@ -2,6 +2,7 @@ import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleR
 import {
   buildBotTopology,
   buildGlobalTopology,
+  isLiveBranch,
   layoutGlobalTopology,
   topologyDirection,
   type BotTopology,
@@ -1458,7 +1459,7 @@ async function jumpTo(req: {
       dismiss()
       if (res.fallback === 'workspace') notify('jumpFallback')
       else if (lastToast?.source === 'jump') clearToast()
-      return
+      return res.fallback !== 'workspace'
     }
     if (res?.reason === 'superseded') return
     if (res?.reason === 'permission') notify('permission')
@@ -1991,7 +1992,10 @@ const topoStatuses = {
   working: 'topoStatusWorking',
   needs_you: 'topoStatusNeedsYou',
   waiting: 'topoStatusWaiting',
-  blocked: 'topoStatusBlocked'
+  blocked: 'topoStatusBlocked',
+  idle: 'idle',
+  unknown: 'unknown',
+  unread: 'unread'
 } as const
 const topoTiers = { bot: 'topoTierBot', tasks: 'topoTierTasks', exec: 'topoTierExec' } as const
 function branchTime(since: number) {
@@ -2011,7 +2015,7 @@ function branchTag(node: Branch) {
   return t(node.kind === 'worker' ? 'topoWorker' : node.grouped ? 'topoGroupChat' : 'topoChatTag')
 }
 function branchTimer(node: Branch) {
-  return node.kind === 'task'
+  return node.kind === 'task' || !isLiveBranch(node)
     ? ''
     : `<time class="topo-elapsed" data-topo-since="${node.since}">${branchTime(node.since)}</time>`
 }
@@ -2023,7 +2027,8 @@ function tickBranches(container: HTMLElement) {
 }
 function renderLiveList(topo: BotTopology, signature: string) {
   // Show a task and its running branches before filling spare rows with pending work.
-  const all = [...topo.tasks.slice(0, 1), ...topo.execs, ...topo.tasks.slice(1)]
+  const live = topo.execs.filter(isLiveBranch)
+  const all = [...topo.tasks.slice(0, 1), ...live, ...topo.tasks.slice(1)]
   const rows = all.slice(0, 3).map((node) => {
     const tag = node.jump ? 'button' : 'div'
     const type = branchTag(node)
@@ -2050,7 +2055,11 @@ function topoNode(node: TopoNode, style: string) {
   const task = node.kind === 'task'
   const status = root ? node.state : node.status
   const label = root ? labelText(status) : t(topoStatuses[node.status])
-  const attrs = root ? `type="button" data-open-bot="${esc(node.botId)}"` : jumpAttrs(node.jump)
+  const attrs = root
+    ? `type="button" data-open-bot="${esc(node.botId)}"`
+    : !task && node.reply
+      ? `type="button" ${jumpAttrsForReply(node.reply)}`
+      : jumpAttrs(node.jump)
   const taskKey = task ? ` data-topo-task="${node.number}"` : ''
   const tag = attrs ? 'button' : 'div'
   const prefix = root
@@ -2066,6 +2075,8 @@ function topoNode(node: TopoNode, style: string) {
       ? label
       : t(node.kind === 'worker' ? 'topoWorkerLive' : node.grouped ? 'topoGroupLive' : 'topoChatLive')
   const timer = root ? '' : branchTimer(node)
+  const pending = !root && !task && node.reply && isLiveBranch(node) ? t('unread') : ''
+  const replyTag = pending ? `<span class="topo-reply">${esc(pending)}</span>` : ''
   const host = task ? 'local' : node.host
   const badge =
     host === 'local'
@@ -2073,26 +2084,38 @@ function topoNode(node: TopoNode, style: string) {
       : `<span class="topo-host" title="${esc(displayHost(host))}">${esc(hostName(host, book.hostNames, ui, true))}</span>`
   const more =
     root && node.more ? `<span class="topo-more">${t('topoMore', { count: node.more })}</span>` : ''
-  const title = [node.name, label, !root && node.jump && t('topoJumpHint')].filter(Boolean).join(' · ')
+  const title = [node.name, label, pending, !root && node.jump && t('topoJumpHint')].filter(Boolean).join(' · ')
   return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${taskKey}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
-    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${badge}${more}${timer}</span>
+    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${badge}${more}${timer}</span>
   </${tag}>`
 }
 function topoEdge(edge: TopoEdge, index: number) {
-  const { from, to, d, kind, working, x1, y1 } = edge
+  const { from, to, d, kind, status, x1, y1 } = edge
+  const tone = status === 'idle' || status === 'unknown' ? ' idle'
+    : status === 'waiting' || status === 'blocked' ? ' paused' : ''
   const id = 'topo-path-' + index
   const marker = kind === 'owns' ? ' marker-end="url(#topo-arrow)"' : ''
   const pulse =
-    working && (kind === 'chat' || kind === 'executes')
+    status === 'working' && kind !== 'owns'
       ? `<circle class="topo-pulse" r="2"><animateMotion dur="${kind === 'chat' ? 3.6 : 2.4}s" begin="-${index * 0.7}s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`
       : ''
-  return `<g class="topo-edge-group topo-${kind}${working ? '' : ' paused'}" data-from="${from}" data-to="${to}">
+  return `<g class="topo-edge-group topo-${kind}${tone}" data-from="${from}" data-to="${to}">
     <path id="${id}" d="${d}"${marker}/><circle r="2" cx="${x1}" cy="${y1}"/>${pulse}</g>`
 }
+function foldedBots(group: 'idle' | 'unknown', bots: BotTopology['bot'][]) {
+  if (!bots.length) return ''
+  const expanded = topoView.querySelector<HTMLDetailsElement>(`details[data-group="${group}"]`)?.open
+  const title = t(group === 'idle' ? 'topoIdleBots' : 'topoUnknownBots', { count: bots.length })
+  const cards = bots.map((bot, i) => topoNode({ ...bot, id: group + '-' + i }, '')).join('')
+  return `<details class="topo-roster" data-group="${group}"${expanded ? ' open' : ''}>
+    <summary data-roster="${group}">${icon('down')}${esc(title)}</summary>
+    <div class="topo-grid">${cards}</div>
+  </details>`
+}
 function renderTopology(rows: Row[]) {
-  const graph = buildGlobalTopology(rows, book, group.value, now, ui)
+  const graph = buildGlobalTopology(rows, book, group.value, now, ui, currentUnreadReplies)
   const containerWidth = topoView.clientWidth
   const direction = topologyDirection(graph, containerWidth)
   const signature = JSON.stringify([
@@ -2105,7 +2128,7 @@ function renderTopology(rows: Row[]) {
   ])
   if (topoView.dataset.topoSig === signature) return tickBranches(topoView)
   topoView.dataset.topoSig = signature
-  if (!graph.lanes.length) {
+  if (!rows.length) {
     topoView.innerHTML = `<div class="topo-empty">${icon('topology')}<strong>${t('topoEmptyTitle')}</strong>
       <span>${t('topoEmptyHint')}</span><button type="button" data-switch-view="gantt">${t('topoSwitchToGantt')}</button></div>`
     return
@@ -2119,8 +2142,8 @@ function renderTopology(rows: Row[]) {
   const labels = headers.map(
     ({ tier, x, y, w }) => `<span class="topo-tier" style="${position(x, y, w)}">${t(topoTiers[tier])}</span>`
   )
-  const focused = topoView.querySelector<HTMLElement>('button:focus')
-  topoView.innerHTML = `<div class="topo-stage" data-direction="${direction}" style="width:${width}px;height:${height}px">
+  const focused = topoView.querySelector<HTMLElement>('button:focus, summary:focus')
+  const stage = graph.lanes.length ? `<div class="topo-stage" data-direction="${direction}" style="width:${width}px;height:${height}px">
     ${labels.join('')}
     ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
     <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
@@ -2129,11 +2152,12 @@ function renderTopology(rows: Row[]) {
       ${edges.map(topoEdge).join('')}
     </svg>
     ${nodes.map((n) => topoNode(n, position(n.x, n.y, n.w) + ';height:' + n.h + 'px')).join('')}
-  </div>`
+  </div>` : ''
+  topoView.innerHTML = stage + foldedBots('unknown', graph.unknown) + foldedBots('idle', graph.idle)
   if (focused) {
     // A chat and several item cards can all open the same window.
-    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask']
-    const replacement = Array.from(topoView.querySelectorAll('button')).find((el) =>
+    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster']
+    const replacement = Array.from(topoView.querySelectorAll<HTMLElement>('button, summary')).find((el) =>
       keys.every((key) => el.dataset[key] === focused.dataset[key])
     )
     const next = replacement ?? topoView
@@ -2913,7 +2937,7 @@ function highlightTopology(node: HTMLElement | null) {
   const stage = topoView.querySelector<HTMLElement>('.topo-stage')
   if (!stage) return
   const edges = Array.from(stage.querySelectorAll<SVGGElement>('.topo-edge-group'))
-  const id = node?.dataset.topoId
+  const id = node && stage.contains(node) ? node.dataset.topoId : undefined
   const active = new Set<string>()
   if (id) {
     // Traverse each direction separately so reaching the Bot never activates siblings.
@@ -3059,16 +3083,19 @@ function handleInteractiveAction(e: MouseEvent) {
   }
   if (el.dataset.jumpKind) {
     const kind = el.dataset.jumpKind as 'bot' | 'group' | 'chat'
-    if (el.dataset.dismissReply && el.dataset.dismissEnd) {
-      dismissReply(el.dataset.dismissReply, Number(el.dataset.dismissEnd))
-    }
+    const { dismissReply: key, dismissEnd: end } = el.dataset
+    const fromGraph = topoView.contains(el)
+    if (key && end && !fromGraph) dismissReply(key, Number(end))
     const req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
       kind
     }
     if (el.dataset.jumpBot) req.botId = el.dataset.jumpBot
     if (el.dataset.jumpGroup) req.groupId = el.dataset.jumpGroup
     if (el.dataset.jumpChat) req.chatId = el.dataset.jumpChat
-    void jumpTo(req)
+    // A failed jump or a workspace fallback does not show the unread chat.
+    void jumpTo(req).then((opened) => {
+      if (opened && fromGraph && key && end) dismissReply(key, Number(end))
+    })
     return true
   }
   if (el.dataset.dismissReply && el.dataset.dismissEnd) {

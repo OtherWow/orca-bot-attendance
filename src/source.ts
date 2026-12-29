@@ -1196,7 +1196,11 @@ export function buildActiveItems(rows: readonly ActiveItemRow[]): RawActiveItem[
   return [...items.values()]
 }
 
-export async function readActiveItems(baseRoot = root, now = Date.now()): Promise<RawActiveItem[]> {
+export async function readActiveItems(
+  baseRoot = root,
+  now = Date.now(),
+  bots?: readonly Pick<Roster, 'id' | 'home' | 'workspace'>[] | null
+): Promise<RawActiveItem[]> {
   // Limit items before expanding links so a multi-worker task never loses its last dispatch.
   const rows = await querySqlite<ActiveItemRow>(
     join(baseRoot, 'bot-items.sqlite'),
@@ -1214,7 +1218,37 @@ export async function readActiveItems(baseRoot = root, now = Date.now()): Promis
     ORDER BY i.priority, i.updated_at DESC, i.uid, l.ref`,
     [now]
   )
-  return buildActiveItems(rows)
+  const items = buildActiveItems(rows)
+  if (!bots || !items.length) return items
+
+  // Older chats can fall outside the turn window. Read only the names of
+  // non-home chats that own an open item, scoped to their local Bot workspace.
+  const byBot = new Map(bots.map((b) => [b.id, b]))
+  const wanted = new Set<string>()
+  for (const item of items) {
+    const bot = byBot.get(item.botId)
+    if (!bot || !item.chatId || item.chatId.startsWith('bot-group-member-')) continue
+    item.homeChat = bot.home === item.chatId
+    if (!item.homeChat && bot.workspace && sidPattern.test(item.chatId)) wanted.add(item.chatId)
+  }
+  if (!wanted.size) return items
+  const names = await querySqlite<{ sid: string; workspace: string; title: string }>(
+    join(baseRoot, 'agent-session-domain.db'),
+    `SELECT session_id sid, record_json->>'$.location.workspaceId' workspace,
+       substr(record_json->>'$.conversationName',1,80) title
+     FROM agent_session_records WHERE session_id IN (SELECT value FROM json_each(?))
+       AND record_json->>'$.location.executionHostId'='local'`,
+    [JSON.stringify([...wanted])]
+  ).catch(() => [])
+  const byId = new Map(names.map((n) => [n.sid, n]))
+  for (const item of items) {
+    const match = byId.get(item.chatId)
+    if (match && match.workspace === byBot.get(item.botId)?.workspace && !item.homeChat) {
+      const title = shortTitle(match.title)
+      if (title) item.chatTitle = title
+    }
+  }
+  return items
 }
 
 export async function readWorkerContexts(
@@ -1756,7 +1790,7 @@ export function localReader() {
     const [history, needsYou, activeItems, groupOwnerTurns, sessionAcks] = await Promise.all([
       names ? optional(turns(names, all ? 0 : lastRead - 60_000, snapshot)) : Promise.resolve(null),
       optional(readNeedsYou(root, now)),
-      optional(readActiveItems(root, now)),
+      optional(readActiveItems(root, now, names)),
       optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
       optional(readSessionAcks(root))
     ])
@@ -1792,7 +1826,7 @@ export async function collect(): Promise<Inputs> {
       list.then((b) => (b ? optional(turns(b, 0, bindings)) : null)),
       optional(page()),
       optional(readNeedsYou(root, now)),
-      optional(readActiveItems(root, now)),
+      list.then((bots) => optional(readActiveItems(root, now, bots))),
       optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
       optional(readSessionAcks(root))
     ])

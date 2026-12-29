@@ -217,7 +217,7 @@ export function start(
       book.dispatchIssue,
       book.liveOnly?.map((s) => [s.bot, s.sid, s.worker]),
       Object.entries(book.peerWorkerTitles ?? {}).sort(([a], [b]) => a.localeCompare(b)),
-      book.activeItems?.map((i) => [i.uid, i.status, i.dispatches?.length ?? 0, i.title, i.group, i.chatId]),
+      book.activeItems?.map((i) => [i.uid, i.status, i.dispatches?.length ?? 0, i.title, i.group, i.chatId, i.chatTitle, i.homeChat]),
       Object.entries(book.sessionMeta ?? {})
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([sid, m]) => [sid, m.title, m.itemUid, m.dispatch, m.workspace]),

@@ -2940,7 +2940,7 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
   --green: #0e6849;
   --amber: #8a5300;
   --sky: #1d5fa7;
-  --link: #778498;
+  --link: #626f83;
   --caption: #535f70;
 }
 #topoView {
@@ -3140,6 +3140,10 @@ main:has(#filters:not([hidden])) #topoView {
 .topo-key .topo-chat.paused {
   color: var(--amber);
 }
+.topo-edge-group.topo-chat.idle,
+.topo-key .topo-chat.idle {
+  color: var(--link);
+}
 .topo-edge-group .topo-pulse {
   fill: color-mix(in srgb, currentColor 55%, var(--text));
   stroke: currentColor;
@@ -3161,6 +3165,10 @@ main:has(#filters:not([hidden])) #topoView {
   border-radius: 7px;
   box-shadow: 0 1px 3px #0f172a0a;
   white-space: nowrap;
+}
+.topo-node[data-status='unread'] {
+  --accent: var(--sky);
+  border-color: color-mix(in srgb, var(--sky) 46%, var(--edge));
 }
 .topo-node[data-status='working'] {
   --accent: var(--green);
@@ -3205,7 +3213,8 @@ main:has(#filters:not([hidden])) #topoView {
   flex: none;
   color: var(--accent);
 }
-.topo-chat .topo-name svg {
+.topo-reply,
+.topo-chat:not([data-status='idle'], [data-status='unknown']) .topo-name svg {
   color: var(--sky);
 }
 .topo-bot .topo-name svg,
@@ -3256,6 +3265,48 @@ main:has(#filters:not([hidden])) #topoView {
 .topo-edge-group.is-topo-active {
   stroke-width: 2;
 }
+.topo-roster {
+  margin: 8px auto 12px;
+  width: min(708px, 100% - 24px);
+  border-top: 1px solid var(--edge);
+}
+.topo-roster summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  color: var(--caption);
+  cursor: pointer;
+  font-weight: 550;
+  list-style: none;
+}
+.topo-roster summary::-webkit-details-marker {
+  display: none;
+}
+.topo-roster summary svg {
+  width: 13px;
+  height: 13px;
+}
+.topo-roster:not([open]) summary svg {
+  transform: rotate(-90deg);
+}
+.topo-roster summary:hover {
+  color: var(--text);
+}
+.topo-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 160px), 1fr));
+}
+.topo-grid .topo-node {
+  position: relative;
+  min-width: 0;
+  height: 58px;
+}
+.topo-grid .topo-node:hover {
+  border-color: var(--caption);
+}
+.topo-roster summary:focus-visible,
 .topo-node:focus-visible,
 #topoView:focus-visible {
   outline: 2px solid var(--sky);

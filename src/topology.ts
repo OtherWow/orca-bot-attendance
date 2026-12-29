@@ -1,5 +1,13 @@
 import { english } from './i18n.ts'
-import { peerWorkerKey, type Book, type BotTask, type Identity, type Row, type Session } from './model.ts'
+import {
+  peerWorkerKey,
+  type Book,
+  type BotTask,
+  type Identity,
+  type Row,
+  type Session,
+  type UnreadReply
+} from './model.ts'
 
 type Jump = { kind: 'group'; groupId: string } | { kind: 'chat'; botId: string; chatId: string }
 type Root = {
@@ -16,18 +24,18 @@ type Root = {
 type Task = {
   id: string
   kind: 'task'
-  parentId: string
   name: string
   number: number
   status: BotTask['status']
-  jump: Jump
+  jump?: Jump
 }
 type Exec = {
   id: string
   kind: 'worker' | 'chat'
-  parentId: string
+  taskIds: string[]
+  reply?: UnreadReply
   name: string
-  status: 'working' | 'waiting' | 'blocked'
+  status: 'working' | 'waiting' | 'blocked' | 'idle' | 'unread' | 'unknown'
   host: string
   grouped: boolean
   since: number
@@ -40,6 +48,10 @@ export type BotTopology = {
   execs: Exec[]
   overflowTasks: number
   overflowExecs: number
+}
+
+export function isLiveBranch(node: Exec) {
+  return node.status === 'working' || node.status === 'waiting' || node.status === 'blocked'
 }
 
 const taskLimit = 6
@@ -57,7 +69,8 @@ export function buildBotTopology(
   book: Book,
   groupFilter: string,
   now: number,
-  ui = english
+  ui = english,
+  replies: readonly UnreadReply[] = []
 ): BotTopology | null {
   const local = row.bot.host === 'local'
   const items = local
@@ -65,7 +78,10 @@ export function buildBotTopology(
         .filter((i) => i.bot === row.bot.id && (!groupFilter || i.group === groupFilter))
         .sort((a, b) => priority[a.status] - priority[b.status] || b.number - a.number)
     : []
-  if (!items.length && !row.active.length && !row.waiting.length) return null
+  const unread = local
+    ? replies.filter((r) => r.bot === row.bot.id && r.sid && (!groupFilter || r.group === groupFilter))
+    : []
+  if (!items.length && !row.active.length && !row.waiting.length && !unread.length) return null
 
   const jump = (group: string, chatId: string): Jump =>
     group && group !== '?' && book.groups.some((g) => g.id === group && g.workspace)
@@ -75,79 +91,112 @@ export function buildBotTopology(
   const tasks: Task[] = visible.map((item, i) => ({
     id: 'task-' + i,
     kind: 'task',
-    parentId: 'bot',
     name: displayName(item.title) || '#' + item.number,
     number: item.number,
     status: item.status,
-    jump: jump(item.group, item.chatId)
+    ...(item.chatId ? { jump: jump(item.group, item.chatId) } : {})
   }))
 
-  const seen = new Set<string>()
-  const execs: Exec[] = []
-  function add(s: Identity & Partial<Session>, active: boolean) {
-    if (seen.has(s.sid)) return
-    seen.add(s.sid)
-    // Session ids can collide across hosts. Only local rows own this metadata.
-    const meta = local ? book.sessionMeta?.[s.sid] : undefined
-    let parent = -1
+  // Ownership is stable across turns. A gray item arrow describes the chat
+  // that owns the item, even when the current turn is doing something else.
+  const sessions = new Map<string, Exec>()
+  const byChat = new Map(visible.map((item) => [item.chatId, item]))
+  const byReply = new Map(unread.map((r) => [r.sid, r]))
+  function add(s: Identity & Partial<Session>, status: Exec['status']) {
+    if (sessions.has(s.sid)) return
+    const meta = local && status !== 'idle' && status !== 'unread' ? book.sessionMeta?.[s.sid] : undefined
+    const owner = byChat.get(s.sid)
+    const reply = !s.worker ? byReply.get(s.sid) : undefined
+    const taskIds: string[] = []
     if (s.worker && meta) {
       const { itemUid, dispatch } = meta
-      parent = visible.findIndex((item) => item.uid === itemUid)
-      if (parent < 0 && dispatch) {
+      let index = visible.findIndex((item) => item.uid === itemUid)
+      if (index < 0 && dispatch) {
         const matches = items.filter((item) => item.dispatches?.includes(dispatch))
-        if (matches.length === 1) parent = visible.indexOf(matches[0])
+        if (matches.length === 1) index = visible.indexOf(matches[0])
       }
-    } else if (local && !s.worker && s.sid) {
-      // A new turn in a shared chat need not belong to its pending items.
-      // A hidden item still makes the match ambiguous.
-      const chatMatches = items.filter((item) => item.chatId === s.sid)
-      const chatWorking = chatMatches.filter((item) => item.status === 'working')
-      if (chatWorking.length === 1) parent = visible.indexOf(chatWorking[0])
-      else if (!active && chatMatches.length === 1) parent = visible.indexOf(chatMatches[0])
+      if (index >= 0) taskIds.push(tasks[index].id)
+    } else if (!s.worker && local && s.sid) {
+      for (const [i, item] of visible.entries()) {
+        if (item.chatId === s.sid) taskIds.push(tasks[i].id)
+      }
     }
-    const group = s.group && s.group !== '?'
+    const grouped = !!s.group || s.sid.startsWith('bot-group-member-')
     const name = s.worker
       ? displayName(local ? meta?.title : book.peerWorkerTitles?.[peerWorkerKey(s)]) || ui.t('topoWorker')
-      : group
+      : grouped
         ? displayName(book.groups.find((g) => g.id === s.group)?.name) || ui.t('topoGroupChat')
-        : displayName(meta?.title) || ui.t('topoDirectChat')
+        : displayName(meta?.title) ||
+          displayName(owner?.chatTitle) ||
+          displayName(reply?.title) ||
+          ui.t(owner?.homeChat === false ? 'topoChatTag' : 'topoDirectChat')
     const since = s.since || s.at || 0
-    execs.push({
-      id: 'exec-' + execs.length,
+    sessions.set(s.sid, {
+      id: 'exec-' + sessions.size,
       kind: s.worker ? 'worker' : 'chat',
-      parentId: tasks[parent]?.id ?? 'bot',
+      taskIds,
       name,
       host: row.bot.host,
-      grouped: !!group,
-      status: active ? 'working' : s.state === 'blocked' ? 'blocked' : 'waiting',
-      // A live-only signal carries no start time.
+      grouped,
+      status,
       since: since > 0 && since <= now ? since : 0,
+      ...(reply ? { reply } : {}),
       ...(local ? { jump: jump(s.group, s.sid) } : {})
     })
   }
-  for (const s of row.active) add(s, true)
-  for (const s of row.waiting) add(s, false)
-  execs.sort(
+  for (const s of row.active) add(s, 'working')
+  for (const s of row.waiting) add(s, s.state === 'blocked' ? 'blocked' : 'waiting')
+  const working = new Set(tasks.filter((t) => t.status === 'working').map((t) => t.id))
+  const linkedWork = (s: Exec) => s.taskIds.some((id) => working.has(id))
+  const live = [...sessions.values()].sort(
     (a, b) =>
       Number(b.status === 'working') - Number(a.status === 'working') ||
-      Number(a.parentId === 'bot') - Number(b.parentId === 'bot') ||
+      Number(linkedWork(b)) - Number(linkedWork(a)) ||
       (a.since || now) - (b.since || now)
   )
-  return {
-    bot: {
-      id: 'bot',
-      kind: 'bot',
-      botId: row.bot.id,
+  // Do not let the live-card cap turn a real chat into an idle one or
+  // detach a visible item. Unread replies use the same scope as the badge.
+  const execs = live.filter((s, i) => i < execLimit || (s.kind === 'chat' && (s.taskIds.length || s.reply)))
+  const overflowExecs = live.length - execs.length
+  for (const reply of unread) add(reply, 'unread')
+  for (const { bot, chatId: sid, group } of visible) {
+    if (sid) add({ bot, sid, group }, 'idle')
+  }
+  execs.push(...Array.from(sessions.values()).slice(live.length))
+  // A missing ID must not silently imply another chat or open a different
+  // window. Keep each unresolved owner separate and explicitly unverified.
+  for (const task of tasks) {
+    if (execs.some((e) => e.kind === 'chat' && e.taskIds.includes(task.id))) continue
+    execs.push({
+      id: 'unknown-' + task.id,
+      kind: 'chat',
+      taskIds: [task.id],
+      name: ui.t('topoChatTag'),
       host: row.bot.host,
-      name: row.bot.name,
-      state: row.state,
-      activeCount: row.active.length,
-      waitingCount: row.waiting.length
-    },
+      grouped: false,
+      status: 'unknown',
+      since: 0
+    })
+  }
+  return {
+    bot: botNode(row),
     tasks,
-    execs: execs.slice(0, execLimit),
+    execs,
     overflowTasks: items.length - tasks.length,
-    overflowExecs: Math.max(0, execs.length - execLimit)
+    overflowExecs
+  }
+}
+
+function botNode(row: Row): Root {
+  return {
+    id: 'bot',
+    kind: 'bot',
+    botId: row.bot.id,
+    host: row.bot.host,
+    name: row.bot.name,
+    state: row.state,
+    activeCount: row.active.length,
+    waitingCount: row.waiting.length
   }
 }
 
@@ -158,26 +207,39 @@ export type TopoEdge = {
   from: string
   to: string
   kind: 'owns' | 'executes' | 'chat'
-  working: boolean
+  status: Task['status'] | Exec['status']
   x1: number
   y1: number
   d: string
 }
 
-export function buildGlobalTopology(rows: Row[], book: Book, groupFilter: string, now: number, ui = english) {
+export function buildGlobalTopology(
+  rows: Row[],
+  book: Book,
+  groupFilter: string,
+  now: number,
+  ui = english,
+  replies: readonly UnreadReply[] = book.unreadReplies ?? []
+) {
   const live = []
+  const idle: Root[] = []
+  const unknown: Root[] = []
   let tasks = 0
   let execs = 0
   for (const row of rows) {
-    const lane = buildBotTopology(row, book, groupFilter, now, ui)
-    if (!lane) continue
+    const lane = buildBotTopology(row, book, groupFilter, now, ui, replies)
+    if (!lane) {
+      const list = row.state === 'unknown' ? unknown : idle
+      list.push(botNode(row))
+      continue
+    }
     const running = lane.bot.activeCount > 0 || lane.tasks.some((t) => t.status === 'working')
     const prominent =
       row.bot.host === 'local' &&
       (lane.tasks.length > 0 || lane.execs.some((e) => e.kind === 'worker') || lane.bot.activeCount > 1)
     live.push({ lane, rank: running ? (prominent ? 0 : 1) : 2, elapsed: row.elapsed })
     tasks += lane.tasks.length + lane.overflowTasks
-    execs += lane.execs.length + lane.overflowExecs
+    execs += lane.execs.filter(isLiveBranch).length + lane.overflowExecs
   }
   // Elapsed time affects ordering only. Leave it out of the live structure signature.
   live.sort(
@@ -187,13 +249,14 @@ export function buildGlobalTopology(rows: Row[], book: Book, groupFilter: string
       b.elapsed - a.elapsed ||
       a.lane.bot.name.localeCompare(b.lane.bot.name, ui.locale)
   )
-  return { lanes: live.map((entry) => entry.lane), tasks, execs }
+  const lanes = live.map((entry) => entry.lane)
+  return { lanes, tasks, execs, idle, unknown }
 }
 
 type GlobalTopology = ReturnType<typeof buildGlobalTopology>
 
 function topologyColumns(graph: GlobalTopology) {
-  const three = graph.tasks > 0 && graph.execs > 0
+  const three = graph.tasks > 0
   const widths = three ? [164, 232, 224] : [172, 276]
   const gap = three ? 44 : 52
   const pad = three ? 14 : 12
@@ -206,11 +269,7 @@ export function topologyDirection(graph: GlobalTopology, containerWidth: number)
   return containerWidth >= topologyColumns(graph).width ? 'LR' : 'TB'
 }
 
-export function layoutGlobalTopology(
-  graph: GlobalTopology,
-  direction: 'LR' | 'TB',
-  containerWidth: number
-) {
+export function layoutGlobalTopology(graph: GlobalTopology, direction: 'LR' | 'TB', containerWidth: number) {
   const vertical = direction === 'TB'
   const { widths, gap, pad, width: horizontalWidth } = topologyColumns(graph)
   const width = vertical ? Math.max(244, Math.min(520, containerWidth - 24)) : horizontalWidth
@@ -221,8 +280,7 @@ export function layoutGlobalTopology(
   const dividers: number[] = []
   const h = 58
   const pitch = h + 10
-  const tiers: Tier[] = ['bot']
-  if (graph.execs) tiers.push('exec')
+  const tiers: Tier[] = ['bot', 'exec']
   if (graph.tasks) tiers.push('tasks')
   let height = 0
   if (!vertical && graph.lanes.length) {
@@ -234,14 +292,29 @@ export function layoutGlobalTopology(
       dividers.push(height + 9)
       height += 18
     }
-    // Keep executions for the same item together. Multiple executions share one item card.
-    const groups = tasks.map((task) => ({ task, runs: execs.filter((e) => e.parentId === task.id) }))
-    const linked = groups.filter((group) => group.runs.length)
-    const independent = groups.filter((group) => !group.runs.length)
-    const rows = execs.length + independent.length
-    // In vertical mode reserve the right gutter for links between the two stacked sections.
+    // A chat fans out to its items. Each worker converges on at most one
+    // of them. Reserve the taller column once, then center the shorter one.
+    const blocks = new Map<string, { runs: Exec[]; items: Task[] }>()
+    for (const task of tasks) {
+      const sources = execs.filter((e) => e.taskIds.includes(task.id))
+      const key = sources.find((e) => e.kind === 'chat')!.id
+      const block = blocks.get(key) ?? { runs: [], items: [] }
+      for (const source of sources) if (!block.runs.includes(source)) block.runs.push(source)
+      block.items.push(task)
+      blocks.set(key, block)
+    }
+    const unlinked = execs.filter((e) => !e.taskIds.length)
+    const branches = [...blocks.values()].map(({ runs, items }) => {
+      // A shared chat spans its items. Order the workers around it by
+      // their own item's position to avoid crossing the chat's arrows.
+      const order = (run: Exec) =>
+        run.kind === 'chat' ? (items.length - 1) / 2 : items.findIndex((t) => t.id === run.taskIds[0])
+      runs.sort((a, b) => order(a) - order(b))
+      return { runs, items, size: Math.max(runs.length, items.length) }
+    })
+    const rows = branches.reduce((n, group) => n + group.size, unlinked.length)
     const railGap = 6
-    const gutter = linked.length ? (linked.length + 1) * railGap : 0
+    const gutter = tasks.length ? (tasks.length + 1) * railGap : 0
     const prefix = 'lane-' + index + '-'
     const place = (node: TopoNode, row: number) => {
       const tier = node.kind === 'bot' ? 'bot' : node.kind === 'task' ? 'tasks' : 'exec'
@@ -253,8 +326,7 @@ export function layoutGlobalTopology(
         height += 28
       }
       const y = vertical ? height : height + row * pitch
-      const link =
-        node.kind === 'bot' ? { more: overflowTasks + overflowExecs } : { parentId: prefix + node.parentId }
+      const link = node.kind === 'bot' ? { more: overflowTasks + overflowExecs } : {}
       const placed = { ...node, ...link, id: prefix + node.id, x, y, w, h }
       nodes.push(placed)
       if (vertical) height += pitch
@@ -278,41 +350,34 @@ export function layoutGlobalTopology(
         d =
           `${start} L ${rail - 6} ${y1} Q ${rail} ${y1} ${rail} ${y1 + 6}` +
           ` L ${rail} ${y2 - 6} Q ${rail} ${y2} ${rail - 6} ${y2} L ${x2 + to.w} ${y2}`
-      } else if (from.kind === 'bot' && to.kind === 'task' && execs.length) {
-        // Pass below the live cards, then fan out from a single rail beside the items.
-        const freeY = height + execs.length * pitch + h / 2
-        const rail = x2 - dx
-        d = `${start} C ${x1 + dx} ${y1}, ${x1 + dx} ${freeY}, ${columns[1] - 4} ${freeY}`
-        if (y2 > freeY) {
-          d +=
-            ` L ${rail - 7} ${freeY} Q ${rail} ${freeY} ${rail} ${freeY + 7}` +
-            ` L ${rail} ${y2 - 7} Q ${rail} ${y2} ${rail + 7} ${y2}`
-        }
-        d += ` L ${x2} ${y2}`
       } else {
         d = `${start} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
       }
-      edges.push({ from: from.id, to: to.id, kind, working: to.status === 'working', x1, y1, d })
+      edges.push({ from: from.id, to: to.id, kind, status: to.status, x1, y1, d })
     }
-    // Keep the Bot centered on live activity even when there is a long queue of pending items.
-    const root = place(bot, ((execs.length || rows) - 1) / 2)
-    let row = 0
-    const placeRun = (run: Exec) => {
-      const node = place(run, row++)
+    const root = place(bot, (rows - 1) / 2)
+    const placeRun = (run: Exec, row: number) => {
+      const node = place(run, row)
       connect(root, node)
       return node
     }
-    const branches = linked.map(({ task, runs }) => {
-      const first = row
-      const sources = runs.map(placeRun)
-      return { task, sources, center: first + (sources.length - 1) / 2 }
+    // Place the middle column before the items for keyboard and stacked layouts.
+    let row = 0
+    const targets = branches.flatMap(({ runs, items, size }) => {
+      const start = row
+      row += size
+      const sources = runs.map((run, i) => placeRun(run, start + (size - runs.length) / 2 + i))
+      return items.map((task, i) => ({
+        task,
+        at: start + (size - items.length) / 2 + i,
+        sources: sources.filter((_, index) => runs[index].taskIds.includes(task.id))
+      }))
     })
-    for (const run of execs) if (run.parentId === bot.id) placeRun(run)
-    branches.forEach(({ task, center, sources }, i) => {
-      const item = place(task, center)
+    for (const run of unlinked) placeRun(run, row++)
+    targets.forEach(({ task, at, sources }, i) => {
+      const item = place(task, at)
       for (const source of sources) connect(source, item, i)
     })
-    for (const { task } of independent) connect(root, place(task, row++))
     if (!vertical) height += rows * pitch
     height -= pitch - h // No trailing gap inside a lane.
   })

@@ -61,6 +61,8 @@ export type BotTask = {
   bot: string
   group: string
   chatId: string
+  chatTitle?: string
+  homeChat?: boolean
   status: 'working' | 'needs_you' | 'waiting'
   title?: string
   dispatches?: string[]
