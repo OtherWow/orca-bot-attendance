@@ -116,14 +116,14 @@ try {
   assert.equal(await page.innerText('#version'), 'v1.6.3')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
-  const rows = page.locator('button.member')
+  const rows = page.locator('.member[data-bot]')
   await rows.first().waitFor()
   assert.equal(await rows.count(), book.bots.length)
   assert.equal(await rows.locator('.avatar').count(), book.bots.length)
   if (roster.length) {
     const expected = roster.filter((r) => /^(upload|mascot):/.test(r.avatar ?? '')).length
-    await page.waitForFunction((count) => document.querySelectorAll('button.member .avatar').length >= count &&
-      [...document.querySelectorAll('button.member .avatar')].filter(
+    await page.waitForFunction((count) => document.querySelectorAll('.member[data-bot] .avatar').length >= count &&
+      [...document.querySelectorAll('.member[data-bot] .avatar')].filter(
         (el) => getComputedStyle(el, '::after').backgroundImage.startsWith('url(')
       ).length === count, expected, { timeout: 15000 })
     assert.equal(loaded.size, expected)
@@ -233,9 +233,10 @@ try {
   await page.click('#filter')
   await shot('group')
   await rows.first().click()
-  await page.locator('dialog[open]').waitFor()
-  await shot('detail')
-  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  assert.equal(await rows.count(), g.members.length)
+  await rows.first().tap()
+  assert.equal(await page.locator('dialog[open]').count(), 0)
   const remote = book.groups.find((g) => !g.complete)
   if (remote) {
     await page.click('#filter')

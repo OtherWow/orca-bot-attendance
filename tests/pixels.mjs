@@ -121,7 +121,7 @@ try {
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
-  const rows = page.locator('button.member')
+  const rows = page.locator('.member[data-bot]')
   await rows.first().waitFor()
   assert.equal(await rows.count(), book.bots.length)
 
@@ -337,10 +337,10 @@ async function checkAvatars(page) {
   })
   await refresh()
   const photo = (el) => getComputedStyle(el, '::after').backgroundImage
-  const row = (i) => page.locator('button.member[data-bot="local/' + i + '"]')
-  await page.waitForFunction(() => [...document.querySelectorAll('button.member .avatar')]
+  const row = (i) => page.locator('.member[data-bot="local/' + i + '"]')
+  await page.waitForFunction(() => [...document.querySelectorAll('.member[data-bot] .avatar')]
     .filter((el) => getComputedStyle(el, '::after').backgroundImage.startsWith('url(')).length === 2)
-  assert.equal(await page.locator('button.member .avatar[aria-hidden="true"]').count(), 22)
+  assert.equal(await page.locator('.member[data-bot] .avatar[aria-hidden="true"]').count(), 22)
   assert.equal(await row(2).locator('.avatar').getAttribute('data-emoji'), '🌱')
   assert.equal(await row(3).locator('.avatar').evaluate(photo), 'none')
   assert.equal(await row(0).getAttribute('data-concur'), '2')
@@ -353,7 +353,7 @@ async function checkAvatars(page) {
         document.documentElement.classList.toggle('light', mode === 'light')
         await Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished))
       }, theme)
-      assert.ok(await page.locator('button.member').evaluateAll((members) => members.every((el) => {
+      assert.ok(await page.locator('.member[data-bot]').evaluateAll((members) => members.every((el) => {
         const box = el.getBoundingClientRect()
         const image = el.querySelector('.avatar').getBoundingClientRect()
         const text = el.querySelector('span').getBoundingClientRect()
@@ -368,18 +368,18 @@ async function checkAvatars(page) {
   await row(0).hover()
   assert.equal(await page.locator('.profile-head .avatar').evaluate(photo), first)
   await row(0).locator('.avatar').click()
-  assert.equal(await page.locator('.summary .avatar').evaluate(photo), first)
-  await page.click('#close')
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  assert.ok(await page.isHidden('#tip'))
   await page.click('#toggleOverviewBar')
-  assert.equal(await page.locator('.ov-bot-link[data-open-bot="local/0"] .avatar').evaluate(photo), first)
+  assert.equal(await page.locator('[data-ov-key="w:local/0"] .pop-bot .avatar').evaluate(photo), first)
   await page.click('#viewSwitch [data-switch-view="topology"]')
-  assert.equal(await page.locator('.topo-bot[data-open-bot="local/0"] .avatar').evaluate(photo), first)
+  assert.equal(await page.locator('.topo-bot[data-topo-bot="local/0"] .avatar').evaluate(photo), first)
   await page.click('#viewSwitch [data-switch-view="gantt"]')
   assert.deepEqual(await page.evaluate(() => window.requests.slice().sort()), ['mascot:D1', 'upload:missing', 'upload:one', 'upload:one'])
   await page.click('#filter')
   for (const [term, count] of [['dsh', 6], ['codebuddy', 1], ['', 22]]) {
     await page.fill('#search', term)
-    assert.equal(await page.locator('button.member').count(), count)
+    assert.equal(await page.locator('.member[data-bot]').count(), count)
   }
   await page.click('#filter')
   bots[0].avatar = 'upload:slow'

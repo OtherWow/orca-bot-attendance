@@ -175,7 +175,7 @@ try {
   for (const editor of [false, true]) {
     const view = await createView({ editor })
     await view.goto(url)
-    await view.locator('button.member').first().waitFor()
+    await view.locator('.member[data-bot]').first().waitFor()
     assert.equal(await view.evaluate(() => !!window.mock.editorAttached), editor)
     for (const [locale, dict] of Object.entries(dictionaries)) {
       await change(locale, 'dark', view)
@@ -243,7 +243,7 @@ try {
   }
   const text = (s) => page.textContent(s)
   await page.goto(url)
-  await page.locator('button.member').first().waitFor()
+  await page.locator('.member[data-bot]').first().waitFor()
   assert.equal(await page.title(), 'Bot dashboard')
   assert.equal(await text('#updated'), '14:00:00')
   assert.ok(await page.isHidden('#refresh'))
@@ -319,7 +319,7 @@ try {
       assert.equal(await page.getAttribute('#chart', 'aria-label'), dict.chart)
       assert.equal(await text('.scale .member strong'), dict.member)
       assert.equal(await page.locator('#notice').count(), 0)
-      assert.equal(await page.locator('button.member').first().locator('span').textContent(), name)
+      assert.equal(await page.locator('.member[data-bot]').first().locator('span').textContent(), name)
       assert.equal(await page.evaluate(() => window.mock.reports.at(-1)), locale)
       const missing = await page.evaluate(() =>
         [...document.querySelectorAll('[data-t]')].filter((el) => !el.textContent).map((el) => el.dataset.t)
@@ -399,14 +399,11 @@ try {
   assert.equal(await text('#toast'), dictionaries['zh-Hant'].permission)
   assert.equal(await text('#unreadPill'), dictionaries['zh-Hant'].unread + ' 0')
   assert.ok(await page.evaluate(() => window.mock.writes.includes('panel.dismissedReplies')))
-  await page.click('button.member')
+  await page.click('.member[data-bot]')
   await change('en')
-  assert.equal(await text('#drawer-title'), 'Bot details')
-  assert.equal(await text('#detail .name'), name)
-  assert.match(await text('#detail'), /2 model retries/)
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  assert.equal(await text('.member[data-bot] > span'), name)
   await page.setViewportSize({ width: 280, height: 820 })
-  await check('detail', ['dialog[open]', '.summary', '.stats', '.event-top'])
-  await page.click('#close')
   await page.click('#updates')
   await change('zh_tw')
   assert.equal(await text('#updateStep'), dictionaries['zh-Hant'].catalog)
@@ -435,7 +432,7 @@ try {
     sessionStorage.editor = 'true'
   })
   await page.reload()
-  await page.locator('button.member').first().waitFor()
+  await page.locator('.member[data-bot]').first().waitFor()
   assert.equal(await text('#refresh'), '重新整理')
   assert.ok(await page.evaluate(() => window.mock.editorAttached))
   await page.setViewportSize({ width: 1440, height: 820 })
@@ -451,9 +448,9 @@ try {
   assert.equal(await text('#drawer-title'), 'Incomplete records')
   assert.ok((await text('#detail')).includes('2 model retries'))
   await page.click('#close')
-  await page.locator('button.member').first().hover()
+  await page.locator('.member[data-bot]').first().hover()
   await change('zh-TW')
-  assert.equal(await text('.profile-hint'), dictionaries['zh-Hant'].historyPrompt)
+  assert.equal(await text('.profile-foot .jump'), dictionaries['zh-Hant'].openWindow + ' ↗')
   assert.equal(await text('.profile-role'), title)
   await page.locator('.ny-target').first().click()
   await change('en')
@@ -474,9 +471,9 @@ try {
   const side = await createView()
   await side.setViewportSize({ width: 320, height: 700 })
   await side.goto(url)
-  await side.locator('button.member').first().waitFor()
+  await side.locator('.member[data-bot]').first().waitFor()
   await side.click('#nyRowBtn')
-  await page.locator('button.member[data-bot="local/a"]').press('Enter')
+  await page.locator('#incomplete').press('Enter')
   const views = [side, page]
   for (const [locale, dict] of Object.entries(dictionaries)) {
     await Promise.all(views.map((view) => change(locale, 'light', view)))
@@ -484,18 +481,18 @@ try {
       assert.equal(await view.title(), dict.title)
       assert.equal(await view.textContent('#refresh'), dict.refresh)
       assert.equal(await view.evaluate(() => window.mock.reports.at(-1)), locale)
-      assert.equal(await view.textContent('#drawer-title'), view === side ? dict.needs : dict.details)
+      assert.equal(await view.textContent('#drawer-title'), view === side ? dict.needs : dict.incomplete)
     }
   }
   await Promise.all(views.map((view) => view.click('#close')))
   // close is asynchronous. An old native event must not clear a new selection.
   await side.evaluate(() => {
-    document.querySelector('[data-bot="local/a"]').click()
+    document.querySelector('#incomplete').click()
     document.querySelector('#close').click()
-    document.querySelector('[data-bot="peer/b"]').click()
+    document.querySelector('#nyRowBtn').click()
   })
   await side.waitForTimeout(1100)
-  assert.equal(await side.textContent('dialog[open] .name'), 'Example B')
+  assert.equal(await side.textContent('dialog[open] .pop-item-title'), title)
   await side.click('#close')
   await checkRetention(side, (locale) => change(locale, 'dark', side))
   await checkDrawers(side, (locale, theme) => change(locale, theme, side))
@@ -600,7 +597,7 @@ async function checkDrawers(page, change) {
     return next
   }
   const dialog = page.locator('dialog[open]')
-  const member = page.locator('button.member[data-bot="local/a"]')
+  const member = page.locator('.member[data-bot="local/a"]')
   const scroll = () => dialog.evaluate((d) => d.scrollTop)
   const tick = async (selector, seconds) => {
     const text = await page.textContent(selector)
@@ -638,7 +635,7 @@ async function checkDrawers(page, change) {
     // Playwright's click auto-scrolls even overflow:hidden. Check real wheel input first.
     const { width, height } = page.viewportSize()
     await page.mouse.move(width - 140, height / 2)
-    await page.mouse.wheel(0, 10000)
+    await page.mouse.wheel(0, await dialog.evaluate((el) => el.scrollHeight))
     await reachable(selector)
     assert.ok((await scroll()) > 0)
   }
@@ -674,55 +671,24 @@ async function checkDrawers(page, change) {
   const lastJump = '#detail .pop-row:last-child .jump'
   const lastIgnore = '#detail [data-ignore-need="n4"]'
   const status = 'dialog[open] [role="status"]'
-  const jump = '.jump-bot-btn'
   for (const waiting of [true, false]) {
     await load(waiting ? [{ ...data.sessions[0], state: 'blocked' }] : data.sessions)
-    await member.press('Enter')
-    for (const [locale, dict] of Object.entries(dictionaries)) {
+    for (const locale of Object.keys(dictionaries)) {
       for (const theme of ['dark', 'light']) {
         await change(locale, theme)
         for (const width of [280, 320, 360, 1440]) {
           await page.setViewportSize({ width, height: 700 })
-          const id = [locale, theme, width, waiting ? 'waiting' : 'parallel'].join(' ')
-          await layout(id, ['#close', '.avatar', '.name', '.identity .sub', '.summary .state', jump])
-          assert.equal(await dialog.locator('.name').textContent(), longName)
-          assert.equal(await dialog.locator('.identity .sub').textContent(), dict.local + ' · Codex')
-          assert.equal(
-            await dialog.locator('.summary .state').textContent(),
-            waiting ? dict.waitConfirm : dict.working + ' ×2'
-          )
-          if (width === 280 || width === 1440)
-            await page.screenshot({ path: pathFor(locale, theme, width, waiting ? 'waiting' : 'parallel') })
+          assert.equal(await member.locator('span').textContent(), longName)
+          assert.notEqual(await member.evaluate((el) => getComputedStyle(el).cursor), 'pointer')
+          await member.press('Enter')
+          await member.click()
+          assert.equal(await dialog.count(), 0)
+          assert.ok(await page.isHidden('#tip'))
         }
       }
     }
-    await page.setViewportSize({ width: 320, height: 700 })
-    await change('en')
-    await page.focus(jump)
-    await page.keyboard.press('Enter')
-    await reachable(status)
-    assert.equal(await page.textContent(status), dictionaries.en.permission)
-    assert.equal(await page.getAttribute(status, 'aria-live'), 'polite')
-    await pollLocale('zh-Hant')
-    assert.equal(await page.textContent(status), dictionaries['zh-Hant'].permission)
-    await focused(jump)
-    if (!waiting) await tick('#detail .stats div + div time', 1)
-    await focused(jump)
-    await page.locator(status).waitFor({ state: 'hidden' })
-    await wheelTo('#more')
-    await page.keyboard.press('Tab')
-    await focused('#more')
-    await change('en')
-    await reachable('#more')
-    const y = await scroll()
-    if (!waiting) await tick('#detail .stats div + div time', 2)
-    await focused('#more')
-    assert.equal(await scroll(), y)
-    await page.keyboard.press('Enter')
-    assert.ok((await dialog.locator('.event').count()) >= 35)
-    assert.equal(await dialog.locator('#more').count(), 0)
-    await page.click('#close')
   }
+  await page.setViewportSize({ width: 320, height: 700 })
   await page.locator('.target[data-key*="|h3|"]').first().press('Enter')
   for (const locale of Object.keys(dictionaries)) {
     await change(locale)
@@ -1002,17 +968,18 @@ async function checkDrawers(page, change) {
   assert.deepEqual(await ignored(), unchanged)
   await key('Escape')
 
-  await load([], 0, 98)
+  // Pagination belongs to incomplete records. The first page contains 60 entries.
+  const incomplete = history.map((s) => ({ ...s, gaps: [[s.start + 1000, s.start + 6000]] }))
+  await load([], 0, 98, { history: incomplete })
   for (const locale of Object.keys(dictionaries)) {
     for (const width of [280, 320, 360, 1440]) {
       await page.setViewportSize({ width, height: 700 })
       for (const keyboard of [true, false]) {
         await change(locale, keyboard ? 'dark' : 'light')
-        await member.focus()
+        await page.focus('#incomplete')
         await key('Enter')
         await focused('#close')
-        if (keyboard) await key('Tab') // Open window
-        for (const count of [30, 60, 90]) {
+        for (const count of [60, 90]) {
           assert.equal(await dialog.locator('.event').count(), count)
           if (keyboard) {
             await key('Tab')
@@ -1033,7 +1000,7 @@ async function checkDrawers(page, change) {
           await visibleFocus('#detail .event')
           const end = new Date(history[count].end + 8 * 3600000).toISOString().slice(11, 19)
           assert.ok((await first.locator('time').textContent()).includes(end))
-          if (width === 280 && locale === 'en' && count === 30) {
+          if (width === 280 && locale === 'en' && count === 60) {
             await page.waitForTimeout(1100)
             await visibleFocus('#detail .event')
           }
@@ -1115,30 +1082,30 @@ async function checkDrawers(page, change) {
     }
   }
 
-  // Multiple turns can share a session. Inserting a newer turn must move
-  // focus with the first record from the second page.
+  // The review keeps a stable snapshot and focus even if the next sync removes a turn.
   await page.setViewportSize({ width: 320, height: 700 })
-  const turns = history.slice(0, 94).map((s) => ({ ...s, sid: 'shared' }))
+  const turns = incomplete.slice(0, 94).map((s) => ({ ...s, sid: 'shared' }))
   const snapshot = await load([], 0, 94, { history: turns })
-  await member.focus()
-  for (const k of ['Enter', 'Tab', 'Tab', 'Enter']) await key(k)
+  await page.focus('#incomplete')
+  for (const k of ['Enter', 'Tab', 'Enter']) await key(k)
   const events = dialog.locator('.event')
-  assert.equal(await events.count(), 60)
+  assert.equal(await events.count(), 90)
   await visibleFocus('#detail .event')
-  assert.ok(await events.nth(30).evaluate((el) => el === document.activeElement))
-  const first = await events.nth(30).locator('time').textContent()
-  const added = { ...turns[0], start: start - 55000, end: start, until: start }
-  const more = await page.textContent('#more')
-  await publish({ ...snapshot, history: [added, ...turns] })
-  await page.waitForFunction((old) => document.querySelector('#more').textContent !== old, more)
+  assert.ok(await events.nth(60).evaluate((el) => el === document.activeElement))
+  const record = await events.nth(60).getAttribute('data-record')
+  await publish({ ...snapshot, history: turns.filter((s) => s !== turns[60]), needsYou: [needsYou[0]] })
+  await page.waitForFunction(() => document.getElementById('needsPill').textContent.endsWith(' 1'))
+  await change('en')
   await visibleFocus('#detail .event')
-  assert.equal(await page.textContent('#detail .event:focus time'), first)
-  assert.ok(await events.nth(31).evaluate((el) => el === document.activeElement))
-  await publish({ ...snapshot, history: [added, ...turns.filter((s) => s !== turns[30])] })
-  await page.waitForFunction((old) => document.querySelector('#more').textContent === old, more)
-  assert.ok(await dialog.evaluate((el) => el === document.activeElement))
-  await key('Enter')
-  assert.equal(await events.count(), 60)
+  assert.equal(await page.getAttribute('#detail .event:focus', 'data-record'), record)
+  await key('Escape')
+  // The native dialog close event applies the latest snapshot to the chart.
+  await page.waitForFunction(() => document.getElementById('incomplete').textContent === 'Incomplete 93')
+  await page.locator('#incomplete').press('Enter')
+  await page.locator('#more').click()
+  const records = await events.evaluateAll((els) => els.map((el) => el.dataset.record))
+  assert.equal(records.length, 90)
+  assert.ok(!records.includes(record))
   await key('Escape')
   await checkProfiles(page, change, load, member)
 }
@@ -1152,7 +1119,7 @@ async function checkProfiles(page, change, load, member) {
     return [r.x + r.width / 2, r.y + r.height / 2]
   }
   const hover = async (target) => {
-    // Closing the dialog can return keyboard focus to the previous member.
+    // Move off the previous row before hovering the next label.
     await page.mouse.move(1, 1)
     await key('Escape')
     await card.waitFor({ state: 'hidden' })
@@ -1219,7 +1186,8 @@ async function checkProfiles(page, change, load, member) {
           await check(member)
         }
         await page.mouse.click(...point)
-        assert.equal(await page.textContent('dialog[open] .name'), profile.name)
+        assert.equal(await page.locator('dialog[open]').count(), 0)
+        assert.ok(await card.isHidden())
         await key('Escape')
       }
     }
@@ -1242,7 +1210,7 @@ async function checkProfiles(page, change, load, member) {
   await key('Escape')
   assert.ok(await member.evaluate((el) => el === document.activeElement))
   await key('Enter')
-  assert.equal(await page.textContent('dialog[open] .name'), name)
+  assert.equal(await page.locator('dialog[open]').count(), 0)
   await key('Escape')
 
   // Keep both extreme rows reachable in a full chart, including a remote
@@ -1255,7 +1223,7 @@ async function checkProfiles(page, change, load, member) {
   }))
   await page.setViewportSize({ width: 320, height: 700 })
   await load([], 0, 0, { bots, groups: [], warnings: [], unreadReplies: [] })
-  const rows = page.locator('button.member')
+  const rows = page.locator('.member[data-bot]')
   assert.equal(await rows.count(), bots.length)
   for (const row of [rows.first(), rows.last()]) {
     const point = await hover(row)
@@ -1264,8 +1232,10 @@ async function checkProfiles(page, change, load, member) {
     if (point[1] < 350) assert.ok(r.y > point[1])
     else assert.ok(r.y + r.height < point[1])
     const label = await row.locator('span').textContent()
+    assert.equal(await card.locator('strong').textContent(), label)
+    assert.equal(await card.locator('.profile-foot').count(), 0)
     await page.mouse.click(...point)
-    assert.equal(await page.textContent('dialog[open] .name'), label)
+    assert.equal(await page.locator('dialog[open]').count(), 0)
     await key('Escape')
   }
   await page.mouse.move(1, 1)

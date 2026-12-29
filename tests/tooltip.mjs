@@ -359,7 +359,7 @@ try {
     await page.click('#close')
   }
   async function checkMember(width) {
-    const member = page.locator('button.member')
+    const member = page.locator('.member[data-bot]')
     const card = page.locator('#tip.member-card')
     await member.hover()
     await card.waitFor()
@@ -393,10 +393,11 @@ try {
       '已暂停',
       '当前：一组',
       '今日时长',
-      '当前进行中',
-      '点击查看近 30 天工作记录'
+      '当前进行中'
     ])
       assert.ok(text.includes(value), value)
+    assert.doesNotMatch(text, /点击查看近 30 天工作记录/)
+    assert.equal(await page.textContent('.history-hint'), '并发时段只计一次')
     assert.deepEqual(await card.locator('.stats time').allTextContents(), ['00:25:00', '00:05:00'])
     assert.deepEqual(await card.locator('.tag').allTextContents(), [
       ...active.groups.slice(0, 4).map((g) => g.name),
@@ -449,10 +450,9 @@ try {
     assert.ok(await tip.isHidden())
     await member.hover()
     await member.click()
-    await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
     assert.ok(await tip.isHidden())
-    assert.match(await page.innerText('#detail'), /近 30 天/)
-    await page.click('#close')
+    assert.equal(await member.evaluate((el) => el.matches('button, [role="button"]')), false)
+    assert.equal(await page.locator('dialog[open]').count(), 0)
     if (width === 673) {
       await page.click('#filter')
       await page.selectOption('#group', 'two')
@@ -471,7 +471,7 @@ try {
     await target('middle').waitFor()
   }
   async function checkTopology(width, light) {
-    const member = page.locator('button.member')
+    const member = page.locator('.member[data-bot]')
     const card = page.locator('#tip.member-card')
     const view = page.locator('#topoView')
     const stage = view.locator('.topo-stage')
@@ -546,7 +546,8 @@ try {
     assert.equal(await stage.locator('.topo-node').count(), 15)
     assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 14)
     assert.equal(await stage.locator('.topo-pulse animateMotion mpath').count(), 5)
-    assert.equal(await stage.locator('div.topo-node .topo-host').count(), 2)
+    assert.equal(await stage.locator('div.topo-bot .topo-host').count(), 1)
+    assert.equal(await stage.locator('div.topo-node:not(.topo-bot) .topo-host').count(), 2)
     assert.equal(await stage.locator('.paused .topo-pulse').count(), 0)
     assert.equal(await stage.locator('div.topo-worker .topo-name').textContent(), '子任务')
     assert.match(await stage.locator('div.topo-worker .topo-detail').textContent(), /受阻/)
@@ -779,7 +780,9 @@ try {
     assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 4)
     assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 4)
     await page.mouse.move(1, 1)
-    await stage.locator('[data-open-bot="' + bot + '"]').focus()
+    const botNode = stage.locator('[data-topo-bot="' + bot + '"]')
+    await botNode.focus()
+    assert.equal(await botNode.evaluate((el) => el.matches(':focus.is-topo-active')), true)
     await page.keyboard.press('Tab')
     assert.equal(await stage.locator('button.topo-worker:focus.is-topo-active').count(), 1)
     assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 1)
@@ -807,9 +810,17 @@ try {
       await stage.locator(selector).click()
       assert.deepEqual(await page.evaluate(() => window.jump), expected)
     }
-    await stage.locator('[data-open-bot="' + bot + '"]').click()
-    assert.equal(await page.innerText('#detail .name'), 'Atlas')
-    await page.click('#close')
+    async function checkBotLabel(node) {
+      await page.evaluate(() => { window.jump = null })
+      assert.equal(await node.evaluate((el) => el.matches('button, [role="button"], [data-jump-kind]')), false)
+      assert.notEqual(await node.evaluate((el) => getComputedStyle(el).cursor), 'pointer')
+      await node.locator('.avatar').click()
+      await node.locator('.topo-name > span').click()
+      if (await node.evaluate((el) => el.tabIndex === 0)) await node.press('Enter')
+      assert.equal(await page.locator('dialog[open]').count(), 0)
+      assert.equal(await page.evaluate(() => window.jump), null)
+    }
+    await checkBotLabel(botNode)
     await load({ ...live, activeItems: [] })
     assert.equal(await stage.locator('.topo-tier').count(), 2)
     assert.equal(await stage.locator('.topo-edge-group.topo-chat .topo-pulse').count(), 2)
@@ -862,10 +873,10 @@ try {
     const inactive = idle.locator('summary')
     assert.equal(await inactive.innerText(), '空闲 Bot（2）')
     assert.equal(await view.locator('details[data-group="unknown"] summary').innerText(), '待核实 Bot（1）')
-    assert.equal(await idle.locator('button:visible').count(), 0)
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 0)
     await inactive.focus()
     await page.keyboard.press('Enter')
-    assert.equal(await idle.locator('button:visible').count(), 2)
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 2)
     await page.mouse.move(1, 1)
     await stage.screenshot({
       path: '.dev/topology-pending-' + (light ? 'light' : 'dark') + '.png',
@@ -875,7 +886,7 @@ try {
     const reply = { ...entry, bot: local.id, sid: 'followup', title: 'Review <input>', key: 'local/check' }
     const withUnread = { ...quiet, unreadReplies: [entry, reply] }
     await load(withUnread)
-    assert.equal(await idle.locator('button:visible').count(), 1)
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 1)
     assert.equal(await inactive.innerText(), '空闲 Bot（1）')
     assert.equal(await stage.locator('.topo-node.topo-chat').count(), 2)
     assert.equal(await stage.locator('.topo-node[data-status="unread"]').count(), 2)
@@ -903,13 +914,12 @@ try {
     await stage.locator('[data-jump-chat="followup"]').click()
     await stage.locator('[data-jump-chat="followup"]').waitFor({ state: 'detached' })
     assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
-    assert.equal(await idle.locator('button:visible').count(), 2)
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 2)
     await load({ ...quiet, activeItems: [] })
     assert.equal(await stage.count(), 0)
-    assert.equal(await idle.locator('button:visible').count(), 3)
-    await idle.locator('[data-open-bot="local/iris"]').click()
-    assert.equal(await page.innerText('#detail .name'), 'Iris')
-    await page.click('#close')
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 3)
+    assert.equal(await idle.locator('button, [tabindex]').count(), 0)
+    await checkBotLabel(idle.locator('[data-topo-bot="local/iris"]'))
     await load(globalLive)
     await page.click('#filter')
     await page.fill('#search', 'Iris')

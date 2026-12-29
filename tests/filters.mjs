@@ -173,7 +173,7 @@ try {
     { full: pack(book), pending: pack(pending) }
   )
 
-  const rows = page.locator('button.member')
+  const rows = page.locator('.member[data-bot]')
   const ready = () => page.locator('#host option[value="peer"]').waitFor({ state: 'attached' })
   const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('panel.filters')))
   const change = (value) => page.evaluate((v) => window.mock.change(v), value)
@@ -418,9 +418,8 @@ try {
     await page.fill('#search', 'delta')
     assert.deepEqual(await ids(), [local.id, member.id])
     await rows.last().click()
-    assert.deepEqual(await page.locator('#detail .folder-tag').allTextContents(), [second.name, first.name])
-    assert.equal(await page.locator('#detail .folder-dot').count(), 2)
-    await page.click('#close')
+    assert.equal(await page.locator('dialog[open]').count(), 0)
+    assert.deepEqual(await ids(), [local.id, member.id])
     await page.click('#clearFilters')
     await select('first')
     await page.click('#groupByFolder')
@@ -501,7 +500,7 @@ try {
           const x = (el) => el.getBoundingClientRect().left
           const tracks = [...document.querySelectorAll('.folder-track')]
           const ticks = (track) => [...track.querySelectorAll('.grid')].map(x).join(',')
-          const bot = document.querySelector('button.member').parentElement
+          const bot = document.querySelector('.member[data-bot]').parentElement
           return tracks.every(
             (track) =>
               x(track.querySelector('.needle')) === x(bot.querySelector('.needle')) &&
@@ -584,12 +583,10 @@ try {
   assert.equal(await rows.count(), 1, 'a snapshot exactly at the byte limit must load')
   await checkSync({ localSync: false })
   assert.equal(await page.innerText('#count'), '1 个 Bot')
-  for (const selector of ['button.member', '#incomplete']) {
-    await page.click(selector)
-    assert.equal(await page.locator('#detail .event-top').getByText('已结束', { exact: true }).count(), 1)
-    assert.doesNotMatch(await page.innerText('#detail'), /function Object|native code/)
-    await page.click('#close')
-  }
+  await page.click('#incomplete')
+  assert.equal(await page.locator('#detail .event-top').getByText('已结束', { exact: true }).count(), 1)
+  assert.doesNotMatch(await page.innerText('#detail'), /function Object|native code/)
+  await page.click('#close')
   for (const invalid of [
     pack(book) + ' '.repeat(3_000_001),
     pack({ ...book, folders: {} }),
@@ -615,7 +612,7 @@ try {
   await page.click('#filter')
   await page.fill('#search', 'orchid')
   assert.equal(await rows.count(), peer.length)
-  assert.equal(await page.locator('button.member[data-bot^="local/"]').count(), 0)
+  assert.equal(await page.locator('.member[data-bot^="local/"]').count(), 0)
   await page.click('#clearFilters')
   await check(defaults)
   assert.equal(await page.isVisible('#filters'), true)
@@ -1137,7 +1134,7 @@ try {
   assert.equal(await page.innerText('#needsPill'), '等我确认 2')
   assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
   assert.match(await page.innerText('#active'), /进行中 ≥?5 · 6 并发/)
-  assert.equal(await page.locator('button.member[data-bot="local/Dev Local"].multi').getAttribute('data-concur'), '2')
+  assert.equal(await page.locator('.member[data-bot="local/Dev Local"].multi').getAttribute('data-concur'), '2')
   assert.ok((await page.locator('.depth.working.c2').count()) >= 1)
   // Concurrency depth toggle inside 「自定义」 (already open) persists, hides/restores depth shading, and syncs across panels
   if (await page.isHidden('#filters')) await page.click('#filter')
@@ -1212,7 +1209,7 @@ try {
       sessions: withSignals.sessions.filter((s) => s.sid !== 'local-concur-2')
     })
   )
-  assert.equal(await page.locator('button.member[data-bot="local/Dev Local"]').getAttribute('data-concur'), null)
+  assert.equal(await page.locator('.member[data-bot="local/Dev Local"]').getAttribute('data-concur'), null)
   await refreshSnapshot(pack(withSignals))
   assert.equal(await page.locator('.needs-you-track').count(), 1)
   assert.ok((await page.locator('.ny-seg.lvl-2').count()) >= 1)
@@ -1466,14 +1463,19 @@ try {
   const remoteWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Z' })
   assert.match(await remoteWorkingRow.locator('.ov-host').innerText(), /配对 · Orchid/)
   assert.equal(await remoteWorkingRow.locator('[data-jump-kind]').count(), 0, 'remote Bot must not show local jump button')
-  // Local working Bot jump & Bot detail drawer trigger work via overview board delegation
+  // Only the explicit jump button should navigate. Bot names and avatars are labels.
   const jumpsBefore = await page.evaluate(() => window.mock.jumpCalls.length)
   await localWorkingRow.locator('[data-jump-kind="bot"]').click()
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 1)
   assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls.at(-1)), { kind: 'bot', botId: local.id })
-  await localWorkingRow.locator('[data-open-bot]').click()
-  await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
-  await page.click('#close')
+  for (const row of [localWorkingRow, remoteWorkingRow]) {
+    const label = row.locator('.pop-bot')
+    assert.equal(await label.evaluate((el) => el.tabIndex), -1)
+    await label.locator('.avatar').click()
+    await label.locator('span').click()
+    assert.equal(await page.locator('dialog[open]').count(), 0)
+    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 1)
+  }
 
   // Expanded pills are non-interactive (out of Tab order) and do not open redundant popovers on hover/click
   assert.equal(await page.locator('#needsPill').evaluate((el) => el.tabIndex), -1)
@@ -1813,7 +1815,7 @@ try {
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
   assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true')
   assert.equal(await page.innerText('#toggleTimelineBar'), '收起')
-  assert.equal(await page.locator('button.member').count(), withSignals.bots.length)
+  assert.equal(await page.locator('.member[data-bot]').count(), withSignals.bots.length)
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), true)
   // Verify collapsing back preserves exact vertical position and restores pill click popovers
   const pillTopsCollapsedAgain = await page.evaluate(() =>
@@ -1928,8 +1930,8 @@ try {
   // Regression 2: Live per-second timer refresh preserves exact DOM nodes (===), keyboard focus, and held mouse clicks
   await page.setViewportSize({ width: 1080, height: 800 })
   await refreshSnapshot(pack(withSignals))
-  // Focus working Bot name, advance live clock + wait across a real 1s tick, assert exact node identity (===)
-  const workingBotLink = page.locator('#ovWorkingList .ov-bot-link').first()
+  // The working row's jump button keeps focus across a real 1s tick.
+  const workingBotLink = page.locator('#ovWorkingList [data-jump-kind="bot"]').first()
   await workingBotLink.focus()
   const workingMetaBefore = await page.locator('#ovWorkingList .pop-meta').first().innerText()
   await page.evaluate(() => {
@@ -1942,7 +1944,7 @@ try {
   assert.equal(
     await page.evaluate(() => document.activeElement === window.__focusedNode),
     true,
-    'focus on working Bot name must survive live 1s refresh with exact DOM node identity'
+    'focus on working Bot jump button must survive live 1s refresh with exact DOM node identity'
   )
   // Focus buttons in needs & unread columns across a minute rollover so waitAge changes in place (staying within LOCAL_TTL)
   for (const [idx, selector] of ['#ovNeedsList [data-ignore-need]', '#ovUnreadList [data-dismiss-reply]'].entries()) {

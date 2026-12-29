@@ -132,8 +132,7 @@ type TimelineRange = 'day' | 'work' | '3' | '6'
 let book: Book = empty(),
   range: TimelineRange = 'day',
   zoom = 1,
-  selected = '',
-  limit = 30,
+  limit = 60,
   failed = false
 let now = Date.now(),
   revision = 0
@@ -400,7 +399,7 @@ function renderOverviewBoard(
         : ''
     return {
       key: 'w:' + r.bot.id,
-      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${avatar(r.bot)}<span>${esc(r.bot.name)}</span></button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
+      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span class="pop-bot" title="${esc(r.bot.name)}">${avatar(r.bot)}<span>${esc(r.bot.name)}</span></span>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
       meta: metaParts.join(' · ') || t('working')
     }
   })
@@ -495,7 +494,6 @@ function openNeedsDrawer() {
   dismiss()
   reviewedCluster = undefined
   reviewing = false
-  selected = ''
   viewingNeeds = true
   renderNeedsDrawer()
   openDrawer(t('needs'))
@@ -595,18 +593,6 @@ function avatar(bot?: Bot) {
   }
   return `<i class="avatar ${tint}" aria-hidden="true" data-emoji="${esc(emoji)}" style="--photo:${photo}">${emoji ? '' : icon('bot')}</i>`
 }
-function identity(r: Row) {
-  const { name, host, agent } = r.bot
-  const sub = [displayHost(host), agentName(agent)].filter(Boolean).join(' · ')
-  return `<div class="identity">${avatar(r.bot)}<div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
-}
-function status(r: Row) {
-  const label =
-    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked')
-      ? t('waitConfirm')
-      : labelText(r.state)
-  return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + ui.number(r.active.length) : ''}</span>`
-}
 function event(s: Span) {
   const when = (ms: number) => (ms ? day(ms) + ' ' + clock(ms) : t('unverified'))
   const end =
@@ -641,48 +627,6 @@ function folderDot(color?: string) {
   return isFolderColor(color)
     ? `<i aria-hidden="true" class="folder-dot" style="--folder-color:${color}"></i>`
     : ''
-}
-function detail(r: Row) {
-  const g = group.value
-  const memberships = book.groups.filter((x) => x.members.includes(r.bot.id))
-  const folderTags = botFoldersFor(book, r.bot)
-    .map((f) => `<span class="tag folder-tag" title="${esc(f.name)}">${folderDot(f.color)}${esc(f.name)}</span>`)
-    .join('')
-  const focus = g ? esc(t('inGroup', { group: source(g) })) : t('allSources')
-  const notes = r.waiting
-    .map(
-      (s) =>
-        '<p class="warn">' +
-        esc(source(s.group)) +
-        ' · ' +
-        t('pausedAt', { status: resultText(s.state, t('unknown')), time: clock(s.at) }) +
-        '</p>'
-    )
-    .join('')
-  const outside = r.elsewhere
-    .map((s) => '<p>' + t('elsewhere') + ' · ' + esc(source(s.group)) + '</p>')
-    .join('')
-  const records = [
-    ...r.spans,
-    ...r.pauses.map((p) => ({ ...p, result: p.result === 'blocked' ? 'paused' : 'awaiting' }))
-  ].sort((a, b) => b.until - a.until)
-  const remaining = records.length - limit
-  const jumpBtn =
-    r.bot.host === 'local'
-      ? `<button type="button" class="jump-bot-btn" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">${t('openWindow')} ↗</button>`
-      : ''
-  const html = `
-    <div class="summary">${identity(r)}${status(r)}${jumpBtn}</div>
-    <div class="caps"><small>${t('groups')}</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? t('noGroups') : t('membersMissing')) + '</small>'}</div>
-    ${folderTags ? `<div class="caps"><small>${t('folders')}</small>${folderTags}</div>` : ''}
-    <div class="stats"><div><small>${t('todayTime')}</small><time>${duration(r.today)}</time></div><div><small>${t('working')}</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
-    <p class="sub">${focus} · ${t('overlap')}</p>${notes}${outside}
-    ${r.unclocked.length ? `<p class="warn">${t('activeUntimed')}</p>` : ''}
-    ${r.unknown ? `<p class="warn">${t('unknownTime')}</p>` : ''}
-    <h3>${t('history')} <small>· ${t('lastMonth')}</small></h3>
-    ${records.slice(0, limit).map(event).join('') || `<div class="empty">${t('noHistory')}</div>`}
-    ${remaining > 0 ? '<button id="more">' + t('more', { records: recordsText(remaining) }) + '</button>' : ''}`
-  updateActions($('detail'), html)
 }
 type FilterPreference = { search: string; folder: string; group: string; host: string; state: string; sort: string }
 const filterPreference = 'panel.filters'
@@ -1035,14 +979,7 @@ function renderPanel() {
       else dismiss()
     }
   }
-  if (viewingNeeds) {
-    if (drawer.open) renderNeedsDrawer()
-    return
-  }
-  if (reviewing) return
-  const current = book.bots.find((b) => b.id === selected)
-  if (current) detail(describe(book, current, group.value, now))
-  else if (drawer.open) drawer.close()
+  if (viewingNeeds && drawer.open) renderNeedsDrawer()
 }
 function makeButton(text: string, onclick: () => void) {
   const b = document.createElement('button')
@@ -1472,7 +1409,7 @@ const tip = $('tip'),
   allParts = $('allParts'),
   tipResize = $('tipResize')
 let choices: string[] = []
-let hotMember: HTMLButtonElement | undefined
+let hotMember: HTMLElement | undefined
 let hot = '',
   pinned = false
 let restoringSegment: HTMLButtonElement | undefined
@@ -1649,8 +1586,8 @@ function clearMember() {
   hotMember = undefined
   tip.classList.remove('member-card')
 }
-let cardTrigger: HTMLButtonElement | undefined
-function enterCard(trigger: HTMLButtonElement) {
+let cardTrigger: HTMLElement | undefined
+function enterCard(trigger: HTMLElement) {
   if (tip.hidden) return
   cardTrigger = trigger
   $('tipText').focus({ preventScroll: true })
@@ -2045,8 +1982,8 @@ function topoNode(node: TopoNode, style: string) {
   const task = node.kind === 'task'
   const status = root ? node.state : node.status
   const label = root ? labelText(status) : t(topoStatuses[node.status])
-  const attrs = root
-    ? `type="button" data-open-bot="${esc(node.botId)}"`
+  const action = root
+    ? ''
     : !task && node.reply
       ? `type="button" ${jumpAttrsForReply(node.reply)}`
       : jumpAttrs(node.jump)
@@ -2055,7 +1992,10 @@ function topoNode(node: TopoNode, style: string) {
   const tabLabel = tab ? t(tab === 'current' ? 'topoCurrentTab' : 'topoOpenTab') : ''
   const tabAttrs = tab ? ` data-tab="${tab}"` + (tab === 'current' ? ' aria-current="true"' : '') : ''
   const tabTag = tab ? `<span class="topo-tab">${esc(tabLabel)}</span>` : ''
-  const tag = attrs ? 'button' : 'div'
+  const tag = action ? 'button' : 'div'
+  // Keyboard focus highlights a lane. Folded roster entries have no edges or actions.
+  const attrs = action || (style ? 'tabindex="0"' : '')
+  const botKey = root ? ` data-topo-bot="${esc(node.botId)}"` : ''
   const prefix = root
     ? avatar(book.bots.find((b) => b.id === node.botId))
     : task
@@ -2082,7 +2022,7 @@ function topoNode(node: TopoNode, style: string) {
     ? t(node.jump ? 'topoItemChat' : 'topoMissingChat')
     : !root && node.jump && t('topoJumpHint')
   const title = [node.name, label, pending, tabLabel, hint].filter(Boolean).join(' · ')
-  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${taskKey}${tabAttrs}
+  return `<${tag} ${attrs} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${botKey}${taskKey}${tabAttrs}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
     <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}</span>
@@ -2139,7 +2079,8 @@ function renderTopology(rows: Row[]) {
   const labels = headers.map(
     ({ tier, x, y, w }) => `<span class="topo-tier" style="${position(x, y, w)}">${t(topoTiers[tier])}</span>`
   )
-  const focused = topoView.querySelector<HTMLElement>('button:focus, summary:focus')
+  const focusable = 'button, summary, [data-topo-bot][tabindex]'
+  const focused = topoView.querySelector<HTMLElement>(`:is(${focusable}):focus`)
   const stage = graph.lanes.length ? `<div class="topo-stage" data-direction="${direction}" style="width:${width}px;height:${height}px">
     ${labels.join('')}
     ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
@@ -2153,8 +2094,8 @@ function renderTopology(rows: Row[]) {
   topoView.innerHTML = stage + foldedBots('unknown', graph.unknown) + foldedBots('idle', graph.idle)
   if (focused) {
     // A chat and several item cards can all open the same window.
-    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster']
-    const replacement = Array.from(topoView.querySelectorAll<HTMLElement>('button, summary')).find((el) =>
+    const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster']
+    const replacement = Array.from(topoView.querySelectorAll<HTMLElement>(focusable)).find((el) =>
       keys.every((key) => el.dataset[key] === focused.dataset[key])
     )
     const next = replacement ?? topoView
@@ -2194,10 +2135,10 @@ function memberCard(r: Row, liveList: string) {
     ${liveList}
     <p class="profile-activity">${esc(notes.join(' · '))}</p>
     ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
-    <div class="profile-foot"><small class="profile-hint">${t('historyPrompt')}</small>${jumpAction}</div>`
+    ${jumpAction ? `<div class="profile-foot">${jumpAction}</div>` : ''}`
 }
-function placeMemberCard(button: HTMLButtonElement) {
-  const rect = button.getBoundingClientRect()
+function placeMemberCard(member: HTMLElement) {
+  const rect = member.getBoundingClientRect()
   const right = rect.right + 8
   const width = tip.offsetWidth
   const beside = right + width <= innerWidth - 6
@@ -2211,25 +2152,25 @@ function placeMemberCard(button: HTMLButtonElement) {
   tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
   tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
 }
-function showMemberCard(button: HTMLButtonElement, fromTick = false) {
-  const row = visibleRows.find((r) => r.bot.id === button.dataset.bot)
-  if (!row || !chart.contains(button) || drawer.open || upgrade.open) return dismiss()
-  if (fromTick && tipCloseTimer !== 0) return placeMemberCard(button)
+function showMemberCard(member: HTMLElement, fromTick = false) {
+  const row = visibleRows.find((r) => r.bot.id === member.dataset.bot)
+  if (!row || !chart.contains(member) || drawer.open || upgrade.open) return dismiss()
+  if (fromTick && tipCloseTimer !== 0) return placeMemberCard(member)
   if (!fromTick) cancelDismiss()
-  const changed = hotMember !== button
+  const changed = hotMember !== member
   if (changed) {
     dismiss()
     clearProbe()
-    hotMember = button
+    hotMember = member
     interactiveMode = 'member-card'
     tip.classList.remove('pinned', 'interactive')
     tip.classList.add('member-card')
     allParts.hidden = true
-    button.setAttribute('aria-describedby', 'tipText')
+    member.setAttribute('aria-describedby', 'tipText')
   }
   const topo = buildBotTopology(row, book, group.value, now, ui)
   const nextSig = topo ? JSON.stringify([topo, ui.locale]) : undefined
-  if (fromTick && !tip.hidden && hotMember === button) {
+  if (fromTick && !tip.hidden && hotMember === member) {
     const topoEl = tip.querySelector<HTMLElement>('.profile-live-list')
     const todayEl = tip.querySelector<HTMLElement>('.profile-today')
     const elapsedEl = tip.querySelector<HTMLElement>('.profile-elapsed')
@@ -2248,7 +2189,7 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
       if (topoEl) tickBranches(topoEl)
       if (todayEl.textContent !== nextToday) todayEl.textContent = nextToday
       if (elapsedEl.textContent !== nextElapsed) elapsedEl.textContent = nextElapsed
-      return placeMemberCard(button)
+      return placeMemberCard(member)
     }
   }
   $('tipText').setAttribute('role', 'group')
@@ -2257,7 +2198,7 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
   updateActions($('tipText'), memberCard(row, liveList))
   tip.hidden = false
   if (changed) $('tipText').scrollTop = 0
-  placeMemberCard(button)
+  placeMemberCard(member)
 }
 function showTip(button: HTMLElement) {
   cancelDismiss()
@@ -2737,7 +2678,7 @@ function draw(rows: Row[]) {
       return (
         '<div class="track" style="height:' +
         height +
-        'px"><button class="member ' +
+        'px"><div role="group" tabindex="0" class="member ' +
         r.state +
         (multi ? ' multi' : '') +
         '"' +
@@ -2752,7 +2693,7 @@ function draw(rows: Row[]) {
         name +
         '</span>' +
         (outside ? `<em>${t('outside')}</em>` : '') +
-        '</button><div class="rail">' +
+        '</div><div class="rail">' +
         grid +
         bars +
         buttons +
@@ -2808,8 +2749,10 @@ function draw(rows: Row[]) {
     clipLabels()
     updateProbe()
     if (activeKey && !chart.contains(document.activeElement)) {
-      const replacement = Array.from(chart.querySelectorAll('button')).find((b) => focusKey(b) === activeKey)
-      if (replacement?.dataset.key) restoringSegment = replacement
+      const replacement = Array.from(chart.querySelectorAll<HTMLElement>('button, .member[data-bot]')).find(
+        (el) => focusKey(el) === activeKey
+      )
+      if (replacement instanceof HTMLButtonElement && replacement.dataset.key) restoringSegment = replacement
       replacement?.focus({ preventScroll: true })
     }
   } finally {
@@ -2824,8 +2767,8 @@ function draw(rows: Row[]) {
     else if (!tipCloseTimer) showTip(btn)
   }
 }
-function memberButton(e: Event) {
-  return (e.target as Element).closest<HTMLButtonElement>('button.member')
+function memberLabel(e: Event) {
+  return (e.target as Element).closest<HTMLElement>('.member[data-bot]')
 }
 function needSegment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.ny-target')
@@ -2890,7 +2833,7 @@ function hover(e: PointerEvent) {
     if (interactiveMode !== 'needs-seg' || activeNeedSegKey !== ny.dataset.nyKey) showNeedSegmentTip(ny)
     return
   }
-  const member = memberButton(e)
+  const member = memberLabel(e)
   if (member) {
     cancelDismiss()
     if (hotMember !== member) showMemberCard(member)
@@ -3007,7 +2950,7 @@ unreadPillEl.onclick = (e) => {
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot],[data-switch-view],[data-workflow],#workflowCurrent'
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-switch-view],[data-workflow],#workflowCurrent'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
@@ -3113,22 +3056,8 @@ tip.onclick = (e) => {
   void handleInteractiveAction(e)
   if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
 }
-$('overviewBoard').onclick = openBoardAction
-topoView.onclick = openBoardAction
-function openBoardAction(e: MouseEvent) {
-  if (handleInteractiveAction(e)) return
-  const botBtn = (e.target as Element).closest<HTMLButtonElement>('[data-open-bot]')
-  if (botBtn?.dataset.openBot) {
-    if (!e.detail && !centerHit(botBtn)) return
-    dismiss()
-    viewingNeeds = false
-    reviewing = false
-    reviewedCluster = undefined
-    selected = botBtn.dataset.openBot
-    limit = 30
-    render()
-    openDrawer(t('details'))
-  }
+$('overviewBoard').onclick = topoView.onclick = (e) => {
+  handleInteractiveAction(e)
 }
 tip.addEventListener('keydown', (e) => {
   if (e.key !== 'Tab' || !cardTrigger) return
@@ -3147,7 +3076,7 @@ chart.addEventListener('focusin', (e) => {
   if (e.target === cardTrigger || e.target === restoringSegment) return
   const ny = needSegment(e)
   if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
-  const member = memberButton(e)
+  const member = memberLabel(e)
   if (!pinned && member?.matches(':focus-visible')) return showMemberCard(member)
   const b = segment(e)
   if (b) {
@@ -3188,7 +3117,7 @@ document.addEventListener('keydown', (e) => {
   }
 })
 document.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => (el.innerHTML = icon(el.dataset.i!)))
-function showMember(e: MouseEvent) {
+chart.onclick = (e) => {
   const id = (e.target as Element).closest<HTMLButtonElement>('[data-folder-toggle]')?.dataset.folderToggle
   if (id) {
     if (!collapsedFolders.delete(id)) collapsedFolders.add(id)
@@ -3211,37 +3140,23 @@ function showMember(e: MouseEvent) {
   }
   // Pointer focus can change the highlighted target between pointerdown and click.
   const previous = e.detail === 0 ? (pinned ? hot : '') : pressed
-  const btn = hit(e) ?? (e.target as Element).closest('button')
+  const btn = hit(e)
   pressed = ''
-  if (!btn) return
-  if (btn.dataset.key) {
-    if (previous === btn.dataset.key || choices.includes(previous)) dismiss()
-    else {
-      pinned = true
-      showTip(btn)
-    }
-  } else if (btn.dataset.bot) {
-    dismiss()
-    reviewing = false
-    reviewedCluster = undefined
-    viewingNeeds = false
-    selected = btn.dataset.bot
-    limit = 30
-    render()
-    openDrawer(t('details'))
+  if (!btn?.dataset.key) return
+  if (previous === btn.dataset.key || choices.includes(previous)) dismiss()
+  else {
+    pinned = true
+    showTip(btn)
   }
 }
-chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
   if (drawer.open) return
   $('drawerStatus').textContent = ''
   reviewedCluster = undefined
-  const refreshReview = reviewing || viewingNeeds
   reviewing = false
   viewingNeeds = false
-  selected = ''
-  if (refreshReview) render()
+  render()
 }
 drawer.onclick = (e) => {
   if (e.clientX < drawer.getBoundingClientRect().left && e.target === drawer) drawer.close()
@@ -3408,8 +3323,7 @@ $('detail').onclick = (e) => {
     e.target.blur()
     const first = limit
     limit += 30
-    if (reviewing) review()
-    else render()
+    review()
     const record = $('detail').querySelectorAll<HTMLElement>('.event')[first]
     record?.focus({ preventScroll: true })
     record?.scrollIntoView({ block: 'nearest' })
@@ -3830,7 +3744,7 @@ function translateFrame() {
   if (drawer.open) {
     $('drawer-title').title = $('drawer-title').textContent = reviewedCluster
       ? reviewedCluster.name + ' · ' + t('merged')
-      : t(viewingNeeds ? 'needs' : reviewing ? 'incomplete' : 'details')
+      : t(viewingNeeds ? 'needs' : 'incomplete')
     if (reviewedCluster) renderCluster(reviewedCluster)
     else if (reviewing) review()
   }
