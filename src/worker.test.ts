@@ -3578,6 +3578,73 @@ test('only local chat tabs of the selected Bot workspace enter the topology, nev
   })
 })
 
+test('current split workspace tabs override a stale legacy snapshot and follow the selected tab group', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    db.exec(`
+      ALTER TABLE profile_state_documents ADD COLUMN revision INTEGER DEFAULT 0;
+      CREATE TABLE profile_state_document_parts_meta(domain TEXT PRIMARY KEY, revision INTEGER, legacy_revision INTEGER);
+      CREATE TABLE profile_state_document_parts(
+        domain TEXT, part_key TEXT, payload TEXT, PRIMARY KEY (domain, part_key)
+      );
+    `)
+    const ws = 'folder:' + testId(1), old = 'folder:' + testId(2)
+    const bots = [{ id: 'b', workspace: ws, home: solo }, { id: 'c', workspace: old, home: testId(8) }]
+    const tab = (entityId: string, groupId: string, worktreeId = ws) => ({
+      id: 'structured-agent-session-' + entityId, entityId, groupId, worktreeId,
+      executionHostId: 'local', contentType: 'agent-session', label: entityId === solo ? 'Home' : 'Review'
+    })
+    const home = tab(solo, 'left'), current = tab(testId(7), 'left'), stale = tab(testId(8), 'other', old)
+    db.prepare("INSERT INTO profile_state_documents VALUES ('workspaceSession', ?, 5)").run(JSON.stringify({
+      activeWorkspaceKey: old, unifiedTabs: { [old]: [stale] }, activeTabId: stale.id
+    }))
+    const read = () => source.readOpenChats(bots)
+    assert.equal((await read())[0].sid, stale.entityId)
+    db.exec("INSERT INTO profile_state_document_parts_meta VALUES ('workspaceSession', 20, 5)")
+    const save = db.prepare("INSERT OR REPLACE INTO profile_state_document_parts VALUES ('workspaceSession', ?, ?)")
+    const put = (key: string[], value: unknown) => save.run(JSON.stringify(key), JSON.stringify(value))
+    put(['activeWorkspaceKey'], ws)
+    put(['activeWorktreeId'], ws)
+    put(['activeWorkspaceExecutionHostId'], null)
+    put(['activeTabId'], null)
+    put(['unifiedTabs', old], [stale])
+    put(['unifiedTabs', ws], [home, current])
+    put(['activeGroupIdByWorktree', ws], 'left')
+    const group = { id: 'left', worktreeId: ws, activeTabId: current.id, tabOrder: [home.id, current.id] }
+    put(['tabGroups', ws], [group])
+    // Unrelated payloads are never parsed, even if the same document stores them.
+    save.run(JSON.stringify(['unrelated', ws]), '{')
+    const opened = await read()
+    assert.deepEqual(opened, [
+      { bot: a.bot, sid: solo, homeChat: true },
+      { bot: a.bot, sid: current.entityId, homeChat: false, title: 'Review', current: true }
+    ])
+    const book = run()
+    book.openChats = opened
+    book.sessions = [{ ...book.sessions[0], sid: current.entityId, group: '' }]
+    const graph = buildGlobalTopology([row(book, t)], book, '', t)
+    assert.equal(graph.execs, 1)
+    const chats = graph.lanes[0].execs
+    assert.equal(chats.length, 2)
+    assert.equal(chats.find((c) => c.tab === 'current')?.status, 'working')
+    assert.deepEqual(chats.find((c) => c.status === 'idle')?.jump, { kind: 'chat', botId: a.bot, chatId: solo })
+    put(['activeTabIdByWorktree', ws], current.id)
+    put(['tabGroups', ws], [{ ...group, activeTabId: home.id }])
+    assert.equal((await read()).find((c) => c.current)?.sid, solo)
+    const secondary = tab(testId(9), 'right')
+    put(['unifiedTabs', ws], [home, current, secondary, { ...stale, worktreeId: ws, executionHostId: 'peer' }])
+    put(['tabGroups', ws], [group, { ...group, id: 'right', activeTabId: secondary.id, tabOrder: [secondary.id] }])
+    put(['activeGroupIdByWorktree', ws], 'right')
+    assert.deepEqual((await read()).filter((c) => c.current).map((c) => c.sid), [secondary.entityId])
+    put(['activeWorkspaceExecutionHostId'], 'peer')
+    assert.deepEqual(await read(), [])
+    put(['activeWorkspaceExecutionHostId'], 'local')
+    put(['unifiedTabs', ws], [])
+    assert.deepEqual(await read(), [])
+    db.exec("DELETE FROM profile_state_document_parts WHERE domain='workspaceSession'")
+    assert.deepEqual(await read(), [])
+  })
+})
+
 test('opening, switching and closing Bot tabs updates the panel without refreshing or starting a turn', async () => {
   await withProfile(async (db, _file, { source, worker }) => {
     db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')

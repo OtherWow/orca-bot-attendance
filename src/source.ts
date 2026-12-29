@@ -1199,33 +1199,91 @@ type ActiveItemRow = Pick<NeedEventRow, 'uid' | 'number' | 'botId' | 'chatId' | 
 }
 const shortTitle = (value: unknown) => cleanText(value).replace(/\s+/g, ' ').slice(0, 80)
 
+// Recent Orca profiles keep the old document after moving workspace state
+// into keyed parts. Select a single generation, even when all tabs are closed.
+// Only literal layout keys are used here. No other profile parts are loaded.
+const legacyTabs = `
+  SELECT workspace,
+         json_extract(payload,'$.unifiedTabs."'||workspace||'"') tabs,
+         json_extract(payload,'$.tabGroups."'||workspace||'"') groups,
+         json_extract(payload,'$.activeGroupIdByWorktree."'||workspace||'"') groupId,
+         coalesce(json_extract(payload,'$.activeTabIdByWorktree."'||workspace||'"'),
+                  payload->>'$.activeTabId') activeId
+  FROM (
+    SELECT payload, coalesce(nullif(payload->>'$.activeWorkspaceKey',''),payload->>'$.activeWorktreeId') workspace
+    FROM profile_state_documents WHERE domain='workspaceSession' AND NOT (SELECT useParts FROM storage)
+      AND coalesce(payload->>'$.activeWorkspaceExecutionHostId','local')='local'
+  )`
+
+const splitTabs = `
+  SELECT a.workspace, t.payload tabs, g.payload groups, f.payload->>'$' groupId,
+         coalesce(s.payload->>'$',a.activeId) activeId
+  FROM (
+    SELECT coalesce(nullif(max(CASE WHEN part_key='["activeWorkspaceKey"]' THEN payload->>'$' END),''),
+                    max(CASE WHEN part_key='["activeWorktreeId"]' THEN payload->>'$' END)) workspace,
+           max(CASE WHEN part_key='["activeWorkspaceExecutionHostId"]' THEN payload->>'$' END) host,
+           max(CASE WHEN part_key='["activeTabId"]' THEN payload->>'$' END) activeId
+    FROM parts WHERE part_key IN (
+      '["activeWorkspaceKey"]','["activeWorktreeId"]','["activeWorkspaceExecutionHostId"]','["activeTabId"]'
+    )
+  ) a
+  JOIN parts t ON t.part_key=json_array('unifiedTabs',a.workspace)
+  LEFT JOIN parts g ON g.part_key=json_array('tabGroups',a.workspace)
+  LEFT JOIN parts f ON f.part_key=json_array('activeGroupIdByWorktree',a.workspace)
+  LEFT JOIN parts s ON s.part_key=json_array('activeTabIdByWorktree',a.workspace)
+  WHERE coalesce(a.host,'local')='local'`
+
+async function workspaceTabSource(db: string) {
+  const schema = await sql<{ name: string }>(
+    db,
+    `SELECT name FROM sqlite_master WHERE type='table'
+     AND name IN ('profile_state_document_parts','profile_state_document_parts_meta')`
+  )
+  if (!schema.some((s) => s.name === 'profile_state_document_parts'))
+    return `storage(useParts) AS (SELECT 0), layout AS (${legacyTabs})`
+  const current = schema.some((s) => s.name === 'profile_state_document_parts_meta')
+    ? `SELECT 1 FROM profile_state_document_parts_meta m
+       LEFT JOIN profile_state_documents d USING(domain)
+       WHERE m.domain='workspaceSession' AND (d.revision IS NULL OR m.revision>=d.revision)`
+    : `SELECT 1 FROM profile_state_document_parts WHERE domain='workspaceSession'`
+  return `storage(useParts) AS (SELECT EXISTS(${current})),
+    parts AS NOT MATERIALIZED (
+      SELECT part_key,payload FROM profile_state_document_parts
+      WHERE domain='workspaceSession' AND (SELECT useParts FROM storage)
+    ),
+    layout AS (${splitTabs} UNION ALL ${legacyTabs})`
+}
+
 // Orca retains tabs for background workspaces as well. Project only the tab
 // identities and display labels visible in the active local Bot workspace.
 export async function readOpenChats(
   bots: readonly Pick<Roster, 'id' | 'workspace' | 'home'>[]
 ): Promise<OpenChat[]> {
   if (!bots.length) return []
+  const db = await profileStatePath()
   const rows = await sql<{
     workspace: string
     sid: string
     title: string | null
     current: number | null
   }>(
-    await profileStatePath(),
+    db,
     `
-    WITH active AS (
-      SELECT payload, coalesce(nullif(payload->>'$.activeWorkspaceKey',''),payload->>'$.activeWorktreeId') workspace
-      FROM profile_state_documents WHERE domain='workspaceSession'
-        AND coalesce(payload->>'$.activeWorkspaceExecutionHostId','local')='local'
+    WITH ${await workspaceTabSource(db)},
+    active AS (
+      SELECT l.workspace,l.tabs,coalesce((
+        SELECT g.value->>'$.activeTabId' FROM json_each(l.groups) g
+        WHERE (g.value->>'$.id'=l.groupId OR (l.groupId IS NULL AND json_array_length(l.groups)=1))
+          AND coalesce(g.value->>'$.worktreeId',l.workspace)=l.workspace
+        LIMIT 1
+      ),l.activeId) activeId
+      FROM layout l WHERE l.workspace IN (SELECT value FROM json_each(?))
     )
     SELECT a.workspace, t.value->>'$.entityId' sid,
            substr(coalesce(nullif(t.value->>'$.customLabel',''),t.value->>'$.label'),1,80) title,
-           (t.value->>'$.id')=coalesce(json_extract(a.payload,'$.activeTabIdByWorktree."'||a.workspace||'"'),
-                                      a.payload->>'$.activeTabId') current
-    FROM active a JOIN json_each(a.payload,'$.unifiedTabs') w ON w.key=a.workspace
-         JOIN json_each(w.value) t
-    WHERE a.workspace IN (SELECT value FROM json_each(?))
-      AND w.type='array' AND t.type='object' AND t.value->>'$.contentType'='agent-session'
+           (t.value->>'$.id')=a.activeId current
+    FROM active a JOIN json_each(a.tabs) t
+    WHERE json_type(a.tabs)='array' AND t.type='object' AND t.value->>'$.contentType'='agent-session'
       AND coalesce(t.value->>'$.executionHostId','local')='local'
       AND coalesce(t.value->>'$.worktreeId',a.workspace)=a.workspace
     ORDER BY t.key`,
