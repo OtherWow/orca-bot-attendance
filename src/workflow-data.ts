@@ -13,6 +13,7 @@ import {
   type Edge,
   type Evidence,
   type Graph,
+  type ItemActivity,
   type ItemTurn,
   type Mail,
   type NodeData,
@@ -83,7 +84,7 @@ type TurnRow = {
 type Journal = {
   periods: Period[]
   history: ItemTurn[]
-  bindings: TurnBinding[]
+  bindings: (TurnBinding & { turn: ItemTurn; others: string[] })[]
   foreignTurns: Set<string>
   received: Map<string, string>
   sent: Map<string, string>
@@ -139,8 +140,7 @@ export function indexTurns(
   requests: Pick<RequestRow, 'id' | 'sender' | 'root' | 'item'>[] = []
 ): Journal {
   const periods: Period[] = [],
-    history: ItemTurn[] = [],
-    bindings: TurnBinding[] = [],
+    bindings: Journal['bindings'] = [],
     received = new Map<string, string>(),
     sent = new Map<string, string>(),
     commands = new Map<string, Evidence[]>()
@@ -173,23 +173,23 @@ export function indexTurns(
     // attributable to each, but its mail and commands are not.
     if (selected && known.get(selected)?.sid === turn.sid && ids.includes(selected)) {
       const inbox = JSON.parse(turn.value || '[]')
+      const summary = itemTurn(
+        turn,
+        notes.filter((n) => n.uid === selected),
+        ids.length > 1
+      )
       bindings.push({
+        turn: summary,
         sid: turn.sid,
         epoch: turn.epoch ?? '',
         tid: turn.turn,
         input: turn.input || '',
+        others: ids.filter((uid) => uid !== selected),
         received: inbox.length === 1 && !inbox[0]?.ownerSourced ? inbox[0]?.messageId : undefined,
-        at: turn.at || 0,
-        end: turn.end || 0,
-        shared: ids.length > 1
+        at: summary.start,
+        end: summary.end,
+        shared: summary.shared
       })
-      history.push(
-        itemTurn(
-          turn,
-          notes.filter((n) => n.uid === selected),
-          ids.length > 1
-        )
-      )
     }
     const id = ids.length === 1 ? ids[0] : undefined
     if (!id || known.get(id)?.sid !== turn.sid) continue
@@ -212,8 +212,8 @@ export function indexTurns(
       }
     }
   }
-  history.sort((a, b) => a.start - b.start || a.end - b.end)
   bindings.sort((a, b) => a.at - b.at || a.end - b.end)
+  const history = bindings.map((b) => b.turn)
   return { periods, history, bindings, foreignTurns, received, sent, commands }
 }
 type MailRow = Mail & { item: string; sender: string; receiver: string }
@@ -257,6 +257,84 @@ type RequestRow = {
   endedAt: number
 }
 const hash20 = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 20)
+
+// A handoff between chats of the same Bot changes items.chat_id. Only the
+// original, explicitly recorded creation session can supply older history.
+type EarlierSession = { sid: string; missing: number; journal: Journal }
+function itemActivity(
+  graph: Graph,
+  item: Candidate,
+  items: Candidate[],
+  directory: Map<string, Bot>,
+  requests: RequestRow[],
+  current: Journal,
+  previous?: EarlierSession
+) {
+  const activity: ItemActivity = { related: [], calls: [] }
+  const rounds = previous
+    ? current.bindings.concat(previous.journal.bindings).sort((a, b) => a.at - b.at || a.end - b.end)
+    : current.bindings
+  if (previous) {
+    const { sid, missing } = previous
+    activity.previous = { sid, missing, count: previous.journal.history.length }
+    // Execution references were resolved against the current session alone.
+    const numbers = new Map(rounds.map(({ turn }, i) => [turn, i + 1]))
+    for (const entry of graph.trace?.entries || [])
+      if (entry.round) entry.round = numbers.get(current.history[entry.round - 1])
+    graph.turns = rounds.map((b) => (b.sid === sid ? { ...b.turn, sid } : b.turn))
+  }
+
+  const shared = new Map<string, number[]>()
+  const inputs = new Map<string, number>()
+  const receipts = new Map<string, number>()
+  const bind = (map: Map<string, number>, key: string, round: number) =>
+    map.set(key, map.has(key) && map.get(key) !== round ? 0 : round)
+  for (const [i, b] of rounds.entries()) {
+    for (const id of b.others) append(shared, id, i + 1)
+    // Invalidate a key reused across epochs, even if one turn is exclusive.
+    if (b.input) bind(inputs, b.sid + ':' + b.input, b.shared ? i + 1 : 0)
+    if (b.received) bind(receipts, b.received, b.shared ? i + 1 : 0)
+  }
+  const chains = new Map<string, string>()
+  for (const c of items) {
+    if (c.rootKey && c.role === 'chat') chains.set(c.rootKey, c.id)
+    const common = shared.get(c.id)
+    if (common && c.role === 'item' && c.bot === item.bot)
+      activity.related.push({ id: c.id, number: c.number, title: c.title, rounds: common })
+  }
+  activity.related.sort((a, b) => b.rounds.length - a.rounds.length || a.number - b.number)
+  // A shared turn is not evidence that the request belonged to this item.
+  // Offer only a link to its independent chat workflow. No captions, raw
+  // message IDs, prompts, results or scopes pass from that chat to this item.
+  const owner = item.bot.replace(/^local\//, '')
+  for (const r of requests) {
+    const workflow = chains.get(r.root)
+    if (!workflow || r.item || r.sender === r.receiver || !/^msg_[\w-]{1,100}$/.test(r.id)) continue
+    const incoming = r.receiver === owner
+    if (!incoming && (r.sender !== owner || r.parentRequest || (r.depth || 0) > 1)) continue
+    const round = incoming ? receipts.get(r.id) : inputs.get(sessionId(r.root))
+    const peer = directory.get(incoming ? r.sender : r.receiver)
+    const sid = incoming ? r.dstSid : r.srcSid
+    if (!round || !peer || (sid && sid !== rounds[round - 1].sid)) continue
+    activity.calls.push({
+      workflow,
+      ref: hash20(r.id),
+      peer: peer.id,
+      name: peer.name,
+      incoming,
+      kind: r.purpose,
+      at: r.at,
+      round
+    })
+  }
+  if (
+    previous ||
+    activity.related.length ||
+    activity.calls.length ||
+    current.history.some((t) => t.events.includes('made'))
+  )
+    graph.activity = activity
+}
 const rework = (text: string) => /返修|退修|返工|重做|修訂|rework|revision|reject/i.test(text)
 const firstRequest = (rows: RequestRow[]) =>
   rows.find((r) => !r.parentRequest && (r.depth ?? 0) <= 1) || rows[0]
@@ -668,6 +746,35 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     })
     return indexTurns(rows, items, selected, requests)
   }
+  async function creationSession(
+    item: Candidate,
+    workspace: string,
+    gaps: string[]
+  ): Promise<EarlierSession | undefined> {
+    if (!workspace || !item.sid) return
+    const rows = await querySqlite<{ sid: string; missing: number }>(
+      agent,
+      `SELECT n.session_id sid,
+        count(DISTINCT CASE WHEN t.item_id IS NULL THEN n.epoch||'/'||n.turn_item_id END) missing
+      FROM agent_session_records a JOIN journal_items n ON n.session_id=a.session_id
+        JOIN json_each(n.payload_json,'$.body.entries') note
+        LEFT JOIN journal_items t ON t.session_id=n.session_id AND t.epoch=n.epoch AND t.item_id=n.turn_item_id
+      WHERE a.record_json->>'$.location.workspaceId'=?
+        AND coalesce(a.record_json->>'$.location.executionHostId',a.record_json->>'$.hostId','local')='local'
+        AND n.kind='bot-item-note' AND n.hidden=0 AND n.turn_item_id<>''
+        AND note.value->>'$.uid'=? AND (t.item_id IS NULL OR (t.kind='turn' AND t.hidden=0))
+      GROUP BY n.session_id HAVING max(note.value->>'$.event'='made')=1`,
+      [workspace, item.uid]
+    ).catch(() => {
+      gaps.push('journal_items')
+      return []
+    })
+    if (rows.length !== 1 || !rows[0].sid || rows[0].sid === item.sid) return
+    const { sid, missing } = rows[0]
+    // Keep the historical session out of message, tool and draft resolution.
+    const history = await journal([sid], [{ ...item, sid }], false, gaps, item.uid)
+    return { sid, missing, journal: history }
+  }
   // Keep just one short-lived catalog and journal across adjacent label batches.
   // New turns invalidate their journal without forcing another directory scan.
   let recent:
@@ -838,6 +945,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     for (const r of rows) {
       const hop: Edge = {
         id: r.id,
+        ref: hash20(r.id),
         from: botNode(r.sender),
         to: botNode(r.receiver),
         kind: rework(r.subject + ' ' + r.req) ? 'rework' : r.purpose,
@@ -968,6 +1076,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       return `coalesce(${session}${coordinator}${field},'')`
     }
     const directory = new Map(bots.filter((b) => b.host === 'local').map((b) => [b.id, b]))
+    const ownerId = current.bot.replace(/^local\//, '')
     const [mail, events, files] = await Promise.all([
       querySqlite<MailRow>(
         orch,
@@ -1000,7 +1109,10 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       querySqlite<EventRow>(
         bot,
         `SELECT item_uid id,id event,kind,coalesce(data->>'$.text',data->>'$.note') text
-       FROM item_events WHERE kind IN ('commented','status') AND text IS NOT NULL ORDER BY id`
+       FROM item_events WHERE (kind IN ('commented','status') AND text IS NOT NULL)
+         OR (kind='reassigned' AND item_uid=? AND data->>'$.from.botId'=? AND data->>'$.to.botId'=?)
+       ORDER BY id`,
+        [selected, ownerId, ownerId]
       ).catch(() => {
         gaps.push('item_events')
         return []
@@ -1011,6 +1123,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     const eventsById = new Map<string, EventRow[]>(),
       mentions = new Map<string, string[]>()
     for (const event of events) {
+      if (event.kind === 'reassigned') continue
       if (!eventsById.has(event.id)) eventsById.set(event.id, [])
       eventsById.get(event.id)!.push(event)
       for (const id of event.text?.match(/\bmsg_[\w-]+/g) || []) {
@@ -1256,11 +1369,18 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       ancestors.add(next)
       line = next
     }
-    return withTrace(
+    const result = await withTrace(
       { selected, nodes, edges, messages, line, gaps, receiptDir, turns: main.history },
       workerRoots.get(selected) || current,
       main
     )
+    if (current.role === 'item') {
+      const previous = events.some((e) => e.kind === 'reassigned')
+        ? await creationSession(current, directory.get(ownerId)?.workspace || '', gaps)
+        : undefined
+      itemActivity(result, current, items, directory, requests, main, previous)
+    }
+    return result
   }
   return { focus, match, graph, message, list }
 }

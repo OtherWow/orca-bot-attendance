@@ -12,6 +12,7 @@ import {
   previousRound,
   newerWorkflowTarget,
   type Graph,
+  type SharedCall,
   type TraceEntry,
   type TraceStep,
   type ItemTurn,
@@ -97,6 +98,8 @@ const basis: Record<Match['basis'], Key> = {
   turn: 'wfTurn'
 }
 const edgeLabels = {
+  created: 'wfTurnCreated',
+  shared: 'wfAlongside',
   handoff: 'wfHandoff',
   question: 'wfQuestion',
   reply: 'wfReply',
@@ -417,8 +420,57 @@ function renderPicker() {
         .join('')
     : emptyPicker()
 }
-async function load(id: string) {
+// Additional context belongs only to the display. Never put these nodes in
+// the worker's message, evidence or draft scopes, or change a real call tree.
+function showItemContext(g: Graph) {
+  const activity = g.activity
+  if (!activity || g.nodes.length !== 1 || g.edges.length) return
+  const item = g.nodes[0]
+  if (item.role !== 'item') return
+  const add = (context: NonNullable<NodeData['context']>, owner: string, bot = '', sid = '') => {
+    const creator = context === 'creator'
+    const id = '@' + context + '-' + g.nodes.length
+    g.nodes.push({
+      id,
+      kind: 'chat',
+      role: creator ? 'chat' : 'peer',
+      context,
+      owner,
+      bot,
+      sid,
+      uid: '',
+      number: 0,
+      version: 0,
+      title: owner,
+      status: 'unknown',
+      start: creator ? item.start : 0,
+      end: 0,
+      evidence: [],
+      request: '',
+      input: '',
+      output: '',
+      source: ''
+    })
+    g.edges.push({
+      id: 'link-' + id,
+      from: creator ? id : item.id,
+      to: creator ? item.id : id,
+      kind: creator ? 'created' : 'shared'
+    })
+    if (creator) g.origin = id
+  }
+  const creator =
+    activity.previous?.sid || (g.turns?.some((turn) => turn.events.includes('made')) && item.sid)
+  if (creator) add('creator', item.owner, item.bot, creator)
+  const peers = new Map(activity.calls.map((c) => [c.peer, c.name]))
+  for (const [peer, name] of peers) add('partner', name, 'local/' + peer)
+  if (activity.related.length) add('related', '')
+}
+type ReturnItem = { id: string; number: number; peer?: string; related?: boolean }
+let returnItem: ReturnItem | undefined
+async function load(id: string, parent?: ReturnItem, ref?: string) {
   const ticket = ++generation
+  const restore = returnItem?.id === id ? returnItem : undefined
   const previousTop = catalogList.scrollTop
   reset()
   $('picker').textContent = t('wfLoading')
@@ -430,17 +482,31 @@ async function load(id: string) {
     const g: Graph = await new Response(stream).json()
     if (ticket !== generation) return
     g.origin ??= workflowOrigin(g, [g.line])
+    showItemContext(g)
+    returnItem = parent
     graph = g
     if (layoutId !== id) {
       manualOffsets.clear()
       expanded.clear()
       layoutId = id
     }
-    current = id
+    const linked = ref && g.edges.find((e) => e.ref === ref)
+    const previous =
+      restore &&
+      g.nodes.find(
+        (n) =>
+          (restore.related && n.context === 'related') || (n.context === 'partner' && n.bot === restore.peer)
+      )
+    current = linked ? linked.to : previous?.id || id
     selectedTurn = -1
     turnPage = Math.max(0, (g.turns?.length || 0) - turnPageSize)
     botExpansion.set(node(g.selected).bot, true)
-    selectedEdge = ''
+    selectedEdge = linked ? linked.id : ''
+    if (ref && !linked) notify('wfCallMoved')
+    if (linked) {
+      inspectorOpen = true
+      if (catalogOpen && innerWidth < 1100) setCatalogOpen(false)
+    }
     tab = 'detail'
     filter = { ...emptyFilters }
     $('picker').hidden = true
@@ -452,7 +518,13 @@ async function load(id: string) {
     inspect()
     fit(true)
   } catch {
-    if (ticket === generation) $('picker').innerHTML = t('wfError') + btn('choose', t('wfChoose'))
+    if (ticket !== generation) return
+    returnItem = parent
+    $('picker').hidden = false
+    $('picker').innerHTML =
+      t('wfError') +
+      (parent ? btn('returnItem', ui.t('wfBackToItem', { number: parent.number })) : '') +
+      btn('choose', t('wfChoose'))
   }
 }
 async function readTarget() {
@@ -552,7 +624,7 @@ function toolbar() {
       'run',
       'wfNode',
       options(
-        nodes.map((n) => [n.id, owner(n) + ' · ' + n.title]),
+        nodes.map((n) => [n.id, n.context ? contextName(n) : owner(n) + ' · ' + n.title]),
         filter.run
       )
     ) +
@@ -878,6 +950,8 @@ function route() {
 }
 
 const tones = {
+  created: 'blue',
+  shared: 'violet',
   handoff: 'blue',
   reply: 'amber',
   dispatch: 'green',
@@ -885,6 +959,8 @@ const tones = {
   rework: 'violet'
 } as const
 const portLabels = {
+  created: ['wfCreator', 'wfTurnCreated'],
+  shared: ['wfAlongside', 'wfAlongside'],
   question: ['wfGetQuestion', 'wfAskQuestion'],
   reply: ['wfGetReply', 'wfSendReply'],
   handoff: ['wfGetHandoff', 'wfSendHandoff'],
@@ -910,8 +986,13 @@ function edgePill(group: Edge[], e: Edge) {
     t(edgeLabels[e.kind]) +
     (paired ? ' ↔ ' + t('wfReply') : '') +
     (group.length > 1 ? ' · ' + (group.indexOf(e) + 1) + '/' + group.length : '')
-  const hint = ui.t('wfOpenRound', { route: roundRoute(e) })
-  return `<div class="edge ${active ? 'is-selected' : ''}">
+  const hint =
+    e.kind === 'shared'
+      ? contextName(node(e.to))
+      : e.kind === 'created'
+        ? t('wfCreator')
+        : ui.t('wfOpenRound', { route: roundRoute(e) })
+  return `<div class="edge ${e.kind === 'shared' ? 'shared' : ''} ${active ? 'is-selected' : ''}">
     ${btn(
       'edge:' + e.id,
       label,
@@ -951,13 +1032,59 @@ function nodePreview(n: NodeData) {
   </div>`
 }
 
+function contextName(n: NodeData) {
+  return n.context === 'related' ? t('wfAlsoUpdated') : n.context === 'creator' ? t('wfCreator') : owner(n)
+}
+const callsFor = (n: NodeData) => graph!.activity!.calls.filter((c) => 'local/' + c.peer === n.bot)
+function callRoute(c: SharedCall) {
+  const name = owner(node(graph!.selected))
+  return c.incoming ? c.name + ' → ' + name : name + ' → ' + c.name
+}
+function contextCard(n: NodeData, inputs: string[], outputs: string[]) {
+  const g = graph!,
+    { related, previous } = g.activity!
+  const active = current === n.id
+  const creator = n.context === 'creator'
+  const calls = callsFor(n)
+  const name = creator ? owner(n) : contextName(n)
+  const tag = creator
+    ? t('wfCreator')
+    : n.context === 'related'
+      ? ui.t('wfItemsTotal', { count: related.length })
+      : ui.t('wfTimes', { count: calls.length })
+  const line = (value: string) => '<span class="cut" title="' + esc(value) + '">' + esc(value) + '</span>'
+  let content = ''
+  if (creator) {
+    content =
+      line(ui.t('wfCreatedItem', { number: node(g.selected).number })) +
+      '<small>' +
+      stamp(n.start) +
+      ' · ' +
+      ui.t('wfAlongsideCount', { count: previous?.count ?? g.turns!.length }) +
+      '</small>'
+  } else if (n.context === 'related') {
+    content = line(related.map((item) => '#' + item.number).join('  '))
+  } else {
+    const routes = [...new Set(calls.map((c) => callRoute(c) + ' · ' + t(edgeLabels[c.kind])))]
+    content = routes.map(line).join('')
+  }
+  return `<div tabindex="0" role="button" aria-pressed="${active}" data-action="node:${esc(n.id)}"
+    class="node context ${creator ? 'chat origin' : 'peer'} ${active ? 'selected' : ''}">
+    <div class="node-head"><strong class="cut" title="${esc(name)}">${esc(name)}</strong>
+      <span class="tag">${esc(tag)}</span></div>
+    <div class="context-body">${inputs.join('')}${content}${outputs.join('')}</div></div>`
+}
 function card(n: NodeData, inputs: string[], outputs: string[]) {
+  if (n.context) return contextCard(n, inputs, outputs)
   const preview = nodePreview(n)
   const open = Boolean(preview) && expanded.has(n.id)
   const name = owner(n)
   const count = (side: 'from' | 'to') =>
-    historyMode ? 0 : graph!.edges.filter((e) => e[side] === n.id).length
-  const start = !historyMode && graph?.origin === n.id && n.sid && graph.nodes.length > 1
+    historyMode
+      ? 0
+      : graph!.edges.filter((e) => e[side] === n.id && e.kind !== 'shared' && e.kind !== 'created').length
+  const start =
+    !historyMode && graph?.origin === n.id && n.sid && graph.edges.some((e) => e.kind !== 'shared')
   const tag =
     role(n) === 'item'
       ? (start ? t('wfRoleChat') + ' · ' : '') + '#' + n.number
@@ -972,7 +1099,12 @@ function card(n: NodeData, inputs: string[], outputs: string[]) {
           : ''
   const received = count('to'),
     sent = count('from')
-  const counts = received || sent ? ui.t('wfCounts', { received, sent }) : ''
+  const counts =
+    received || sent
+      ? ui.t('wfCounts', { received, sent })
+      : !historyMode && n.id === graph!.selected && graph!.activity && graph!.turns?.length
+        ? ui.t('wfAlongsideCount', { count: graph!.turns.length })
+        : ''
   const active = n.id === current && selectedTurn < 0
   return `<div tabindex="0" role="button" aria-pressed="${active}" data-action="node:${esc(n.id)}"
     class="node ${role(n)} ${start ? 'origin' : ''} ${active ? 'selected' : ''}">
@@ -1053,7 +1185,11 @@ function resizeTurns() {
 function renderLegend() {
   const g = graph!
   const total = g.turns?.length || 0
-  const back = historyMode ? btn('backToCanvas', '‹ ' + t('wfBackToCanvas')) : ''
+  const back = historyMode
+    ? btn('backToCanvas', '‹ ' + t('wfBackToCanvas'))
+    : returnItem
+      ? btn('returnItem', '‹ ' + ui.t('wfBackToItem', { number: returnItem.number }))
+      : ''
   const end = pageEnd(total)
   const paging =
     historyMode && total > turnPageSize
@@ -1063,7 +1199,12 @@ function renderLegend() {
         ${btn('later', '›', `aria-label="${t('wfLaterTurns')}" title="${t('wfLaterTurns')}" ${disabled(end === total)}`)}
       </div>`
       : ''
-  $('legend').innerHTML = back + paging + '<small>' + t(historyMode ? 'wfTurnHint' : 'wfMove') + '</small>'
+  const hint = historyMode
+    ? 'wfTurnHint'
+    : g.edges.some((e) => e.kind === 'shared')
+      ? 'wfSharedHintGraph'
+      : 'wfMove'
+  $('legend').innerHTML = back + paging + '<small>' + t(hint) + '</small>'
 }
 
 type TurnLink = { key: string; path: SVGPathElement; hit: SVGPathElement; end: Point }
@@ -1174,7 +1315,10 @@ function inspectTurn(turns: ItemTurn[], close: string) {
       ['wfTurnEnded', entry.status && states[entry.status] ? t(states[entry.status]) : '']
     ])}
     ${entry.shared ? '<p class="turn-shared">' + t('wfSharedTurn') + '</p>' : ''}
-    <div class="row">${btn('node:' + root.id, t('wfViewItem'))}${jumpBtn(root)}</div>
+    ${entry.sid ? pill(t('wfCreator'), 'blue') : ''}
+    <div class="row">${btn('node:' + root.id, t('wfViewItem'))}${entry.sid ? btn('turnChat', t('wfJump') + ' ↗') : jumpBtn(root)}</div>
+    ${entry.shared ? otherItemsInRound(selectedTurn + 1) : ''}
+    ${sharedCalls(graph!.activity?.calls.filter((c) => c.round === selectedTurn + 1) || [])}
     <h3>${turnCount()}</h3>
     <div class="round-list turn-list">${turns
       .map(
@@ -1249,7 +1393,7 @@ function draw() {
       const sockets = input ? ports.get(edge.to)!.inputs : ports.get(edge.from)!.outputs
       const existing = sockets.get(kind)
       if (existing) return existing.id
-      const label = t(portLabels[kind][input ? 0 : 1])
+      const label = node(input ? edge.to : edge.from).context ? '' : t(portLabels[kind][input ? 0 : 1])
       const html = `<span class="port">${label}<i class="socket ${tone}" data-${input ? 'in' : 'out'}="${index}"></i></span>`
       sockets.set(kind, { id: index, html })
       return index
@@ -1263,7 +1407,7 @@ function draw() {
     groups
       .map(
         ({ edge, inputId, outputId }) =>
-          `<path class="cable ${edge.id === selectedEdge ? 'selected' : ''}" data-output="${outputId}" data-input="${inputId}"/><path class="cable-hit"/>`
+          `<path class="cable ${edge.kind === 'shared' ? 'shared' : ''} ${edge.id === selectedEdge ? 'selected' : ''}" data-output="${outputId}" data-input="${inputId}"/><path class="cable-hit"/>`
       )
       .join('') +
     '</svg>' +
@@ -1308,12 +1452,13 @@ function draw() {
   })
   const columnGap = Math.max(142, ...cables.map((c) => c.labelWidth + 40))
   for (const [d, list] of layers) {
-    let y = -list.reduce((h, n) => h + boxes.get(n.id)!.height + 48, -48) / 2
+    const gap = list.every((n) => n.context) ? 20 : 48
+    let y = -list.reduce((h, n) => h + boxes.get(n.id)!.height + gap, -gap) / 2
     for (const n of list) {
       const box = boxes.get(n.id)!,
         offset = manualOffsets.get(n.id)
       place(n.id, { ...box, x: d * (box.width + columnGap) + (offset?.dx || 0), y: y + (offset?.dy || 0) })
-      y += box.height + 48
+      y += box.height + gap
     }
   }
   route()
@@ -1447,6 +1592,104 @@ function roundDetails(e: Edge) {
       )
       .join('')}</div>`
 }
+function otherItemsInRound(round: number) {
+  const items = graph!.activity?.related.flatMap((item, i) =>
+    item.rounds.includes(round)
+      ? [btn('relatedItem:' + i, '#' + item.number, 'title="' + esc(item.title) + '"')]
+      : []
+  )
+  return items?.length
+    ? '<div class="row activity-items"><small>' + t('wfAlsoUpdated') + '</small>' + items.join('') + '</div>'
+    : ''
+}
+function sharedCalls(calls: SharedCall[]) {
+  if (!calls.length) return ''
+  return (
+    '<p class="dim">' +
+    t('wfSharedNote') +
+    ' ' +
+    t('wfSharedOpen') +
+    '</p>' +
+    calls
+      .map((c) => {
+        const others = graph!
+          .activity!.related.filter((r) => r.rounds.includes(c.round))
+          .map((r) => '#' + r.number)
+        return `<button class="message activity-link" data-action="sharedCall:${graph!.activity!.calls.indexOf(c)}">
+      <span class="row">${pill(t(edgeLabels[c.kind]), tones[c.kind])}<time>${stamp(c.at)}</time>
+      <small>${roundNumber(c.round)}</small></span>
+      <span>${esc(callRoute(c))} ›</span>
+      ${others.length ? '<small>' + t('wfAlsoUpdated') + ' · ' + esc(others.join(' ')) + '</small>' : ''}</button>`
+      })
+      .join('')
+  )
+}
+function relatedItems() {
+  return (
+    '<p class="dim">' +
+    t('wfRelatedNote') +
+    '</p>' +
+    graph!
+      .activity!.related.map(
+        (item, i) => `<button class="message activity-link" data-action="relatedItem:${i}">
+      <span class="row">${pill('#' + item.number, 'blue')}<small>${ui.t('wfAlongsideCount', { count: item.rounds.length })}</small></span>
+      <span class="cut">${esc(item.title)}</span></button>`
+      )
+      .join('')
+  )
+}
+function activityDetails() {
+  const g = graph!,
+    a = g.activity
+  const noCalls = !g.edges.some((e) => e.kind !== 'shared' && e.kind !== 'created')
+  const note = noCalls ? '<p class="dim">' + t('wfNoCollaboration') + '</p>' : ''
+  const session = a?.previous
+  const history = session
+    ? '<div class="row">' +
+      pill(ui.t('wfEarlierActivity', { count: session.count }), 'indigo') +
+      pill(ui.t('wfCurrentActivity', { count: g.turns!.length - session.count }), 'blue') +
+      '</div>' +
+      (session.missing
+        ? '<p class="dim">' + ui.t('wfPartialHistory', { count: session.missing }) + '</p>'
+        : '')
+    : ''
+  const links = a
+    ? (a.calls.length
+        ? `<details><summary>${t('wfSharedCalls')} · ${a.calls.length}</summary>${sharedCalls(a.calls)}</details>`
+        : '') +
+      (a.related.length
+        ? `<details><summary>${t('wfAlsoUpdated')} · ${a.related.length}</summary>${relatedItems()}</details>`
+        : '')
+    : ''
+  return note || history || links ? '<div class="activity-details">' + history + note + links + '</div>' : ''
+}
+function inspectContext(n: NodeData, close: string) {
+  const g = graph!,
+    item = node(g.selected)
+  const title = n.context === 'partner' ? t('wfSharedCalls') : contextName(n)
+  $('tabs').innerHTML = '<strong>' + title + '</strong>' + close
+  inspector.innerHTML =
+    n.context === 'creator'
+      ? '<h2>' +
+        esc(owner(n)) +
+        '</h2>' +
+        dl(
+          [
+            ['wfCreatedAt', stamp(n.start)],
+            ['wfChatId', n.sid]
+          ],
+          true
+        ) +
+        '<div class="row">' +
+        jumpBtn(n) +
+        btn('node:' + item.id, t('wfViewItem') + ' #' + item.number) +
+        '</div>' +
+        activityDetails()
+      : n.context === 'related'
+        ? relatedItems()
+        : '<h2>' + esc(owner(n)) + '</h2>' + sharedCalls(callsFor(n))
+  inspector.scrollTop = 0
+}
 function details(n: NodeData) {
   const all = related(n.id),
     received = all.filter((m) => m.to === n.id),
@@ -1484,6 +1727,7 @@ function details(n: NodeData) {
       : '') +
     (n.uid && graph!.selected !== n.id ? btn('open:' + n.id, t('wfView')) : '') +
     '</div></div>' +
+    (n.id === graph!.selected && role(n) === 'item' ? activityDetails() : '') +
     (request && request.trim() !== n.title.trim() ? section('wfRequest', p(request)) : '') +
     (upstream && downstream ? btn('delta:' + downstream.id, t('wfDelta'), 'class="compare"') : '') +
     (n.input && !['[]', '{}'].includes(n.input.trim()) ? section('wfInput', p(n.input)) : '') +
@@ -1552,6 +1796,7 @@ function inspect() {
   const selected = edge()
   const close = btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
   if (selectedTurn >= 0 && historyMode) return inspectTurn(graph.turns!, close)
+  if (n.context) return inspectContext(n, close)
   if (selected && tab === 'detail') {
     $('tabs').innerHTML = '<strong>' + t('wfConversation') + '</strong>' + close
     inspector.innerHTML = roundDetails(selected)
@@ -2084,7 +2329,22 @@ async function action(value: string) {
     draw()
     return fit()
   }
-  if (name === 'reload') return load(graph!.selected)
+  if (name === 'reload') return load(graph!.selected, returnItem)
+  if (name === 'returnItem' && returnItem) return load(returnItem.id)
+  if (name === 'sharedCall' || name === 'relatedItem') {
+    const g = graph!
+    const parent = {
+      id: g.selected,
+      number: node(g.selected).number,
+      related: node().context === 'related',
+      peer: node().context === 'partner' ? node().bot : undefined
+    }
+    if (name === 'sharedCall') {
+      const call = g.activity!.calls[Number(id)]
+      return load(call.workflow, parent, call.ref)
+    }
+    return load(g.activity!.related[Number(id)].id, parent)
+  }
   if (name === 'open') return load(id)
   if (name === 'browser' && orca.shell?.openExternal) {
     const { id, uid, sid } = node(graph!.selected)
@@ -2099,12 +2359,13 @@ async function action(value: string) {
     if (!out?.opened && out?.reason !== 'cancelled') notify()
     return
   }
-  if (name === 'jump') {
-    const n = node(id)
+  if (name === 'jump' || name === 'turnChat') {
+    const n = node(name === 'turnChat' ? graph!.selected : id)
+    const chatId = name === 'turnChat' ? graph!.turns![selectedTurn].sid : n.sid
     const result = await orca.plugin.request('attendance.jump', {
-      kind: n.sid ? 'chat' : 'bot',
+      kind: chatId ? 'chat' : 'bot',
       botId: n.bot,
-      chatId: n.sid
+      chatId: chatId || ''
     })
     if (!result.ok) notify()
   }
@@ -2159,7 +2420,7 @@ async function action(value: string) {
     const refit = wasClosed || before !== historyMode || previousPage !== turnPage
     if (refit) toolbar()
     selectedEdge = name === 'edge' ? id : ''
-    current = historyMode ? graph!.selected : edge()?.to || id
+    current = historyMode ? graph!.selected : edge()?.kind === 'created' ? edge()!.from : edge()?.to || id
     tab = 'detail'
     const fromWorld = world.contains(focused)
     draw()

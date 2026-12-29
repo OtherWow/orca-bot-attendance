@@ -149,6 +149,7 @@ export type Evidence = {
   note?: string
 }
 export type NodeData = Candidate & {
+  context?: 'creator' | 'partner' | 'related'
   request: string
   input: string
   output: string
@@ -172,7 +173,8 @@ export type Edge = {
   id: string
   from: string
   to: string
-  kind: 'handoff' | 'question' | 'rework' | 'dispatch' | 'reply'
+  kind: 'handoff' | 'question' | 'rework' | 'dispatch' | 'reply' | 'created' | 'shared'
+  ref?: string
   mail?: string
   at?: number
   summary?: string
@@ -186,6 +188,24 @@ export type ItemTurn = {
   shared: boolean
   events: ('made' | 'commented' | 'edited' | 'linked' | 'automation' | 'status')[]
   status?: string
+  sid?: string
+}
+// These links are for navigation. A shared turn grants no access to another
+// workflow's messages, scripts or drafts.
+export type SharedCall = {
+  workflow: string
+  ref: string
+  peer: string
+  name: string
+  incoming: boolean
+  kind: 'question' | 'handoff'
+  at: number
+  round: number
+}
+export type ItemActivity = {
+  previous?: { sid: string; count: number; missing: number }
+  related: { id: string; number: number; title: string; rounds: number[] }[]
+  calls: SharedCall[]
 }
 export type TraceStep = {
   kind: 'lint' | 'test' | 'check' | 'lookup' | 'script' | 'inline' | 'tool' | 'other'
@@ -230,6 +250,7 @@ export type Graph = {
   origin?: string
   nodes: NodeData[]
   turns?: ItemTurn[]
+  activity?: ItemActivity
   trace?: ExecutionTrace
   edges: Edge[]
   messages: Mail[]

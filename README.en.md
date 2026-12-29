@@ -109,6 +109,8 @@ In **Bots & workflows**, numbered entries are items. **Chats** lists conversatio
 
 The workflow opens directly on the graph. Selecting an intermediate item keeps it highlighted and traces recorded requests back to the initiating Bot chat on the left. Handoffs, questions and worker assignments run from left to right. Separate chats with the same Bot keep their own nodes. When upstream records are missing, the graph shows only confirmed links.
 
+When an item moves between two local chats of the same Bot, the plugin checks the creation record and combines verified rounds from both chats. It counts older updates with missing round data separately. If there are no directly linked calls, dashed lines show calls and other items updated in the same rounds. These links do not establish which item a call was for. Select a Bot and then a call to open its workflow and inspect the prompt and reply. Use **Back to** followed by the item number to return.
+
 Select a link to switch rounds, read prompts and replies, and inspect recorded scripts, Lint checks and test results. You can compare prompts across repeated calls. The **Item log** in the node details groups updates and status changes by turn. Shared turns include time spent on other items.
 
 Select a node for details. **Summary** appears when the node has additional information. Select a link or its label to switch rounds by time and see the sender, recipient and outcome. The panel indicates when only a summary remains. Drag nodes to reposition them, select **Fit all** to see the whole graph or **Auto-layout** to reset positions.

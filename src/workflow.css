@@ -634,6 +634,50 @@ main {
 .node.peer {
   --role: var(--violet);
 }
+.context-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  padding: 10px 13px 12px;
+}
+.context .port {
+  position: absolute;
+  top: calc(50% - 11px);
+  left: -6px;
+}
+.context.origin .port {
+  left: auto;
+  right: -6px;
+}
+.activity-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 14px;
+}
+.activity-details summary {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--widget);
+  color: var(--fg);
+}
+.activity-details details[open] summary {
+  margin-bottom: 8px;
+}
+.activity-link {
+  grid-template-columns: minmax(0, 1fr);
+}
+.activity-link time {
+  color: var(--muted);
+  font-size: 12px;
+}
+.activity-items {
+  margin: 10px 0;
+}
+.activity-items button {
+  color: var(--blue);
+  padding: 2px 7px;
+}
 .node:hover {
   border-color: var(--role);
 }
@@ -865,6 +909,10 @@ main {
 .cable.back {
   stroke-dasharray: 6 4;
 }
+.cable.shared {
+  stroke-dasharray: 4 5;
+  stroke-width: 2;
+}
 .cable.selected,
 .cable.hover {
   stroke-width: 4;
@@ -909,6 +957,10 @@ main {
 .edge.crowded:not(:focus-within) {
   pointer-events: none;
   opacity: 0;
+}
+.edge.shared:not(.hover, .is-selected, :focus-within) {
+  opacity: 0;
+  pointer-events: none;
 }
 .no-nodes {
   width: 240px;

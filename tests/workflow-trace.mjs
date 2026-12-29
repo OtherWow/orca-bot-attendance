@@ -161,6 +161,29 @@ const chat = {
   turns: [],
   nodes: [startChat, { ...from, role: 'peer', kind: 'chat', number: 0, uid: '' }, to]
 }
+const tracker = {
+  ...solo,
+  turns: turns.map((turn, i) => ({ ...turn, shared: true, sid: i < 4 ? 'original-chat' : undefined })),
+  activity: {
+    previous: { sid: 'original-chat', count: 4, missing: 2 },
+    related: Array.from({ length: 11 }, (_, i) => ({
+      id: 'linked-' + i,
+      number: 9002 + i,
+      rounds: i === 0 ? [1, 2, 3] : [4, 5],
+      title: '发布检查 ' + (i + 1)
+    })),
+    calls: ['代码审查', '交付复核', '音效检查', '字幕校对', '播放验收', '代码审查'].map((name, i) => ({
+      workflow: 'start',
+      ref: 'example-' + i,
+      peer: 'demo-' + (i % 5),
+      name,
+      incoming: i > 2,
+      kind: i % 2 ? 'handoff' : 'question',
+      at: start + i * 100000,
+      round: i + 1
+    }))
+  }
+}
 const severalCallers = {
   ...graph,
   nodes: [
@@ -196,7 +219,20 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
         return {
           bots: [{ id: from.bot, name: from.owner, total: 1, active: 1, latest: start, items: [from] }]
         }
-      if (name === 'attendance.workflowGraph') return deflateRawSync(JSON.stringify(data)).toString('base64')
+      if (name === 'attendance.workflowGraph') {
+        let result = data
+        if (data === tracker && input.id === 'start')
+          result = { ...chat, edges: chat.edges.map((e) => (e.id === 'c2' ? { ...e, ref: 'example-0' } : e)) }
+        if (data === tracker && input.id === 'linked-0')
+          result = {
+            ...solo,
+            selected: 'linked-0',
+            line: 'linked-0',
+            origin: 'linked-0',
+            nodes: [{ ...from, id: 'linked-0', uid: 'linked-0', number: 9002 }]
+          }
+        return deflateRawSync(JSON.stringify(result)).toString('base64')
+      }
       assert.equal(name, 'attendance.workflowMessage')
       const { id } = input
       reads.push(id)
@@ -377,6 +413,87 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       await click('relayout')
       await checkFirstColumn()
       await shot('parallel-callers')
+      data = tracker
+      await click('reload')
+      await page.waitForSelector('.node.context.origin')
+      await noViews()
+      const sharedReads = reads.length
+      const checkTracker = async () => {
+        assert.equal(await page.locator('.node').count(), 8)
+        assert.equal(await page.locator('path.cable.shared').count(), 6)
+        assert.equal(await page.locator('.node.origin').count(), 1)
+        const origin = await page.locator('.node.origin').boundingBox()
+        const item = await page.locator('.node.item').boundingBox()
+        assert.ok(origin.x + origin.width < item.x)
+        const boxes = await page
+          .locator('.node.context.peer')
+          .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().toJSON()))
+        for (const [i, box] of boxes.entries()) {
+          assert.ok(item.x + item.width < box.left)
+          if (i) assert.ok(box.top > boxes[i - 1].bottom)
+        }
+        await layout()
+      }
+      await checkTracker()
+      await click('relayout')
+      await checkTracker()
+      assert.match(await page.innerText('#inspector'), /创建会话 · 4 轮/)
+      assert.match(await page.innerText('#inspector'), /当前会话 · 5 轮/)
+      assert.match(await page.innerText('#inspector'), /2 组早期更新/)
+      assert.doesNotMatch(await page.innerText('.node.item'), /收 .*发/)
+      await shot('tracker')
+      await checkContrast(page, theme, '.node, #inspector, #legend')
+      await click('history')
+      await click('turn:0', '#world')
+      assert.equal(await page.locator('.activity-items button').count(), 1)
+      assert.match(await page.innerText('.activity-items'), /#9002/)
+      await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON().name === 'attendance.jump'
+        ),
+        click('turnChat', '#inspector')
+      ])
+      assert.equal(jumps.at(-1).chatId, 'original-chat')
+      await click('backToCanvas')
+      await page.locator('.node.context.peer').first().click()
+      assert.equal(await page.locator('#inspector .activity-link').count(), 2)
+      assert.equal(await page.locator('#tabs [data-action=draft]').count(), 0)
+      assert.match(await page.innerText('#inspector'), /交付协调 → 代码审查/)
+      assert.match(await page.innerText('#inspector'), /代码审查 → 交付协调/)
+      assert.match(await page.innerText('#inspector [data-action="sharedCall:0"]'), /同轮事项 · #9002/)
+      await click('sharedCall:0', '#inspector')
+      await page.waitForSelector('#legend [data-action=returnItem]')
+      assert.equal(await page.inputValue('[data-round]'), 'c2')
+      assert.equal(reads.length, sharedReads)
+      await click('letter:1:prompt', '#inspector')
+      await page.waitForSelector('#body')
+      assert.match(await page.innerText('#body'), /prompt2/)
+      await click('close')
+      await click('returnItem')
+      await page.waitForSelector('.node.context.peer.selected')
+      await page.locator('.node.context.peer').last().click()
+      assert.equal(await page.locator('#inspector .activity-link').count(), 11)
+      await click('relatedItem:0', '#inspector')
+      await page.waitForSelector('#legend [data-action=returnItem]')
+      assert.match(await page.innerText('#subject'), /#9002/)
+      await click('returnItem')
+      await page.waitForSelector('.node.context.peer.selected')
+      for (const locale of ['en', 'zh-Hant', 'zh-Hans']) {
+        server.setAppearance(theme, locale)
+        await page.waitForFunction((lang) => document.documentElement.lang === lang, locale)
+        for (const width of [280, 390, 885, 1280, 1920]) {
+          await page.setViewportSize({ width, height: 820 })
+          await layout()
+        }
+      }
+      await click('node:a', '#world')
+      await page.click('#inspector .activity-details summary')
+      await click('sharedCall:1', '#inspector')
+      await page.waitForSelector('#legend [data-action=returnItem]')
+      assert.equal(await page.locator('[data-round]').count(), 0)
+      assert.equal(reads.length, sharedReads + 1)
+      await click('returnItem')
+      await page.waitForSelector('.node.context.origin')
       data = solo
       await click('reload')
       await page.waitForSelector('#inspector [data-action=history]')

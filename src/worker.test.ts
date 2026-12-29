@@ -8140,6 +8140,140 @@ test('opening a middle item traces its initiating session across pruned handoffs
   })
 })
 
+test('shared turns navigate to independently scoped workflows across a chat move', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile.prepare("INSERT INTO profile_state_documents VALUES ('bots',?)").run(
+      JSON.stringify([
+        { id: 'a', name: 'Studio', hostId: 'local', folderWorkspaceId: 'a' },
+        { id: 'b', name: 'Review', hostId: 'local', folderWorkspaceId: 'b' },
+        { id: 'remote', name: 'Paired', hostId: 'paired', folderWorkspaceId: 'remote' }
+      ])
+    )
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    let dispose = () => {}
+    try {
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES
+          ('board',1,'Tracker','a','current',1,0,'working',2,'','',''),
+          ('clip',2,'Edit subtitles','a','current',2,0,'working',1,'other detail','',''),
+          ('foreign',3,'foreign item','b','elsewhere',3,0,'working',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data,created_at);
+        INSERT INTO item_events VALUES ('board',1,'reassigned','{"from":{"botId":"a"},"to":{"botId":"a"}}',50);`)
+      agent.exec(`CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES
+          ('old','{"location":{"workspaceId":"folder:a"}}'),
+          ('current','{"location":{"workspaceId":"folder:a"}}'),
+          ('elsewhere','{"location":{"workspaceId":"folder:b"}}'),
+          ('remote','{"location":{"workspaceId":"folder:a","executionHostId":"paired"}}');
+        CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+        INSERT INTO journal_items VALUES
+          ('old','created',1,1,'bot-item-note','pruned',0,'{"body":{"entries":[{"uid":"board","event":"made"}]}}'),
+          ('elsewhere','foreign',1,1,'bot-item-note','other',0,'{"body":{"entries":[{"uid":"board","event":"made"}]}}'),
+          ('remote','paired',1,1,'bot-item-note','other',0,'{"body":{"entries":[{"uid":"board","event":"made"}]}}'),
+          ('old','t',1,2,'turn',NULL,0,'{"body":{"startedAt":10,"completedAt":20,"userItemId":"in_old"}}'),
+          ('old','n',1,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"board","event":"edited"},{"uid":"clip"},{"uid":"clip"}]}}'),
+          ('old','hidden',1,4,'turn',NULL,1,'{"body":{"startedAt":30}}'),
+          ('old','h',1,5,'bot-item-note','hidden',0,'{"body":{"entries":[{"uid":"board","event":"status"}]}}'),
+          ('current','in_now',1,1,'message',NULL,0,'{"body":{"from":{"orchestration":{"messages":[{"messageId":"msg_in"}]}}}}'),
+          ('current','t',1,2,'turn',NULL,0,'{"body":{"startedAt":60,"completedAt":70,"userItemId":"in_now"}}'),
+          ('current','n',1,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"board","event":"commented"},{"uid":"clip"},{"uid":"foreign"}]}}');`)
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        INSERT INTO bot_requests VALUES
+          ('msg_old','old:in_old','a','b','question',1,'{"request":"Only in the other workflow"}','2026-01-01',0),
+          ('msg_in','elsewhere:in','b','a','handoff',1,'{"group":{"targetSessionId":"current"}}','2026-01-02',0),
+          ('msg_other','current:else','a','b','question',1,'{}','2026-01-03',0),
+          ('msg_foreign','old:in_old','b','a','question',2,'{}','2026-01-04',0),
+          ('msg_paired','current:in_now','a','remote','question',1,'{}','2026-01-05',0);`)
+      const data = workflowData(root)
+      const graph = await data.graph('board')
+      assert.deepEqual(
+        graph.turns?.map((t) => [t.sid, t.start, t.shared]),
+        [
+          ['old', 10, true],
+          [undefined, 60, true]
+        ]
+      )
+      assert.deepEqual(graph.activity?.previous, { sid: 'old', count: 1, missing: 1 })
+      assert.deepEqual(graph.activity?.related, [
+        { id: 'clip', number: 2, title: 'Edit subtitles', rounds: [1, 2] }
+      ])
+      assert.deepEqual(
+        graph.activity?.calls.map((c) => [c.incoming, c.round, c.kind, c.name]),
+        [
+          [false, 1, 'question', 'Review'],
+          [true, 2, 'handoff', 'Review']
+        ]
+      )
+      assert.equal(graph.edges.length + graph.messages.length + traceReaders(graph)!.size, 0)
+      assert.ok(
+        !/msg_|old:in_old|other detail|foreign item|Only in the other workflow|Paired/.test(
+          JSON.stringify(graph)
+        )
+      )
+      const handlers = new Map<string, Function>()
+      const hook = { dispose() {} }
+      const host = {
+        commands: { register: () => hook },
+        panels: {
+          handle: (k: string, fn: Function) => {
+            handlers.set(k, fn)
+            return hook
+          },
+          post: () => {}
+        }
+      } as unknown as Parameters<typeof workflowHandlers>[0]
+      dispose = workflowHandlers(host, data, async () => true)
+      const { inflateRawSync } = await import('node:zlib')
+      const load = async (id: string): Promise<Graph> =>
+        JSON.parse(
+          inflateRawSync(
+            Buffer.from(await handlers.get('attendance.workflowGraph')!({ id }), 'base64')
+          ).toString()
+        )
+      const read = (id: string) =>
+        handlers.get('attendance.workflowMessage')!({ id }, { panel: { contributionId: 'workflow-board' } })
+      const open = handlers.get('attendance.workflowOpen')!
+      assert.equal(await open({ id: 'board' }), true)
+      const { workflow, ref } = (await load('board')).activity!.calls[0]
+      await assert.rejects(load('foreign'), /scope/)
+      await assert.rejects(handlers.get('attendance.workflowDraft')!({ scope: 'task', id: 'clip' }), /scope/)
+      assert.equal((await read('msg_old')).state, 'unavailable')
+      const linked = await load(workflow)
+      assert.equal(linked.edges.find((e) => e.ref === ref)?.id, 'msg_old')
+      const handle = linked.trace!.entries.find((e) => e.edge === 'msg_old')!.prompt!
+      assert.equal((await read(handle)).body, 'Only in the other workflow')
+      await load('board')
+      assert.equal((await read(handle)).state, 'unavailable')
+      assert.equal((await load('clip')).selected, 'clip')
+      assert.equal(await open({ id: 'foreign' }), true)
+      await assert.rejects(load(workflow), /scope/)
+      agent.exec("UPDATE journal_items SET hidden=1 WHERE item_id='created'")
+      const current = await data.graph('board')
+      assert.equal(current.activity?.previous, undefined)
+      assert.equal(current.turns?.length, 1)
+      assert.deepEqual(
+        current.activity?.calls.map((c) => c.incoming),
+        [true]
+      )
+      agent.exec("UPDATE journal_items SET hidden=0 WHERE item_id='created'")
+      bot.exec("UPDATE item_events SET data=json_set(data,'$.from.botId','b')")
+      assert.equal((await data.graph('board')).activity?.previous, undefined)
+    } finally {
+      dispose()
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
 test('workflow exact IDs, overlapping ambiguity, same chat distinct rounds and stale links', () => {
   const a = wfRound(9002, 10, 15),
     b = wfRound(9003, 30, 50)

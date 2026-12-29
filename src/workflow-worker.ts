@@ -67,6 +67,9 @@ export function workflowHandlers(
   let graphSeq = 0
   let prompts: ReturnType<typeof traceReaders>
   let catalogIds = new Set<string>()
+  let links = new Set<string>()
+  let lastGraph = ''
+  let returnGraph = ''
   let catalogSeq = 0
   const loadCatalog = async () => {
     const ticket = ++catalogSeq
@@ -101,6 +104,9 @@ export function workflowHandlers(
     allowed.clear()
     prompts = undefined
     scopes.clear()
+    links.clear()
+    lastGraph = ''
+    returnGraph = ''
     return { epoch, seq: ticket }
   }
   const changed = (rev: WorkflowRevision) => {
@@ -153,7 +159,7 @@ export function workflowHandlers(
     return history
   }
   const loadGraph = async ({ id }: { id: string }, browser = false) => {
-    if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id))
+    if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id) && !links.has(id))
       throw Error('scope')
     const ticket = ++graphSeq
     allowed.clear()
@@ -163,6 +169,13 @@ export function workflowHandlers(
       prompts = traceReaders(graph)
       allowed = new Set(graph.messages.map((m) => m.id))
       scopes = new Set(graph.nodes.filter((n) => n.uid).map((n) => n.id))
+      // Related workflows may be outside the catalog page. A link only lets
+      // the user switch graphs. It never authorizes draft or message reads.
+      if (id !== lastGraph) returnGraph = id !== returnGraph && links.has(id) ? lastGraph : ''
+      lastGraph = id
+      links = new Set(returnGraph ? [returnGraph] : [])
+      for (const c of graph.activity?.calls || []) links.add(c.workflow)
+      for (const r of graph.activity?.related || []) links.add(r.id)
     }
     // Large parent tasks have hundreds of links. Keep the bridge payload
     // small, like the existing attendance snapshot. Never include bodies.
@@ -229,6 +242,7 @@ export function workflowHandlers(
     graphSeq++
     allowed.clear()
     prompts = undefined
+    links.clear()
     server.dispose()
     handlers.forEach((h) => h.dispose())
   }
