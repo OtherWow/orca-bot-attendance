@@ -54,7 +54,14 @@ export type NeedRecord = {
   end: number
   snoozedUntil?: number
 }
-// Live panel metadata only. Neither collection belongs in the attendance ledger.
+// Live panel metadata only. Never include these collections in the ledger.
+export type OpenChat = {
+  bot: string
+  sid: string
+  homeChat: boolean
+  title?: string
+  current?: boolean
+}
 export type BotTask = {
   uid: string
   number: number
@@ -142,6 +149,7 @@ export type Book = {
   needsYou?: NeedRecord[]
   unreadReplies?: UnreadReply[]
   activeItems?: BotTask[]
+  openChats?: OpenChat[]
   sessionMeta?: Record<string, SessionMeta>
   peerWorkerTitles?: Record<string, string>
   at: number

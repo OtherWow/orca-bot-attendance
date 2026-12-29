@@ -657,6 +657,65 @@ try {
         })
       )
     }
+    if (width === 280 || width === 1080) {
+      // Two labels can coincide. The tabs, their owning item and a live
+      // turn must converge on the right session without another running row.
+      const namesake = '同名会话 <input>'
+      const tabs = [
+        { bot, sid: 'home', homeChat: true },
+        { bot, sid: 'item', homeChat: false, title: namesake },
+        { bot, sid: 'direct', homeChat: false, title: namesake, current: true }
+      ]
+      const snapshot = {
+        ...live,
+        sessions: [branch('direct', 544)],
+        activeItems: [{ ...live.activeItems[0], status: 'needs_you' }],
+        openChats: tabs
+      }
+      const size = page.viewportSize()
+      await page.setViewportSize({ width: width === 280 ? 280 : 825, height: 800 })
+      await load(snapshot)
+      const current = stage.locator('.topo-chat[aria-current="true"]')
+      assert.equal(await stage.locator('button.topo-chat').count(), 3)
+      assert.equal(await stage.locator('.topo-chat[data-tab]').count(), 3)
+      assert.equal(await stage.locator('.topo-chat[data-status="idle"]').count(), 2)
+      assert.equal(await stage.locator('.topo-elapsed').count(), 1)
+      assert.equal(await stage.locator('.topo-chat input').count(), 0)
+      assert.equal(await current.getAttribute('data-jump-chat'), 'direct')
+      assert.equal(await current.locator('.topo-tab').innerText(), '当前')
+      assert.equal(await stage.locator('[data-tab="open"] .topo-tab').first().innerText(), '已打开')
+      await checkTip(view)
+      await stage.screenshot({
+        path: '.dev/topology-tabs-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
+      })
+      for (const { sid } of tabs) {
+        await stage.locator('.topo-chat[data-jump-chat="' + sid + '"]').click()
+        assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: sid, exact: true })
+      }
+      const task = stage.locator('.topo-task')
+      assert.match(await task.getAttribute('title'), /打开事项所属会话/)
+      await task.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'chat', botId: bot, chatId: 'item', exact: true, itemUid: 'a'
+      })
+      await load({
+        ...snapshot,
+        openChats: [{ ...tabs[0], current: true }, tabs[1]],
+        sessions: [],
+        activeItems: [{ ...snapshot.activeItems[0], chatId: 'home' }]
+      })
+      assert.equal(await current.getAttribute('data-jump-chat'), 'home')
+      assert.equal(await stage.locator('button.topo-chat').count(), 2)
+      await task.focus()
+      await page.keyboard.press('Enter')
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'chat', botId: bot, chatId: 'home', exact: true, itemUid: 'a'
+      })
+      await page.setViewportSize(size)
+      await load(globalLive)
+      await view.evaluate((el) => { el.scrollTop = 0 })
+    }
     if (width !== 1080) {
       await page.setViewportSize({ width, height: 740 })
       await mode('gantt').click()
@@ -741,8 +800,8 @@ try {
     })
     for (const [selector, expected] of [
       ['[data-jump-chat="worker"]', { kind: 'chat', botId: bot, chatId: 'worker' }],
-      ['.topo-task[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item' }],
-      ['[data-jump-chat="direct"]', { kind: 'chat', botId: bot, chatId: 'direct' }],
+      ['.topo-task[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item', exact: true, itemUid: 'a' }],
+      ['[data-jump-chat="direct"]', { kind: 'chat', botId: bot, chatId: 'direct', exact: true }],
       ['.topo-chat[data-jump-group]', { kind: 'group', groupId: 'one' }]
     ]) {
       await stage.locator(selector).click()
@@ -838,7 +897,7 @@ try {
     await page.evaluate(() => { delete window.jumpResult })
     await home.click()
     await stage.locator('.topo-chat[data-status="idle"]').waitFor()
-    assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'home' })
+    assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'home', exact: true })
     assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
     assert.equal(await stage.locator('.topo-task').count(), 6)
     await stage.locator('[data-jump-chat="followup"]').click()

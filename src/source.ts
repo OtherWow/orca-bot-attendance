@@ -20,6 +20,7 @@ import {
   type BotTask,
   type Group,
   type Identity,
+  type OpenChat,
   type Point,
   type Sample,
   type SessionMeta,
@@ -252,11 +253,13 @@ export type Inputs = {
   directory?: DirectoryEntry[] | null
   folders?: BotFolder[] | null
   roster: Roster[] | null
+  rosterPartial?: boolean
   members: Member[] | null
   turns: LocalTurn[] | null
   page: Page | null
   needsYou?: RawNeedInterval[] | null
   activeItems?: RawActiveItem[] | null
+  openChats?: OpenChat[] | null
   workerBindings?: Binding[]
   workerContexts?: WorkerContextRow[] | null
   groupOwnerTurns?: GroupOwnerTurn[] | null
@@ -954,11 +957,17 @@ export async function avatarChunk(
 }
 
 export async function roster(): Promise<Roster[]> {
+  return (await rosterSnapshot()).bots
+}
+
+async function rosterSnapshot() {
   // Orca 1.4.319+ splits bots across `bots` (legacy agent types) and
   // `botsNewerAgents` (newer agent types). Merge both domains and let
   // `botsNewerAgents` win if an id appears in both during a transition.
   const rows = await sql<
     {
+      readable: number
+      position: number | null
       id: string | null
       name: string | null
       workspace: string | null
@@ -974,7 +983,20 @@ export async function roster(): Promise<Roster[]> {
   >(
     await profileStatePath(),
     `
-    SELECT CASE WHEN json_type(b.value,'$.id')='text' THEN b.value->>'$.id' END id,
+    WITH domains AS (
+      SELECT domain, CASE WHEN json_valid(payload) THEN
+        CASE WHEN json_type(payload)='array' THEN payload END END bots
+      FROM profile_state_documents WHERE domain IN ('bots', 'botsNewerAgents')
+    ), entries AS (
+      SELECT d.domain, d.bots IS NOT NULL readable, e.key position,
+             CASE WHEN e.type='object' THEN
+               CASE WHEN e.value->>'$.hostId'='local' THEN e.value END END value
+      FROM domains d LEFT JOIN json_each(d.bots) e
+        ON CASE WHEN e.type='object' AND json_valid(e.value)
+                THEN json_type(e.value,'$.hostId') IS NOT 'text' OR trim(e.value->>'$.hostId') IN ('','local')
+                ELSE 1 END
+    )
+    SELECT b.readable, b.position, CASE WHEN json_type(b.value,'$.id')='text' THEN b.value->>'$.id' END id,
            CASE WHEN json_type(b.value,'$.name')='text' THEN b.value->>'$.name' END name,
            CASE WHEN json_type(b.value,'$.folderWorkspaceId')='text' AND b.value->>'$.folderWorkspaceId' != ''
                 THEN 'folder:'||(b.value->>'$.folderWorkspaceId') END workspace,
@@ -989,17 +1011,21 @@ export async function roster(): Promise<Roster[]> {
                 THEN b.value->>'$.avatarRevision' END revision,
            CASE WHEN json_type(b.value,'$.folder')='text' AND length(b.value->>'$.folder') <= 128 AND b.value->>'$.avatar' LIKE 'upload:%'
                 THEN b.value->>'$.folder' END folder
-    FROM profile_state_documents d,
-         json_each(CASE WHEN json_valid(d.payload) THEN CASE WHEN json_type(d.payload)='array' THEN d.payload ELSE '[]' END ELSE '[]' END) b
-    WHERE d.domain IN ('bots', 'botsNewerAgents')
-      AND b.type='object'
-      AND CASE WHEN b.type='object' THEN CASE WHEN json_type(b.value,'$.hostId')='text' THEN b.value->>'$.hostId' END END='local'
-    ORDER BY CASE d.domain WHEN 'bots' THEN 0 ELSE 1 END, CAST(b.key AS INTEGER)`
+    FROM entries b
+    ORDER BY CASE b.domain WHEN 'bots' THEN 0 ELSE 1 END, b.position`
   )
+  // An empty array positively identifies an empty roster. An absent or
+  // unreadable document cannot establish that any Bot has been removed.
+  let complete = rows.length > 0
   const byId = new Map<string, Roster>()
-  for (const { id, name, workspace, agent, home, model, effort, paused, avatar, revision, folder } of rows) {
-    if (typeof id !== 'string' || !id) continue
-    if (typeof workspace !== 'string' || !/^folder:[a-f0-9-]{36}$/i.test(workspace)) continue
+  for (const row of rows) {
+    if (!row.readable) complete = false
+    const { position, id, name, workspace, agent, home, model, effort, paused, avatar, revision, folder } = row
+    if (position === null) continue
+    if (!id || !workspace || !/^folder:[a-f0-9-]{36}$/i.test(workspace)) {
+      complete = false
+      continue
+    }
     byId.set(id, {
       id,
       name: typeof name === 'string' ? name : '',
@@ -1012,7 +1038,7 @@ export async function roster(): Promise<Roster[]> {
       ...avatarFields(avatar, revision, folder)
     })
   }
-  return [...byId.values()]
+  return { bots: [...byId.values()], complete }
 }
 function groups() {
   return sql<Member>(
@@ -1172,6 +1198,61 @@ type ActiveItemRow = Pick<NeedEventRow, 'uid' | 'number' | 'botId' | 'chatId' | 
   dispatch?: string | null
 }
 const shortTitle = (value: unknown) => cleanText(value).replace(/\s+/g, ' ').slice(0, 80)
+
+// Orca retains tabs for background workspaces as well. Project only the tab
+// identities and display labels visible in the active local Bot workspace.
+export async function readOpenChats(
+  bots: readonly Pick<Roster, 'id' | 'workspace' | 'home'>[]
+): Promise<OpenChat[]> {
+  if (!bots.length) return []
+  const rows = await sql<{
+    workspace: string
+    sid: string
+    title: string | null
+    current: number | null
+  }>(
+    await profileStatePath(),
+    `
+    WITH active AS (
+      SELECT payload, coalesce(nullif(payload->>'$.activeWorkspaceKey',''),payload->>'$.activeWorktreeId') workspace
+      FROM profile_state_documents WHERE domain='workspaceSession'
+        AND coalesce(payload->>'$.activeWorkspaceExecutionHostId','local')='local'
+    )
+    SELECT a.workspace, t.value->>'$.entityId' sid,
+           substr(coalesce(nullif(t.value->>'$.customLabel',''),t.value->>'$.label'),1,80) title,
+           (t.value->>'$.id')=coalesce(json_extract(a.payload,'$.activeTabIdByWorktree."'||a.workspace||'"'),
+                                      a.payload->>'$.activeTabId') current
+    FROM active a JOIN json_each(a.payload,'$.unifiedTabs') w ON w.key=a.workspace
+         JOIN json_each(w.value) t
+    WHERE a.workspace IN (SELECT value FROM json_each(?))
+      AND w.type='array' AND t.type='object' AND t.value->>'$.contentType'='agent-session'
+      AND coalesce(t.value->>'$.executionHostId','local')='local'
+      AND coalesce(t.value->>'$.worktreeId',a.workspace)=a.workspace
+    ORDER BY t.key`,
+    [JSON.stringify(bots.map((b) => b.workspace))]
+  )
+  if (!rows.length) return []
+  const owners = bots.filter((bot) => bot.workspace === rows[0].workspace)
+  if (owners.length !== 1) return []
+  const [owner] = owners
+  const chats = new Map<string, OpenChat>()
+  for (const { sid, title, current } of rows) {
+    if (!isReopenableLocalBotChatId(sid)) continue
+    const previous = chats.get(sid)
+    if (previous && (previous.current || !current)) continue
+    const homeChat = sid === owner.home
+    const name = shortTitle(title)
+    chats.set(sid, {
+      bot: 'local/' + owner.id,
+      sid,
+      homeChat,
+      ...(name && !(homeChat && name === 'Home') ? { title: name } : {}),
+      ...(current ? { current: true } : {})
+    })
+  }
+  return [...chats.values()]
+}
+
 export function buildActiveItems(rows: readonly ActiveItemRow[]): RawActiveItem[] {
   const items = new Map<string, RawActiveItem>()
   for (const r of rows) {
@@ -1770,19 +1851,21 @@ export function localReader() {
   let lastNames = 0,
     lastRead = 0,
     full = 0
-  let names: Roster[] | null = null,
+  let rosterData: Awaited<ReturnType<typeof rosterSnapshot>> | null = null,
     members: Member[] | null = null
   return async (force = false, profileChanged = false): Promise<Inputs> => {
     const now = Date.now()
-    const refresh = force || !names || !members || now - lastNames >= 60_000 || now < lastNames
+    const refresh = force || !rosterData || !members || now - lastNames >= 60_000 || now < lastNames
     const folders = refresh || profileChanged ? optional(readBotFolders()) : undefined
     if (refresh) {
-      ;[names, members] = await Promise.all([optional(roster()), optional(groups())])
+      ;[rosterData, members] = await Promise.all([optional(rosterSnapshot()), optional(groups())])
       lastNames = now
     } else if (profileChanged) {
-      // Avatar changes arrive via the profile watcher. Keep turn reads incremental.
-      names = await optional(roster())
+      // Avatar and tab changes arrive via the profile watcher. Keep turn reads incremental.
+      rosterData = await optional(rosterSnapshot())
     }
+    const names = rosterData?.bots ?? null
+    const openChats = refresh || profileChanged ? optional(readOpenChats(names ?? [])) : undefined
     // Always include unfinished turns. Replay the last minute on incremental reads,
     // periodically recheck older corrections, and reconcile all on wake or startup.
     const all = refresh || now - full >= 300_000 || now - lastRead > 60_000 || now < lastRead
@@ -1800,6 +1883,8 @@ export function localReader() {
     }
     return {
       roster: names,
+      rosterPartial: !rosterData?.complete,
+      openChats: await openChats,
       members,
       folders: await folders,
       turns: history,
@@ -1816,7 +1901,9 @@ export function localReader() {
 
 export async function collect(): Promise<Inputs> {
   const now = Date.now()
-  const list = optional(roster())
+  const rosterData = optional(rosterSnapshot())
+  const list = rosterData.then((r) => r?.bots ?? null)
+  const openChats = list.then((bots) => optional(readOpenChats(bots ?? [])))
   const bindings = localBindings.slice()
   const [bots, members, folders, history, snapshot, needsYou, activeItems, groupOwnerTurns, sessionAcks] =
     await Promise.all([
@@ -1832,6 +1919,8 @@ export async function collect(): Promise<Inputs> {
     ])
   return {
     roster: bots,
+    rosterPartial: !(await rosterData)?.complete,
+    openChats: await openChats,
     members,
     folders,
     turns: history,

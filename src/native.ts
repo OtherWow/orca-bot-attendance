@@ -253,10 +253,35 @@ function retainProfiles(previous: Bot[], next: Bot[]) {
   }
 }
 
+// The live roster belongs to Orca. Keep completed attendance spans under
+// their normal retention policy, but never recreate a Bot from an old item.
+function retireMissingLocalBots(b: Book, roster: NonNullable<Inputs['roster']>) {
+  const current = new Set(roster.map((r) => 'local/' + r.id))
+  const removed = new Set(b.bots.filter((v) => v.host === 'local' && !current.has(v.id)).map((v) => v.id))
+  if (!removed.size) return
+  const keep = ({ bot }: { bot: string }) => !removed.has(bot)
+  b.bots = b.bots.filter((v) => !removed.has(v.id))
+  for (const s of b.sessions) if (removed.has(s.bot) && b.sessionMeta) delete b.sessionMeta[s.sid]
+  b.sessions = b.sessions.filter(keep)
+  if (b.liveOnly) b.liveOnly = b.liveOnly.filter(keep)
+  if (b.activeItems) b.activeItems = b.activeItems.filter(keep)
+  if (b.openChats) b.openChats = b.openChats.filter(keep)
+  if (b.needsYou) b.needsYou = b.needsYou.filter(keep)
+  if (b.unreadReplies) b.unreadReplies = b.unreadReplies.filter(keep)
+  for (const group of b.groups) {
+    if (group.host === 'local') group.members = group.members.filter((id) => !removed.has(id))
+  }
+}
+
 export function syncLocal(b: Book, data: Inputs, now: number) {
   if (now < (b.localAt ?? 0)) return
   b.native = true
   if (Array.isArray(data.folders)) b.folders = data.folders
+  if (data.openChats !== undefined) {
+    if (data.openChats?.length) b.openChats = data.openChats
+    else delete b.openChats
+  }
+  if (data.roster && !data.rosterPartial) retireMissingLocalBots(b, data.roster)
   if (!data.roster || !data.turns) {
     b.localWarnings = ['本机轮次同步中断，等待重试']
     finish(b, now)
@@ -265,6 +290,7 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   const sample = assemble({ ...data, turns: [], page: null }, now)
   retainProfiles(b.bots, sample.bots)
   const warnings: string[] = []
+  if (data.rosterPartial) warnings.push('本机 Bot 名册不可用')
   if (!data.members) warnings.push('本机群成员名册未同步')
   if (data.turns.length >= 1801) warnings.push('本机轮次记录已截断')
   const names = new Set(sample.bots.map((v) => v.id))

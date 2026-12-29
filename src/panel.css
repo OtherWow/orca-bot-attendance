@@ -3166,6 +3166,17 @@ main:has(#filters:not([hidden])) #topoView {
   box-shadow: 0 1px 3px #0f172a0a;
   white-space: nowrap;
 }
+.topo-node[aria-current='true'] {
+  border-color: var(--sky);
+}
+.topo-tab {
+  color: var(--caption);
+  font-size: 10.5px;
+}
+.topo-node[aria-current='true'] .topo-tab {
+  color: var(--sky);
+  font-weight: 600;
+}
 .topo-node[data-status='unread'] {
   --accent: var(--sky);
   border-color: color-mix(in srgb, var(--sky) 46%, var(--edge));

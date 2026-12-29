@@ -46,7 +46,14 @@ declare module 'orca' {
     'attendance.refresh': { output: Book }
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
     'attendance.jump': {
-      input: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string }
+      input: {
+        kind: 'bot' | 'group' | 'chat'
+        botId?: string
+        groupId?: string
+        chatId?: string
+        exact?: boolean
+        itemUid?: string
+      }
       output: { ok: boolean; reason?: string; fallback?: 'workspace' }
     }
   }
@@ -75,8 +82,9 @@ export const persistable = (b: Book): Book => {
   const stripAvatars = b.bots.some((bot) => bot.avatar !== undefined)
   const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
   const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
-  if (!stripAvatars && !stripNeeds && !stripReplies && !b.activeItems && !b.sessionMeta && !b.peerWorkerTitles) return b
-  const { activeItems: _items, sessionMeta: _meta, peerWorkerTitles: _peerTitles, ...ledger } = b
+  const transient = b.activeItems || b.openChats || b.sessionMeta || b.peerWorkerTitles
+  if (!stripAvatars && !stripNeeds && !stripReplies && !transient) return b
+  const { activeItems: _items, openChats: _tabs, sessionMeta: _meta, peerWorkerTitles: _peerTitles, ...ledger } = b
   return {
     ...ledger,
     ...(stripAvatars ? { bots: b.bots.map(({ avatar: _avatar, ...rest }) => rest) } : {}),
@@ -97,6 +105,7 @@ export function restore(value: unknown): Book {
   delete b.liveOnly
   for (const bot of b.bots) delete bot.avatar
   delete b.activeItems
+  delete b.openChats
   delete b.sessionMeta
   delete b.peerWorkerTitles
   delete b.unreadHistory
@@ -188,6 +197,7 @@ export function start(
   let roster: Inputs['roster'] = null
   let persisted = 0
   let lastState = ''
+  let lastTabs = ''
   let announced = 0
   let queue = Promise.resolve()
   const run = (job: () => Promise<void>) => {
@@ -225,6 +235,8 @@ export function start(
       book.unreadReplies?.map((r) => [r.key, r.end, r.ackAt, r.title ?? '']),
       book.warnings
     ])
+    // Switching tabs updates the panel without writing the attendance ledger.
+    const tabs = JSON.stringify(book.openChats ?? [])
     const changed = signature !== lastState
     if (writing && (changed || !persisted || now - persisted >= 24000 || issue)) {
       try {
@@ -236,7 +248,8 @@ export function start(
       }
     }
     await updateStatusBar(now)
-    if (!stopped && (notify || changed || !announced || now - announced >= 24000 || issue)) {
+    if (!stopped && (notify || changed || tabs !== lastTabs || !announced || now - announced >= 24000 || issue)) {
+      lastTabs = tabs
       announced = now
       lastState = signature
       orca.panels.post('attendance.update', { at: now })
@@ -594,7 +607,7 @@ export function start(
     sidebarTimer = setTimeout(() => {
       sidebarTimer = undefined
       void ready.then(() => syncSidebarHost())
-      // Sidebar changes include folders even when there are no unread replies.
+      // The profile contains the open workspace tabs as well as folders.
       // Keep incremental turn reads and the normal directory refresh cadence.
       void ready.then(() => {
         profileDirty = true
@@ -875,8 +888,18 @@ export function start(
           /^(?:bot-group-member-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
             req.chatId!
           )
+        // A queued click may outlive the assignment shown on the card. Never
+        // reveal another tab when the item moved or its chat cannot be identified.
+        const exact = req.exact === true || req.itemUid !== undefined
+        if (exact && !isReopenableLocalBotChatId(req.chatId)) return { ok: false, reason: 'not_found' }
+        if (
+          req.itemUid !== undefined &&
+          !book.activeItems?.some(
+            (item) => item.uid === req.itemUid && item.bot === target.id && item.chatId === req.chatId && !item.group
+          )
+        ) return { ok: false, reason: 'not_found' }
         // Resolve worktrees only from a live local dispatch belonging to this Bot.
-        const workspace = validChatId ? book.sessionMeta?.[req.chatId!]?.workspace : undefined
+        const workspace = validChatId && !exact ? book.sessionMeta?.[req.chatId!]?.workspace : undefined
         const workerWorkspace =
           typeof workspace === 'string' &&
           workspace.trim() &&
@@ -905,10 +928,21 @@ export function start(
             const agents = Array.isArray(listed?.agents) ? listed.agents : null
             const sameSession = (a: { sessionId?: string | null }) =>
               typeof a.sessionId === 'string' && a.sessionId.toLowerCase() === req.chatId!.toLowerCase()
-            const focusable = agents?.find(
-              (a) => sameSession(a) && typeof a.terminalId === 'string' && a.terminalId
-            )
+            const matchesTab = (a: { sessionId?: string | null; terminalId?: string | null }) =>
+              sameSession(a) && typeof a.terminalId === 'string' && !!a.terminalId
+            let focusable = agents?.find(matchesTab)
             const online = !!agents?.some(sameSession)
+            // A new tab may be online before Orca assigns its terminal handle.
+            // Request handles, then match again by session ID only, never by title.
+            if (exact && online && !focusable && orca.host.has?.('terminal.list')) {
+              await orca.host.call('terminal.list', { workspaceId: target.workspace })
+              const afterHandles = stopReason()
+              if (afterHandles) return { ok: false, reason: afterHandles }
+              const fresh = await orca.host.call('agents.list', { workspaceId: target.workspace })
+              const afterRefresh = stopReason()
+              if (afterRefresh) return { ok: false, reason: afterRefresh }
+              focusable = fresh.agents.find(matchesTab)
+            }
             if (focusable?.terminalId) {
               const res = (await orca.host.call('terminal.focus', {
                 terminalId: focusable.terminalId
@@ -979,6 +1013,7 @@ export function start(
             }
           }
         }
+        if (exact) return { ok: false, reason: 'not_found' }
         const beforeFallback = stopReason()
         if (beforeFallback) return { ok: false, reason: beforeFallback }
         const opened = await openWorkspace(target.workspace, !hasChatId)
@@ -1040,7 +1075,9 @@ export function start(
       req.kind,
       typeof req.botId === 'string' ? req.botId : '',
       typeof req.groupId === 'string' ? req.groupId : '',
-      typeof req.chatId === 'string' ? req.chatId : ''
+      typeof req.chatId === 'string' ? req.chatId : '',
+      req.exact === true,
+      typeof req.itemUid === 'string' ? req.itemUid : null
     ])
     if (!activeJump) {
       const { waiter, promise } = createJumpWaiter(signal)

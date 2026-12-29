@@ -9,7 +9,7 @@ import {
   type TopoEdge,
   type TopoNode
 } from './topology.ts'
-import type { PluginPanelEvents } from 'orca'
+import type { PluginPanelEvents, PluginRequests } from 'orca'
 import {
   activeNeeds,
   activity,
@@ -1438,18 +1438,8 @@ function dismissAllReplies(version: string) {
   render()
 }
 let latestJump = 0
-async function jumpTo(req: {
-  kind: 'bot' | 'group' | 'chat'
-  botId?: string
-  groupId?: string
-  chatId?: string
-}) {
-  const payload: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
-    kind: req.kind
-  }
-  if (req.botId) payload.botId = req.botId
-  if (req.groupId) payload.groupId = req.groupId
-  if (req.chatId) payload.chatId = req.chatId
+type JumpTarget = PluginRequests['attendance.jump']['input']
+async function jumpTo(payload: JumpTarget) {
   const request = ++latestJump
   const notify = (key: Key) => toast(key, 'jump')
   try {
@@ -2060,7 +2050,11 @@ function topoNode(node: TopoNode, style: string) {
     : !task && node.reply
       ? `type="button" ${jumpAttrsForReply(node.reply)}`
       : jumpAttrs(node.jump)
-  const taskKey = task ? ` data-topo-task="${node.number}"` : ''
+  const taskKey = task ? ` data-topo-task="${node.number}" data-item-uid="${esc(node.uid)}"` : ''
+  const tab = node.kind === 'chat' && node.tab
+  const tabLabel = tab ? t(tab === 'current' ? 'topoCurrentTab' : 'topoOpenTab') : ''
+  const tabAttrs = tab ? ` data-tab="${tab}"` + (tab === 'current' ? ' aria-current="true"' : '') : ''
+  const tabTag = tab ? `<span class="topo-tab">${esc(tabLabel)}</span>` : ''
   const tag = attrs ? 'button' : 'div'
   const prefix = root
     ? avatar(book.bots.find((b) => b.id === node.botId))
@@ -2084,11 +2078,14 @@ function topoNode(node: TopoNode, style: string) {
       : `<span class="topo-host" title="${esc(displayHost(host))}">${esc(hostName(host, book.hostNames, ui, true))}</span>`
   const more =
     root && node.more ? `<span class="topo-more">${t('topoMore', { count: node.more })}</span>` : ''
-  const title = [node.name, label, pending, !root && node.jump && t('topoJumpHint')].filter(Boolean).join(' · ')
-  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${taskKey}
+  const hint = task
+    ? t(node.jump ? 'topoItemChat' : 'topoMissingChat')
+    : !root && node.jump && t('topoJumpHint')
+  const title = [node.name, label, pending, tabLabel, hint].filter(Boolean).join(' · ')
+  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${taskKey}${tabAttrs}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
-    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${badge}${more}${timer}</span>
+    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}</span>
   </${tag}>`
 }
 function topoEdge(edge: TopoEdge, index: number) {
@@ -3083,18 +3080,24 @@ function handleInteractiveAction(e: MouseEvent) {
   }
   if (el.dataset.jumpKind) {
     const kind = el.dataset.jumpKind as 'bot' | 'group' | 'chat'
-    const { dismissReply: key, dismissEnd: end } = el.dataset
     const fromGraph = topoView.contains(el)
-    if (key && end && !fromGraph) dismissReply(key, Number(end))
-    const req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
-      kind
-    }
+    const req: JumpTarget = { kind }
     if (el.dataset.jumpBot) req.botId = el.dataset.jumpBot
     if (el.dataset.jumpGroup) req.groupId = el.dataset.jumpGroup
     if (el.dataset.jumpChat) req.chatId = el.dataset.jumpChat
+    if (fromGraph && kind === 'chat' && !el.classList.contains('topo-worker')) {
+      req.exact = true
+      if (el.dataset.itemUid) req.itemUid = el.dataset.itemUid
+    }
+    const ownerReply = req.itemUid
+      ? currentUnreadReplies.find((r) => r.bot === req.botId && r.sid === req.chatId)
+      : undefined
+    const key = el.dataset.dismissReply ?? ownerReply?.key
+    const end = Number(el.dataset.dismissEnd ?? ownerReply?.end)
+    if (key && end && !fromGraph) dismissReply(key, end)
     // A failed jump or a workspace fallback does not show the unread chat.
     void jumpTo(req).then((opened) => {
-      if (opened && fromGraph && key && end) dismissReply(key, Number(end))
+      if (opened && fromGraph && key && end) dismissReply(key, end)
     })
     return true
   }
@@ -3620,6 +3623,7 @@ async function sync(manual = false, open = false) {
     try {
       const saved = await unpack(await orca.storage.get('attendance.v1'))
       delete saved.activeItems
+      delete saved.openChats
       delete saved.sessionMeta
       delete saved.peerWorkerTitles
       if (n === revision && saved.at >= book.at) {

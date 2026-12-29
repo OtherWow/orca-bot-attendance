@@ -4,6 +4,7 @@ import {
   type Book,
   type BotTask,
   type Identity,
+  type OpenChat,
   type Row,
   type Session,
   type UnreadReply
@@ -24,6 +25,7 @@ type Root = {
 type Task = {
   id: string
   kind: 'task'
+  uid: string
   name: string
   number: number
   status: BotTask['status']
@@ -34,6 +36,7 @@ type Exec = {
   kind: 'worker' | 'chat'
   taskIds: string[]
   reply?: UnreadReply
+  tab?: 'open' | 'current'
   name: string
   status: 'working' | 'waiting' | 'blocked' | 'idle' | 'unread' | 'unknown'
   host: string
@@ -70,7 +73,8 @@ export function buildBotTopology(
   groupFilter: string,
   now: number,
   ui = english,
-  replies: readonly UnreadReply[] = []
+  replies: readonly UnreadReply[] = [],
+  tabs: readonly OpenChat[] = []
 ): BotTopology | null {
   const local = row.bot.host === 'local'
   const items = local
@@ -81,7 +85,8 @@ export function buildBotTopology(
   const unread = local
     ? replies.filter((r) => r.bot === row.bot.id && r.sid && (!groupFilter || r.group === groupFilter))
     : []
-  if (!items.length && !row.active.length && !row.waiting.length && !unread.length) return null
+  const opened = local && !groupFilter ? tabs.filter((c) => c.bot === row.bot.id && c.sid) : []
+  if (!items.length && !row.active.length && !row.waiting.length && !unread.length && !opened.length) return null
 
   const jump = (group: string, chatId: string): Jump =>
     group && group !== '?' && book.groups.some((g) => g.id === group && g.workspace)
@@ -91,6 +96,7 @@ export function buildBotTopology(
   const tasks: Task[] = visible.map((item, i) => ({
     id: 'task-' + i,
     kind: 'task',
+    uid: item.uid,
     name: displayName(item.title) || '#' + item.number,
     number: item.number,
     status: item.status,
@@ -102,11 +108,13 @@ export function buildBotTopology(
   const sessions = new Map<string, Exec>()
   const byChat = new Map(visible.map((item) => [item.chatId, item]))
   const byReply = new Map(unread.map((r) => [r.sid, r]))
+  const byTab = new Map(opened.map((c) => [c.sid, c]))
   function add(s: Identity & Partial<Session>, status: Exec['status']) {
     if (sessions.has(s.sid)) return
     const meta = local && status !== 'idle' && status !== 'unread' ? book.sessionMeta?.[s.sid] : undefined
     const owner = byChat.get(s.sid)
     const reply = !s.worker ? byReply.get(s.sid) : undefined
+    const tab = !s.worker && !s.group ? byTab.get(s.sid) : undefined
     const taskIds: string[] = []
     if (s.worker && meta) {
       const { itemUid, dispatch } = meta
@@ -126,10 +134,11 @@ export function buildBotTopology(
       ? displayName(local ? meta?.title : book.peerWorkerTitles?.[peerWorkerKey(s)]) || ui.t('topoWorker')
       : grouped
         ? displayName(book.groups.find((g) => g.id === s.group)?.name) || ui.t('topoGroupChat')
-        : displayName(meta?.title) ||
+        : displayName(tab?.title) ||
+          displayName(meta?.title) ||
           displayName(owner?.chatTitle) ||
           displayName(reply?.title) ||
-          ui.t(owner?.homeChat === false ? 'topoChatTag' : 'topoDirectChat')
+          ui.t((tab?.homeChat ?? owner?.homeChat) === false ? 'topoChatTag' : 'topoDirectChat')
     const since = s.since || s.at || 0
     sessions.set(s.sid, {
       id: 'exec-' + sessions.size,
@@ -141,6 +150,7 @@ export function buildBotTopology(
       status,
       since: since > 0 && since <= now ? since : 0,
       ...(reply ? { reply } : {}),
+      ...(tab ? { tab: tab.current ? 'current' : 'open' } : {}),
       ...(local ? { jump: jump(s.group, s.sid) } : {})
     })
   }
@@ -156,9 +166,12 @@ export function buildBotTopology(
   )
   // Do not let the live-card cap turn a real chat into an idle one or
   // detach a visible item. Unread replies use the same scope as the badge.
-  const execs = live.filter((s, i) => i < execLimit || (s.kind === 'chat' && (s.taskIds.length || s.reply)))
+  const execs = live.filter(
+    (s, i) => i < execLimit || (s.kind === 'chat' && (s.taskIds.length || s.reply || s.tab))
+  )
   const overflowExecs = live.length - execs.length
   for (const reply of unread) add(reply, 'unread')
+  for (const { bot, sid } of opened) add({ bot, sid, group: '' }, 'idle')
   for (const { bot, chatId: sid, group } of visible) {
     if (sid) add({ bot, sid, group }, 'idle')
   }
@@ -227,7 +240,7 @@ export function buildGlobalTopology(
   let tasks = 0
   let execs = 0
   for (const row of rows) {
-    const lane = buildBotTopology(row, book, groupFilter, now, ui, replies)
+    const lane = buildBotTopology(row, book, groupFilter, now, ui, replies, book.openChats)
     if (!lane) {
       const list = row.state === 'unknown' ? unknown : idle
       list.push(botNode(row))

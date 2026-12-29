@@ -3444,6 +3444,226 @@ test('avatar bridge requires a current local bot and revision and ignores panel-
   })
 })
 
+test('confirmed local deletion retires the roster and active references but preserves work history', async () => {
+  const b = empty()
+  const x = input()
+  const item = { uid: 'one', botId: 'b', chatId: solo, number: 1 }
+  x.needsYou = [{ ...item, start: t, end: 0 }]
+  x.activeItems = [{ ...item, status: 'needs_you' }]
+  x.turns = [{ ...native(), sid: solo, convName: 'private' }]
+  x.openChats = [{ bot: a.bot, sid: solo, homeChat: true }]
+  syncLocal(b, x, t)
+  b.history = [span(t - 5000, t - 3000)]
+  b.pauses = [span(t - 3000, t - 2000)]
+  b.liveOnly = [{ ...a, seen: t }]
+  b.unreadReplies = [{ ...a, key: 'reply', end: t, ackAt: 0 }]
+  const peer = { ...b.bots[0], host: 'peer', id: 'peer/b' }
+  b.bots.push(peer)
+  const remaining = x.roster!.slice(1)
+  const snapshot = { ...x, roster: remaining, turns: null, openChats: undefined }
+  for (const data of [{ ...snapshot, roster: null }, { ...snapshot, rosterPartial: true }]) {
+    syncLocal(b, data, t + 1)
+    assert.equal(b.bots.length, 3)
+    assert.equal(b.sessions.length, 1)
+    assert.equal(b.needsYou?.length, 1)
+  }
+  syncLocal(b, { ...snapshot, rosterPartial: true, turns: [] }, t + 2)
+  assert.equal(b.bots.find((bot) => bot.id === a.bot)?.ok, false)
+  syncLocal(b, x, t + 3)
+  assert.ok(b.sessions.length && b.sessionMeta?.[solo] && b.groups[0].members.includes(a.bot))
+  syncLocal(b, snapshot, t + 4)
+  assert.deepEqual(b.bots.map((bot) => bot.id), ['local/c', peer.id])
+  assert.deepEqual(b.groups[0].members, ['local/c'])
+  assert.equal(b.sessionMeta?.[solo], undefined)
+  for (const rows of [b.sessions, b.needsYou, b.activeItems, b.unreadReplies, b.liveOnly, b.openChats])
+    assert.equal(rows?.length ?? 0, 0)
+  syncLocal(b, { ...snapshot, turns: x.turns }, t + 5)
+  assert.deepEqual(b.bots.map((bot) => bot.id), ['local/c', peer.id])
+  assert.equal(b.sessions.length + b.needsYou!.length + b.activeItems!.length, 0)
+  assert.equal(statusBarSummary(b, t + 5, { host: 'local' }).total, 1)
+  const { deflateRawSync } = await import('node:zlib')
+  const restored = restore(deflateRawSync(JSON.stringify(persistable(b))).toString('base64'))
+  assert.deepEqual(restored.bots.map((bot) => bot.id), ['local/c', peer.id])
+  assert.deepEqual(restored.history, [span(t - 5000, t - 3000)])
+  assert.deepEqual(restored.pauses, b.pauses)
+  syncLocal(restored, { ...snapshot, turns: [], roster: [] }, t + 6)
+  assert.deepEqual(restored.bots.map((bot) => bot.id), [peer.id])
+})
+
+test('absent, broken or partially readable roster documents do not certify deletion', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const sample = { id: 'b', hostId: 'local', folderWorkspaceId: testId(1) }
+    const read = source.localReader()
+    assert.equal((await read(true)).rosterPartial, true)
+    put.run('bots', JSON.stringify([sample]))
+    assert.equal((await read(true)).rosterPartial, false)
+    const invalid = ['{', '{}', '[null]', '[{}]', '[1]', '[{"hostId":12}]', '[{"hostId":"local","id":"bad"}]']
+    for (const bad of invalid) {
+      put.run('botsNewerAgents', bad)
+      const partial = await read(true)
+      assert.equal(partial.rosterPartial, true)
+      assert.deepEqual(partial.roster?.map((b) => b.id), ['b'])
+    }
+    put.run('botsNewerAgents', '[]')
+    put.run('bots', JSON.stringify([{ ...sample, hostId: 'remote' }]))
+    const remoteOnly = await read(true)
+    assert.equal(remoteOnly.rosterPartial, false)
+    assert.deepEqual(remoteOnly.roster, [])
+    put.run('bots', '[]')
+    const empty = await read(true)
+    assert.equal(empty.rosterPartial, false)
+    assert.deepEqual(empty.roster, [])
+  })
+})
+
+test('only local chat tabs of the selected Bot workspace enter the topology, never the ledger', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const workspace = 'folder:' + testId(1), other = 'folder:' + testId(2)
+    put.run('bots', JSON.stringify([
+      { id: 'b', name: 'A', hostId: 'local', folderWorkspaceId: testId(1), chatSessionId: solo },
+      { id: 'c', name: 'B', hostId: 'local', folderWorkspaceId: testId(2) }
+    ]))
+    const tab = (id: string, worktreeId = workspace) => ({
+      contentType: 'agent-session', worktreeId, executionHostId: 'local',
+      id: 'structured-agent-session-' + id, entityId: id, label: 'Private tab', unrelated: 'ignored'
+    })
+    const selected = { ...tab(testId(7)), customLabel: 'Renamed   tab' }
+    const ws = {
+      activeWorkspaceKey: workspace,
+      activeWorktreeId: other,
+      activeTabIdByWorktree: { [workspace]: selected.id },
+      unifiedTabs: {
+        [workspace]: [
+          { ...tab(solo), label: 'Home' }, tab(testId(8)), selected, tab(testId(7)),
+          { ...tab(testId(4)), contentType: 'room' }, { ...tab(testId(5)), contentType: 'editor' },
+          { ...tab(testId(3)), executionHostId: 'peer' }, tab(testId(2), other), tab('invalid')
+        ],
+        [other]: [tab(testId(9), other)]
+      }
+    }
+    const set = (value: unknown) => put.run('workspaceSession', JSON.stringify(value))
+    set(ws)
+    const read = source.localReader()
+    const data = await read(true)
+    assert.deepEqual(data.openChats, [
+      { bot: a.bot, sid: solo, homeChat: true },
+      { bot: a.bot, sid: testId(8), homeChat: false, title: 'Private tab' },
+      { bot: a.bot, sid: testId(7), homeChat: false, current: true, title: 'Renamed tab' }
+    ])
+    const b = empty()
+    syncLocal(b, { ...data, turns: [] }, t)
+    assert.deepEqual(b.openChats, data.openChats)
+    const { deflateRawSync } = await import('node:zlib')
+    assert.equal('openChats' in persistable(b), false)
+    assert.equal('openChats' in restore(deflateRawSync(JSON.stringify(b)).toString('base64')), false)
+    set({ ...ws, activeWorkspaceKey: undefined, activeTabId: tab(testId(9)).id })
+    assert.deepEqual((await read(false, true)).openChats, [
+      { bot: 'local/c', sid: testId(9), homeChat: false, current: true, title: 'Private tab' }
+    ])
+    for (const update of [
+      { activeWorkspaceExecutionHostId: 'peer' }, { activeWorkspaceKey: 'project:elsewhere' },
+      { unifiedTabs: {} }, { unifiedTabs: { [workspace]: [] } }
+    ]) {
+      set({ ...ws, ...update })
+      assert.deepEqual(await source.readOpenChats(data.roster!), [])
+    }
+    syncLocal(b, { ...data, turns: [], openChats: [] }, t + 1)
+    assert.equal(b.openChats, undefined)
+    put.run('workspaceSession', '{')
+    const bad = await read(true)
+    assert.equal(bad.openChats, null)
+    assert.equal(bad.rosterPartial, false)
+  })
+})
+
+test('opening, switching and closing Bot tabs updates the panel without refreshing or starting a turn', async () => {
+  await withProfile(async (db, _file, { source, worker }) => {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
+    const workspace = 'folder:' + testId(1)
+    const data = input()
+    data.roster![0].workspace = workspace
+    const put = db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('workspaceSession',?)")
+    const save = (ids: string[], current?: string) => put.run(JSON.stringify({
+      activeWorkspaceKey: workspace,
+      activeTabIdByWorktree: { [workspace]: current },
+      unifiedTabs: { [workspace]: ids.map((id) => ({ id, entityId: id, contentType: 'agent-session' })) }
+    }))
+    save([])
+    const host = mockHost()
+    let stop!: () => Promise<void>
+    const mounted = await mountWorker({
+      default(orca) {
+        stop = worker.start(
+          orca,
+          async (force, changed) => ({
+            ...data, openChats: force || changed ? await source.readOpenChats(data.roster!) : undefined
+          }),
+          () => t, 30_000, async () => data.page, undefined, source.readSidebarHost
+        )
+      },
+      deactivate: () => stop()
+    }, { host })
+    try {
+      const snapshot = () => mounted.request('attendance.read')
+      assert.equal((await snapshot()).openChats, undefined)
+      const ids = [solo, testId(8)]
+      for (const current of [...ids, undefined]) {
+        const posts = mounted.posts.length
+        save(current ? ids : [], current)
+        const deadline = Date.now() + 6000
+        let next = await snapshot()
+        while (Date.now() < deadline && next.openChats?.find((tab) => tab.current)?.sid !== current) {
+          await delay(50)
+          next = await snapshot()
+        }
+        assert.equal(next.openChats?.find((tab) => tab.current)?.sid, current)
+        assert.equal(next.openChats?.length ?? 0, current ? 2 : 0)
+        assert.equal(next.sessions.length + next.history.length, 0)
+        assert.ok(mounted.posts.length > posts)
+        assert.equal(restore(host.data().storage['attendance.v1']).openChats, undefined)
+      }
+    } finally {
+      await mounted.deactivate()
+    }
+  })
+})
+
+test('tabs, items, unread badges and running turns share one session without changing totals', () => {
+  const b = empty()
+  syncLocal(b, input(), t)
+  const opened = [solo, testId(7), testId(8)].map((id) => ({
+    bot: a.bot, sid: id, homeChat: id === solo, current: id === testId(7), title: 'Same name'
+  }))
+  b.openChats = opened
+  const graph = () => buildGlobalTopology([row(b, t)], b, '', t)
+  const idle = graph()
+  assert.equal(idle.idle.length, 0)
+  assert.equal(idle.lanes[0].execs.length, 3)
+  assert.equal(idle.lanes[0].execs.filter((node) => node.tab === 'current').length, 1)
+  assert.equal(idle.execs + idle.tasks + row(b, t).elapsed + row(b, t).today, 0)
+  assert.equal(buildGlobalTopology([row(b, t)], b, a.group, t).lanes.length, 0)
+  b.unreadReplies = [{ bot: a.bot, sid: solo, group: '', key: 'unread', end: t, ackAt: 0 }]
+  b.activeItems = [{ bot: a.bot, group: '', status: 'needs_you', uid: 'item', number: 1, chatId: solo }]
+  b.sessions = [{ ...run().sessions[0], group: '', sid: testId(7) }]
+  const mixed = graph()
+  assert.equal(mixed.execs, 1)
+  const lane = mixed.lanes[0]
+  assert.equal(lane.execs.length, 3)
+  const owner = lane.execs.find((node) => node.reply)!
+  assert.deepEqual(owner.jump, lane.tasks[0].jump)
+  assert.deepEqual(owner.taskIds, [lane.tasks[0].id])
+  assert.equal(owner.status, 'unread')
+  assert.equal(lane.execs.find((node) => node.tab === 'current')?.status, 'working')
+  b.openChats = []
+  assert.equal(graph().lanes[0].execs.length, 2)
+  b.activeItems = []
+  b.unreadReplies = []
+  b.sessions = []
+  assert.equal(graph().idle.length, 1)
+})
+
 test('roster merges bots and botsNewerAgents, deduplicates with newer precedence, and ignores malformed or unreadable domains', async () => {
   await withProfile(async (db, _file, { source }) => {
     const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
@@ -9180,6 +9400,96 @@ test('syncLocal retains only active topology metadata across incremental reads a
   syncLocal(b, { ...data, turns: [], activeItems: [] }, t + 2000)
   assert.equal(b.sessionMeta, undefined)
   assert.deepEqual(b.activeItems, [])
+})
+
+test('topology clicks focus one exact tab or reopen its owner, never a different workspace', async () => {
+  const data = input()
+  const workspaceId = 'folder:' + testId(1)
+  data.roster![0].workspace = workspaceId
+  const first = { bot: a.bot, sid: solo, homeChat: true, title: 'Private name' }
+  const second = { ...first, sid: testId(7), homeChat: false, current: true }
+  data.openChats = [first, second]
+  const item = { botId: 'b', chatId: second.sid, uid: 'issue', status: 'waiting', number: 15 } as const
+  data.activeItems = [item]
+  const focused: unknown[] = [], reopened: string[] = [], workspaces: unknown[] = []
+  let focus = true, reopen = true, missingHandle = false
+  const host = mockHost({
+    results: {
+      'agents.list': (p: unknown) => {
+        workspaces.push(p)
+        return { agents: data.openChats!.map((c) => ({
+          sessionId: c.sid, terminalId: missingHandle && c.sid === second.sid ? null : 'pane-' + c.sid,
+          title: c.title ?? null,
+          agent: 'codex', state: 'done', stateStartedAt: t
+        })) }
+      },
+      'terminal.list': (p: unknown) => {
+        workspaces.push(p)
+        missingHandle = false
+        return { terminals: [], truncated: false }
+      },
+      'terminal.focus': (p: unknown) => {
+        focused.push(p)
+        return { focused: focus }
+      },
+      'workspace.open': (p: unknown) => {
+        focused.push(p)
+        return { opened: true }
+      }
+    }
+  })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker({
+    default(orca) {
+      stop = start(
+        orca, async () => data, () => t, 0,
+        async () => ({ hosts: ['local'], omitted: [], partial: false, rows: [] }),
+        undefined, undefined, undefined, undefined, undefined,
+        async (_ref, id) => {
+          reopened.push(id)
+          return { ok: reopen, focused: reopen }
+        }
+      )
+    }
+  }, { host })
+  try {
+    const req = { kind: 'chat' as const, botId: a.bot, chatId: second.sid, exact: true }
+    const toItem = { ...req, itemUid: item.uid }
+    const click = (r: typeof req & { itemUid?: string }) => worker.request('attendance.jump', r)
+    const snap = await worker.request('attendance.read')
+    assert.deepEqual(snap.openChats, data.openChats)
+    assert.equal(restore(host.data().storage['attendance.v1']).openChats, undefined)
+    assert.deepEqual(await click(req), { ok: true })
+    assert.deepEqual(await click(toItem), { ok: true })
+    assert.deepEqual(workspaces, [{ workspaceId }, { workspaceId }])
+    assert.deepEqual(focused.splice(0), Array(2).fill({ terminalId: 'pane-' + second.sid }))
+    assert.equal(reopened.length, 0)
+    missingHandle = true
+    assert.deepEqual(await click(req), { ok: true })
+    assert.deepEqual(focused.splice(0), [{ terminalId: 'pane-' + second.sid }])
+    focus = false
+    assert.equal((await click(req)).ok, false)
+    assert.deepEqual(focused.splice(0), [{ terminalId: 'pane-' + second.sid }])
+    assert.equal(reopened.length, 0)
+    data.openChats = [first]
+    await worker.request('attendance.refresh')
+    assert.deepEqual(await click(toItem), { ok: true })
+    assert.deepEqual(reopened.splice(0), [second.sid])
+    reopen = false
+    assert.equal((await click(toItem)).ok, false)
+    assert.deepEqual(reopened.splice(0), [second.sid])
+    data.activeItems = [{ ...item, chatId: first.sid }]
+    await worker.request('attendance.refresh')
+    assert.equal((await click(toItem)).ok, false)
+    assert.equal((await click({ ...req, chatId: '' })).ok, false)
+    assert.equal(reopened.length + focused.length, 0)
+    focus = true
+    assert.deepEqual(await click({ ...toItem, chatId: first.sid }), { ok: true })
+    assert.deepEqual(focused, [{ terminalId: 'pane-' + first.sid }])
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
 })
 
 test('live worker jumps focus the worktree, then prefer its workspace over Bot home', async () => {
