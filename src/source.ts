@@ -1203,35 +1203,36 @@ const shortTitle = (value: unknown) => cleanText(value).replace(/\s+/g, ' ').sli
 // into keyed parts. Select a single generation, even when all tabs are closed.
 // Only literal layout keys are used here. No other profile parts are loaded.
 const legacyTabs = `
-  SELECT workspace,
-         json_extract(payload,'$.unifiedTabs."'||workspace||'"') tabs,
-         json_extract(payload,'$.tabGroups."'||workspace||'"') groups,
-         json_extract(payload,'$.activeGroupIdByWorktree."'||workspace||'"') groupId,
-         coalesce(json_extract(payload,'$.activeTabIdByWorktree."'||workspace||'"'),
+  SELECT w.workspace,w.position,
+         w.workspace=a.selected AND coalesce(payload->>'$.activeWorkspaceExecutionHostId','local')='local' focused,
+         json_extract(payload,'$.unifiedTabs."'||w.workspace||'"') tabs,
+         json_extract(payload,'$.tabGroups."'||w.workspace||'"') groups,
+         json_extract(payload,'$.activeGroupIdByWorktree."'||w.workspace||'"') groupId,
+         coalesce(json_extract(payload,'$.activeTabIdByWorktree."'||w.workspace||'"'),
                   payload->>'$.activeTabId') activeId
   FROM (
-    SELECT payload, coalesce(nullif(payload->>'$.activeWorkspaceKey',''),payload->>'$.activeWorktreeId') workspace
+    SELECT payload, coalesce(nullif(payload->>'$.activeWorkspaceKey',''),payload->>'$.activeWorktreeId') selected
     FROM profile_state_documents WHERE domain='workspaceSession' AND NOT (SELECT useParts FROM storage)
-      AND coalesce(payload->>'$.activeWorkspaceExecutionHostId','local')='local'
-  )`
+  ) a CROSS JOIN requested w`
 
 const splitTabs = `
-  SELECT a.workspace, t.payload tabs, g.payload groups, f.payload->>'$' groupId,
+  SELECT w.workspace,w.position,
+         w.workspace=a.selected AND coalesce(a.host,'local')='local' focused,
+         t.payload tabs, g.payload groups, f.payload->>'$' groupId,
          coalesce(s.payload->>'$',a.activeId) activeId
   FROM (
     SELECT coalesce(nullif(max(CASE WHEN part_key='["activeWorkspaceKey"]' THEN payload->>'$' END),''),
-                    max(CASE WHEN part_key='["activeWorktreeId"]' THEN payload->>'$' END)) workspace,
+                    max(CASE WHEN part_key='["activeWorktreeId"]' THEN payload->>'$' END)) selected,
            max(CASE WHEN part_key='["activeWorkspaceExecutionHostId"]' THEN payload->>'$' END) host,
            max(CASE WHEN part_key='["activeTabId"]' THEN payload->>'$' END) activeId
     FROM parts WHERE part_key IN (
       '["activeWorkspaceKey"]','["activeWorktreeId"]','["activeWorkspaceExecutionHostId"]','["activeTabId"]'
     )
-  ) a
-  JOIN parts t ON t.part_key=json_array('unifiedTabs',a.workspace)
-  LEFT JOIN parts g ON g.part_key=json_array('tabGroups',a.workspace)
-  LEFT JOIN parts f ON f.part_key=json_array('activeGroupIdByWorktree',a.workspace)
-  LEFT JOIN parts s ON s.part_key=json_array('activeTabIdByWorktree',a.workspace)
-  WHERE coalesce(a.host,'local')='local'`
+  ) a CROSS JOIN requested w
+  CROSS JOIN parts t ON t.part_key=json_array('unifiedTabs',w.workspace)
+  LEFT JOIN parts g ON g.part_key=json_array('tabGroups',w.workspace)
+  LEFT JOIN parts f ON f.part_key=json_array('activeGroupIdByWorktree',w.workspace)
+  LEFT JOIN parts s ON s.part_key=json_array('activeTabIdByWorktree',w.workspace)`
 
 async function workspaceTabSource(db: string) {
   const schema = await sql<{ name: string }>(
@@ -1248,67 +1249,110 @@ async function workspaceTabSource(db: string) {
     : `SELECT 1 FROM profile_state_document_parts WHERE domain='workspaceSession'`
   return `storage(useParts) AS (SELECT EXISTS(${current})),
     parts AS NOT MATERIALIZED (
-      SELECT part_key,payload FROM profile_state_document_parts
-      WHERE domain='workspaceSession' AND (SELECT useParts FROM storage)
+      SELECT part_key,CASE WHEN json_valid(payload) THEN payload END payload
+      FROM profile_state_document_parts WHERE domain='workspaceSession' AND (SELECT useParts FROM storage)
     ),
-    layout AS (${splitTabs} UNION ALL ${legacyTabs})`
+    layout AS MATERIALIZED (${splitTabs} UNION ALL ${legacyTabs})`
 }
 
-// Orca retains tabs for background workspaces as well. Project only the tab
-// identities and display labels visible in the active local Bot workspace.
-export async function readOpenChats(
-  bots: readonly Pick<Roster, 'id' | 'workspace' | 'home'>[]
-): Promise<OpenChat[]> {
-  if (!bots.length) return []
+type ChatOwner = Pick<Roster, 'id' | 'workspace' | 'home'>
+type ChatTab = OpenChat & { workspace: string; label: string; custom: string }
+type ChatName = { sid: string; workspace: string; title: string | null }
+
+// Resolve only display names for known sessions. A saved tab label can still be
+// the provider default after the sidebar and tab strip have adopted the name.
+async function chatNames(baseRoot: string, wanted: Set<string>) {
+  if (!wanted.size) return new Map<string, ChatName>()
+  const names = await querySqlite<ChatName>(
+    join(baseRoot, 'agent-session-domain.db'),
+    `SELECT session_id sid, record_json->>'$.location.workspaceId' workspace,
+       substr(record_json->>'$.conversationName',1,80) title
+     FROM agent_session_records WHERE session_id IN (SELECT value FROM json_each(?))
+       AND json_valid(record_json) AND record_json->>'$.location.executionHostId'='local'`,
+    [JSON.stringify([...wanted])]
+  ).catch(() => [])
+  return new Map(names.map((n) => [n.sid, n]))
+}
+
+// Only the foreground workspace can supply a current tab. Background workspaces
+// also keep real open tabs, including after the user switches to a different Bot.
+async function readTabLayout(bots: readonly ChatOwner[]): Promise<ChatTab[]> {
+  const owners = new Map<string, ChatOwner | null>()
+  for (const bot of bots) {
+    if (!bot.workspace) continue
+    owners.set(bot.workspace, owners.has(bot.workspace) ? null : bot)
+  }
+  const workspaces = [...owners.keys()].filter((key) => owners.get(key))
+  if (!workspaces.length) return []
   const db = await profileStatePath()
   const rows = await sql<{
     workspace: string
     sid: string
-    title: string | null
+    label: string | null
+    custom: string | null
+    focused: number | null
     current: number | null
   }>(
     db,
     `
-    WITH ${await workspaceTabSource(db)},
+    WITH requested AS (SELECT value workspace, key position FROM json_each(?)),
+    ${await workspaceTabSource(db)},
     active AS (
-      SELECT l.workspace,l.tabs,coalesce((
+      SELECT l.workspace,l.position,l.tabs,l.focused,CASE WHEN l.focused THEN coalesce((
         SELECT g.value->>'$.activeTabId' FROM json_each(l.groups) g
-        WHERE (g.value->>'$.id'=l.groupId OR (l.groupId IS NULL AND json_array_length(l.groups)=1))
+        WHERE g.type='object'
+          AND (g.value->>'$.id'=l.groupId OR (l.groupId IS NULL AND json_array_length(l.groups)=1))
           AND coalesce(g.value->>'$.worktreeId',l.workspace)=l.workspace
         LIMIT 1
-      ),l.activeId) activeId
-      FROM layout l WHERE l.workspace IN (SELECT value FROM json_each(?))
+      ),l.activeId) END activeId
+      FROM layout l
     )
-    SELECT a.workspace, t.value->>'$.entityId' sid,
-           substr(coalesce(nullif(t.value->>'$.customLabel',''),t.value->>'$.label'),1,80) title,
+    SELECT a.workspace, t.value->>'$.entityId' sid, a.focused,
+           substr(t.value->>'$.customLabel',1,80) custom, substr(t.value->>'$.label',1,80) label,
            (t.value->>'$.id')=a.activeId current
     FROM active a JOIN json_each(a.tabs) t
     WHERE json_type(a.tabs)='array' AND t.type='object' AND t.value->>'$.contentType'='agent-session'
       AND coalesce(t.value->>'$.executionHostId','local')='local'
       AND coalesce(t.value->>'$.worktreeId',a.workspace)=a.workspace
-    ORDER BY t.key`,
-    [JSON.stringify(bots.map((b) => b.workspace))]
+    ORDER BY a.position,t.key`,
+    [JSON.stringify(workspaces)]
   )
-  if (!rows.length) return []
-  const owners = bots.filter((bot) => bot.workspace === rows[0].workspace)
-  if (owners.length !== 1) return []
-  const [owner] = owners
-  const chats = new Map<string, OpenChat>()
-  for (const { sid, title, current } of rows) {
-    if (!isReopenableLocalBotChatId(sid)) continue
-    const previous = chats.get(sid)
+  const tabs = new Map<string, ChatTab>()
+  for (const row of rows) {
+    const { workspace, sid, current } = row
+    const owner = owners.get(workspace)
+    if (!owner || !isReopenableLocalBotChatId(sid)) continue
+    const key = owner.id + '/' + sid
+    const previous = tabs.get(key)
     if (previous && (previous.current || !current)) continue
-    const homeChat = sid === owner.home
-    const name = shortTitle(title)
-    chats.set(sid, {
+    tabs.set(key, {
       bot: 'local/' + owner.id,
       sid,
-      homeChat,
-      ...(name && !(homeChat && name === 'Home') ? { title: name } : {}),
+      workspace,
+      homeChat: sid === owner.home,
+      label: shortTitle(row.label),
+      custom: shortTitle(row.custom),
+      ...(row.focused ? { activeWorkspace: true } : {}),
       ...(current ? { current: true } : {})
     })
   }
-  return [...chats.values()]
+  return [...tabs.values()]
+}
+
+async function withTabNames(tabs: readonly ChatTab[]): Promise<OpenChat[]> {
+  const wanted = new Set(tabs.filter((t) => !t.homeChat && !t.custom).map((t) => t.sid))
+  const names = await chatNames(root, wanted)
+  return tabs.map(({ workspace, label, custom, ...chat }) => {
+    const record = names.get(chat.sid)
+    const name = !chat.homeChat && record?.workspace === workspace ? shortTitle(record.title) : ''
+    const title = custom || name || (label === 'Codex Chat' ? '' : label)
+    if (title && !(chat.homeChat && title === 'Home')) chat.title = title
+    return chat
+  })
+}
+
+export async function readOpenChats(bots: readonly ChatOwner[]): Promise<OpenChat[]> {
+  return withTabNames(await readTabLayout(bots))
 }
 
 export function buildActiveItems(rows: readonly ActiveItemRow[]): RawActiveItem[] {
@@ -1370,16 +1414,7 @@ export async function readActiveItems(
     item.homeChat = bot.home === item.chatId
     if (!item.homeChat && bot.workspace && sidPattern.test(item.chatId)) wanted.add(item.chatId)
   }
-  if (!wanted.size) return items
-  const names = await querySqlite<{ sid: string; workspace: string; title: string }>(
-    join(baseRoot, 'agent-session-domain.db'),
-    `SELECT session_id sid, record_json->>'$.location.workspaceId' workspace,
-       substr(record_json->>'$.conversationName',1,80) title
-     FROM agent_session_records WHERE session_id IN (SELECT value FROM json_each(?))
-       AND record_json->>'$.location.executionHostId'='local'`,
-    [JSON.stringify([...wanted])]
-  ).catch(() => [])
-  const byId = new Map(names.map((n) => [n.sid, n]))
+  const byId = await chatNames(baseRoot, wanted)
   for (const item of items) {
     const match = byId.get(item.chatId)
     if (match && match.workspace === byBot.get(item.botId)?.workspace && !item.homeChat) {
@@ -1909,6 +1944,7 @@ export function localReader() {
   let lastNames = 0,
     lastRead = 0,
     full = 0
+  let tabs: ChatTab[] | null = null
   let rosterData: Awaited<ReturnType<typeof rosterSnapshot>> | null = null,
     members: Member[] | null = null
   return async (force = false, profileChanged = false): Promise<Inputs> => {
@@ -1923,7 +1959,13 @@ export function localReader() {
       rosterData = await optional(rosterSnapshot())
     }
     const names = rosterData?.bots ?? null
-    const openChats = refresh || profileChanged ? optional(readOpenChats(names ?? [])) : undefined
+    // A generated conversation name can arrive in the journal with no profile
+    // change. Reuse the tab layout and refresh just the matching names.
+    async function readTabs() {
+      if (refresh || profileChanged || !tabs) tabs = await optional(readTabLayout(names ?? []))
+      return tabs && withTabNames(tabs)
+    }
+    const openChats = readTabs()
     // Always include unfinished turns. Replay the last minute on incremental reads,
     // periodically recheck older corrections, and reconcile all on wake or startup.
     const all = refresh || now - full >= 300_000 || now - lastRead > 60_000 || now < lastRead

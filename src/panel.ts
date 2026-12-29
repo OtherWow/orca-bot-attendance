@@ -6,6 +6,7 @@ import {
   layoutGlobalTopology,
   topologyDirection,
   type BotTopology,
+  type FoldedBot,
   type TopoEdge,
   type TopoNode
 } from './topology.ts'
@@ -1977,7 +1978,7 @@ function renderLiveList(topo: BotTopology, signature: string) {
     : ''
   return `<div class="profile-live-list" data-topo-sig="${esc(signature)}">${rows.join('')}${more}</div>`
 }
-function topoNode(node: TopoNode, style: string) {
+function topoNode(node: TopoNode, style: string, control = '') {
   const root = node.kind === 'bot'
   const task = node.kind === 'task'
   const status = root ? node.state : node.status
@@ -1993,7 +1994,7 @@ function topoNode(node: TopoNode, style: string) {
   const tabAttrs = tab ? ` data-tab="${tab}"` + (tab === 'current' ? ' aria-current="true"' : '') : ''
   const tabTag = tab ? `<span class="topo-tab">${esc(tabLabel)}</span>` : ''
   const tag = action ? 'button' : 'div'
-  // Keyboard focus highlights a lane. Folded roster entries have no edges or actions.
+  // Only lane roots receive keyboard focus. A folded Bot can have its own tab toggle.
   const attrs = action || (style ? 'tabindex="0"' : '')
   const botKey = root ? ` data-topo-bot="${esc(node.botId)}"` : ''
   const prefix = root
@@ -2025,7 +2026,7 @@ function topoNode(node: TopoNode, style: string) {
   return `<${tag} ${attrs} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${botKey}${taskKey}${tabAttrs}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
-    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}</span>
+    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}${control}</span>
   </${tag}>`
 }
 function topoEdge(edge: TopoEdge, index: number) {
@@ -2041,11 +2042,23 @@ function topoEdge(edge: TopoEdge, index: number) {
   return `<g class="topo-edge-group topo-${kind}${tone}" data-from="${from}" data-to="${to}">
     <path id="${id}" d="${d}"${marker}/><circle r="2" cx="${x1}" cy="${y1}"/>${pulse}</g>`
 }
-function foldedBots(group: 'idle' | 'unknown', bots: BotTopology['bot'][]) {
+const expandedTabs = new Set<string>()
+function foldedBots(group: 'idle' | 'unknown', bots: FoldedBot[]) {
   if (!bots.length) return ''
   const expanded = topoView.querySelector<HTMLDetailsElement>(`details[data-group="${group}"]`)?.open
   const title = t(group === 'idle' ? 'topoIdleBots' : 'topoUnknownBots', { count: bots.length })
-  const cards = bots.map((bot, i) => topoNode({ ...bot, id: group + '-' + i }, '')).join('')
+  const cards = bots.map((bot, i) => {
+    const id = group + '-' + i
+    const tabs = bot.openTabs
+    if (!tabs?.length) return topoNode({ ...bot, id }, '')
+    const open = expandedTabs.has(bot.botId)
+    const count = t('topoOpenCount', { count: tabs.length })
+    const control = `<button type="button" class="topo-open-count" data-tabs-for="${esc(bot.botId)}"
+      aria-label="${esc(bot.name + ' · ' + count)}" aria-controls="${id}-tabs" aria-expanded="${open}">${esc(count)}${icon('down')}</button>`
+    const list = open ? tabs.map((tab) => topoNode({ ...tab, id: id + '-' + tab.id }, '')).join('') : ''
+    return topoNode({ ...bot, id }, '', control) +
+      `<div id="${id}-tabs" class="topo-grid topo-open-list" role="group" aria-label="${esc(bot.name)}"${open ? '' : ' hidden'}>${list}</div>`
+  }).join('')
   return `<details class="topo-roster" data-group="${group}"${expanded ? ' open' : ''}>
     <summary data-roster="${group}">${icon('down')}${esc(title)}</summary>
     <div class="topo-grid">${cards}</div>
@@ -2057,6 +2070,7 @@ function renderTopology(rows: Row[]) {
   const direction = topologyDirection(graph, containerWidth)
   const signature = JSON.stringify([
     graph,
+    [...expandedTabs],
     rows.map((r) => [r.bot.avatar, r.bot.agent]),
     ui.locale,
     book.hostNames,
@@ -2094,7 +2108,7 @@ function renderTopology(rows: Row[]) {
   topoView.innerHTML = stage + foldedBots('unknown', graph.unknown) + foldedBots('idle', graph.idle)
   if (focused) {
     // A chat and several item cards can all open the same window.
-    const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster']
+    const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster', 'tabsFor']
     const replacement = Array.from(topoView.querySelectorAll<HTMLElement>(focusable)).find((el) =>
       keys.every((key) => el.dataset[key] === focused.dataset[key])
     )
@@ -2950,7 +2964,7 @@ unreadPillEl.onclick = (e) => {
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-switch-view],[data-workflow],#workflowCurrent'
+    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-tabs-for],[data-switch-view],[data-workflow],#workflowCurrent'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
@@ -2999,6 +3013,12 @@ function handleInteractiveAction(e: MouseEvent) {
   if (el.dataset.switchView === 'gantt' || el.dataset.switchView === 'topology') {
     viewMode.set(el.dataset.switchView)
     $('viewSwitch').querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()
+    return true
+  }
+  if (el.dataset.tabsFor) {
+    const bot = el.dataset.tabsFor
+    if (!expandedTabs.delete(bot)) expandedTabs.add(bot)
+    renderTopology(visibleRows)
     return true
   }
   if (el.dataset.openNeedsDrawer) {

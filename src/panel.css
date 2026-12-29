@@ -3224,6 +3224,26 @@ main:has(#filters:not([hidden])) #topoView {
   min-width: 0;
   height: 58px;
 }
+.topo-open-count {
+  margin-left: auto;
+  gap: 2px;
+  color: var(--sky);
+  font-size: 10.5px;
+  padding: 2px 3px;
+  border-radius: 4px;
+}
+.topo-open-count:hover {
+  background: var(--surface);
+}
+.topo-open-count[aria-expanded='false'] svg {
+  transform: rotate(-90deg);
+}
+.topo-open-list {
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 204px), 1fr));
+  border-left: 2px solid var(--sky);
+  padding-left: 8px;
+}
 .topo-roster summary:focus-visible,
 .topo-node:focus-visible,
 #topoView:focus-visible {

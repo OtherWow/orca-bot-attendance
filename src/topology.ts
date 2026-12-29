@@ -45,6 +45,7 @@ type Exec = {
   jump?: Jump
 }
 export type TopoNode = Root | Task | Exec
+export type FoldedBot = Root & { openTabs?: Exec[] }
 export type BotTopology = {
   bot: Root
   tasks: Task[]
@@ -135,6 +136,7 @@ export function buildBotTopology(
       : grouped
         ? displayName(book.groups.find((g) => g.id === s.group)?.name) || ui.t('topoGroupChat')
         : displayName(tab?.title) ||
+          (tab?.homeChat ? ui.t('topoDirectChat') : '') ||
           displayName(meta?.title) ||
           displayName(owner?.chatTitle) ||
           displayName(reply?.title) ||
@@ -235,15 +237,24 @@ export function buildGlobalTopology(
   replies: readonly UnreadReply[] = book.unreadReplies ?? []
 ) {
   const live = []
-  const idle: Root[] = []
-  const unknown: Root[] = []
+  const idle: FoldedBot[] = []
+  const unknown: FoldedBot[] = []
+  const foreground = new Set(
+    book.openChats?.filter((tab) => tab.activeWorkspace || tab.current).map((tab) => tab.bot)
+  )
   let tasks = 0
   let execs = 0
   for (const row of rows) {
     const lane = buildBotTopology(row, book, groupFilter, now, ui, replies, book.openChats)
-    if (!lane) {
+    // Open tabs alone do not promote a background Bot to a working lane.
+    const tabsOnly =
+      lane &&
+      !foreground.has(row.bot.id) &&
+      !lane.tasks.length &&
+      lane.execs.every((e) => e.status === 'idle' && e.tab === 'open')
+    if (!lane || tabsOnly) {
       const list = row.state === 'unknown' ? unknown : idle
-      list.push(botNode(row))
+      list.push(lane ? { ...lane.bot, openTabs: lane.execs } : botNode(row))
       continue
     }
     const running = lane.bot.activeCount > 0 || lane.tasks.some((t) => t.status === 'working')

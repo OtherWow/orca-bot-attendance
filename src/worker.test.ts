@@ -3517,7 +3517,7 @@ test('absent, broken or partially readable roster documents do not certify delet
   })
 })
 
-test('only local chat tabs of the selected Bot workspace enter the topology, never the ledger', async () => {
+test('all local Bot workspaces retain their tabs but only the foreground selection is current', async () => {
   await withProfile(async (db, _file, { source }) => {
     const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
     const workspace = 'folder:' + testId(1), other = 'folder:' + testId(2)
@@ -3547,10 +3547,15 @@ test('only local chat tabs of the selected Bot workspace enter the topology, nev
     set(ws)
     const read = source.localReader()
     const data = await read(true)
-    assert.deepEqual(data.openChats, [
+    const front = [
       { bot: a.bot, sid: solo, homeChat: true },
       { bot: a.bot, sid: testId(8), homeChat: false, title: 'Private tab' },
-      { bot: a.bot, sid: testId(7), homeChat: false, current: true, title: 'Renamed tab' }
+      { bot: a.bot, sid: testId(7), homeChat: false, title: 'Renamed tab' }
+    ]
+    const back = { bot: 'local/c', sid: testId(9), homeChat: false, title: 'Private tab' }
+    assert.deepEqual(data.openChats, [
+      ...front.map((chat, i) => ({ ...chat, activeWorkspace: true, ...(i === 2 ? { current: true } : {}) })),
+      back
     ])
     const b = empty()
     syncLocal(b, { ...data, turns: [] }, t)
@@ -3560,15 +3565,22 @@ test('only local chat tabs of the selected Bot workspace enter the topology, nev
     assert.equal('openChats' in restore(deflateRawSync(JSON.stringify(b)).toString('base64')), false)
     set({ ...ws, activeWorkspaceKey: undefined, activeTabId: tab(testId(9)).id })
     assert.deepEqual((await read(false, true)).openChats, [
-      { bot: 'local/c', sid: testId(9), homeChat: false, current: true, title: 'Private tab' }
+      ...front,
+      { ...back, activeWorkspace: true, current: true }
     ])
     for (const update of [
-      { activeWorkspaceExecutionHostId: 'peer' }, { activeWorkspaceKey: 'project:elsewhere' },
-      { unifiedTabs: {} }, { unifiedTabs: { [workspace]: [] } }
+      { activeWorkspaceExecutionHostId: 'peer' }, { activeWorkspaceKey: 'project:elsewhere' }
     ]) {
       set({ ...ws, ...update })
-      assert.deepEqual(await source.readOpenChats(data.roster!), [])
+      assert.deepEqual(await source.readOpenChats(data.roster!), [...front, back])
     }
+    set({ ...ws, unifiedTabs: { ...ws.unifiedTabs, [workspace]: [] } })
+    assert.deepEqual(await source.readOpenChats(data.roster!), [back])
+    set(ws)
+    const roster = data.roster!
+    assert.deepEqual(await source.readOpenChats([...roster, { ...roster[0], id: 'ambiguous' }]), [back])
+    set({ ...ws, unifiedTabs: {} })
+    assert.deepEqual(await source.readOpenChats(roster), [])
     syncLocal(b, { ...data, turns: [], openChats: [] }, t + 1)
     assert.equal(b.openChats, undefined)
     put.run('workspaceSession', '{')
@@ -3576,6 +3588,137 @@ test('only local chat tabs of the selected Bot workspace enter the topology, nev
     assert.equal(bad.openChats, null)
     assert.equal(bad.rosterPartial, false)
   })
+})
+
+test('open tabs use matching local conversation names and respect manual labels without storing titles', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const workspace = 'folder:' + testId(1)
+    const bot = { id: 'b', workspace, home: testId(10) }
+    const tab = (i: number, label: string, customLabel?: string) => ({
+      id: 'tab-' + i, entityId: testId(i), contentType: 'agent-session', label, customLabel
+    })
+    const tabs = [
+      tab(2, 'Codex Chat'), tab(3, 'Outdated title'), tab(4, 'Original', '   Chosen   label  '),
+      tab(5, 'Local 5'), tab(6, 'Local 6'), tab(7, 'Codex Chat'), tab(8, 'Fallback')
+    ]
+    db.prepare("INSERT INTO profile_state_documents VALUES ('workspaceSession',?)").run(JSON.stringify({
+      activeWorkspaceKey: workspace, activeTabId: tabs[0].id, unifiedTabs: { [workspace]: tabs }
+    }))
+    const records = new DatabaseSync(source.journalFile)
+    try {
+      records.exec('CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT)')
+      const write = records.prepare('INSERT OR REPLACE INTO agent_session_records VALUES (?, ?)')
+      const save = (i: number, title: string, ws = workspace, host = 'local') =>
+        write.run(testId(i), JSON.stringify({
+          conversationName: title, location: { workspaceId: ws, executionHostId: host },
+          unrelated: 'never send this field'
+        }))
+      save(2, 'Current   conversation')
+      save(3, 'Current   conversation')
+      save(4, 'Automatic')
+      save(5, 'Other workspace', 'folder:c')
+      save(6, 'Other host', workspace, 'remote')
+      save(9, 'Closed chat')
+      write.run(testId(8), '{')
+      const opened = await source.readOpenChats([bot])
+      assert.deepEqual(opened.map((c) => c.title), [
+        'Current conversation', 'Current conversation', 'Chosen label', 'Local 5', 'Local 6', undefined, 'Fallback'
+      ])
+      assert.equal(opened.filter((c) => c.current).length, 1)
+      assert.equal(opened[0].sid, testId(2))
+      const book = { ...empty(), openChats: opened }
+      assert.ok(!/never send|Other host|Other workspace|Closed chat/.test(JSON.stringify(opened)))
+      assert.equal('openChats' in persistable(book), false)
+      save(2, 'Updated ' + 'z'.repeat(110))
+      const renamed = await source.readOpenChats([bot])
+      assert.equal(renamed[0].title, 'Updated ' + 'z'.repeat(72))
+      assert.equal(renamed[1].title, 'Current conversation')
+    } finally {
+      records.close()
+    }
+  })
+})
+
+test('a conversation rename follows journal updates even when the open tab layout never changes', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT INTO profile_state_documents VALUES (?, ?)')
+    const workspace = 'folder:' + testId(1), sid = testId(2)
+    put.run('bots', JSON.stringify([
+      { id: 'b', name: 'A', hostId: 'local', folderWorkspaceId: testId(1), chatSessionId: solo }
+    ]))
+    put.run('workspaceSession', JSON.stringify({
+      activeWorkspaceKey: workspace,
+      activeTabId: 't',
+      unifiedTabs: { [workspace]: [{ id: 't', entityId: sid, contentType: 'agent-session', label: 'Codex Chat' }] }
+    }))
+    const groups = new DatabaseSync(source.dispatchFile)
+    try {
+      groups.exec('CREATE TABLE bot_groups(id TEXT PRIMARY KEY, record TEXT)')
+    } finally {
+      groups.close()
+    }
+    const records = new DatabaseSync(source.journalFile)
+    try {
+      records.exec('CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT)')
+      const write = records.prepare('INSERT OR REPLACE INTO agent_session_records VALUES (?, ?)')
+      const read = source.localReader()
+      const initial = await read(true)
+      assert.equal(initial.openChats?.length, 1)
+      assert.equal(initial.openChats?.[0].title, undefined)
+      for (const conversationName of ['First title', 'Renamed in place']) {
+        write.run(sid, JSON.stringify({ conversationName, location: { workspaceId: workspace, executionHostId: 'local' } }))
+        const next = await read()
+        assert.equal(next.roster, initial.roster)
+        assert.deepEqual(next.openChats, [{ ...initial.openChats![0], title: conversationName }])
+      }
+    } finally {
+      records.close()
+    }
+  })
+})
+
+test('switching workspaces keeps all tabs of busy Bots, collapses idle sets and follows closures', () => {
+  const b = empty()
+  syncLocal(b, input(), t)
+  const idle = row(b, t)
+  const other = { ...idle, bot: { ...idle.bot, id: 'local/other', name: 'Other' } }
+  const rows = [idle, other]
+  const first = [solo, testId(2), testId(3), testId(4)].map((sid) => ({
+    bot: a.bot, sid, homeChat: sid === solo, ...(sid !== solo ? { title: 'Repeated' } : {})
+  }))
+  const second = [testId(5), testId(7)].map((sid) => ({ bot: other.bot.id, sid, homeChat: sid === testId(5) }))
+  const graph = () => buildGlobalTopology(rows, b, '', t, createI18n('zh-Hans'))
+  b.openChats = [...first.map((c, i) => ({ ...c, current: i === 3 })), ...second]
+  assert.deepEqual(graph().lanes.map((l) => l.execs.length), [4])
+  assert.equal(graph().idle[0].openTabs?.length, 2)
+  b.openChats = [...first, ...second.map((c, i) => ({ ...c, current: i === 1 }))]
+  const running = { ...run().sessions[0], bot: a.bot, sid: testId(3), group: '' }
+  const lane = () => graph().lanes.find((l) => l.bot.botId === a.bot)
+  rows[0] = { ...idle, active: [running], state: 'working' }
+  assert.equal(graph().execs, 1)
+  assert.equal(lane()?.execs.length, 4)
+  assert.equal(lane()?.execs.filter((s) => s.status === 'working').length, 1)
+  assert.ok(lane()?.execs.every((s) => s.tab === 'open'))
+  assert.equal(graph().lanes.flatMap((l) => l.execs).filter((s) => s.tab === 'current').length, 1)
+  rows[0] = idle
+  b.activeItems = [{ bot: a.bot, chatId: solo, group: '', status: 'needs_you', uid: 'i', number: 1 }]
+  assert.equal(lane()?.execs.length, 4)
+  assert.equal(lane()?.execs.find((s) => s.taskIds.length)?.name, '主聊天')
+  b.activeItems = []
+  b.unreadReplies = [{ bot: a.bot, group: '', sid: solo, key: 'a', end: t, ackAt: 0 }]
+  assert.equal(lane()?.execs.length, 4)
+  assert.equal(lane()?.execs.filter((e) => e.reply).length, 1)
+  b.openChats = b.openChats.filter((c) => c.sid !== testId(4))
+  assert.equal(lane()?.execs.length, 3)
+  b.unreadReplies = []
+  assert.equal(lane(), undefined)
+  assert.equal(graph().idle[0].openTabs?.length, 3)
+  assert.equal(graph().execs + graph().tasks, 0)
+  b.openChats = first.map((c) => ({ ...c, activeWorkspace: true }))
+  assert.equal(lane()?.execs.length, 4)
+  assert.ok(lane()?.execs.every((e) => e.tab === 'open'))
+  assert.equal(graph().idle[0].openTabs, undefined)
+  assert.equal(buildGlobalTopology(rows, b, a.group, t).lanes.length, 0)
 })
 
 test('current split workspace tabs override a stale legacy snapshot and follow the selected tab group', async () => {
@@ -3614,10 +3757,16 @@ test('current split workspace tabs override a stale legacy snapshot and follow t
     // Unrelated payloads are never parsed, even if the same document stores them.
     save.run(JSON.stringify(['unrelated', ws]), '{')
     const opened = await read()
+    const background = { bot: 'local/c', sid: stale.entityId, homeChat: true, title: 'Review' }
     assert.deepEqual(opened, [
-      { bot: a.bot, sid: solo, homeChat: true },
-      { bot: a.bot, sid: current.entityId, homeChat: false, title: 'Review', current: true }
+      { bot: a.bot, sid: solo, homeChat: true, activeWorkspace: true },
+      { bot: a.bot, sid: current.entityId, homeChat: false, title: 'Review', activeWorkspace: true, current: true },
+      background
     ])
+    // A malformed background layout cannot erase otherwise valid open chats.
+    save.run(JSON.stringify(['unifiedTabs', old]), '{')
+    assert.deepEqual(await read(), opened.slice(0, 2))
+    put(['unifiedTabs', old], [stale])
     const book = run()
     book.openChats = opened
     book.sessions = [{ ...book.sessions[0], sid: current.entityId, group: '' }]
@@ -3636,10 +3785,12 @@ test('current split workspace tabs override a stale legacy snapshot and follow t
     put(['activeGroupIdByWorktree', ws], 'right')
     assert.deepEqual((await read()).filter((c) => c.current).map((c) => c.sid), [secondary.entityId])
     put(['activeWorkspaceExecutionHostId'], 'peer')
-    assert.deepEqual(await read(), [])
+    const unfocused = await read()
+    assert.equal(unfocused.length, 4)
+    assert.ok(unfocused.every((c) => !c.current && !c.activeWorkspace))
     put(['activeWorkspaceExecutionHostId'], 'local')
     put(['unifiedTabs', ws], [])
-    assert.deepEqual(await read(), [])
+    assert.deepEqual(await read(), [background])
     db.exec("DELETE FROM profile_state_document_parts WHERE domain='workspaceSession'")
     assert.deepEqual(await read(), [])
   })

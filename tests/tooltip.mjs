@@ -713,6 +713,68 @@ try {
       assert.deepEqual(await page.evaluate(() => window.jump), {
         kind: 'chat', botId: bot, chatId: 'home', exact: true, itemUid: 'a'
       })
+      // Switch to a different Bot with two open chats. The first Bot has
+      // four tabs and one running session. Only the foreground tab is current.
+      const primary = [
+        ...tabs.map((t) => ({ ...t, current: false })),
+        { bot, sid: 'fourth', homeChat: false, title: '检查账户额度' }
+      ]
+      const background = [
+        { bot: local.id, sid: 'second-home', homeChat: true },
+        { bot: local.id, sid: 'second', homeChat: false, title: namesake }
+      ]
+      const twoBots = {
+        ...snapshot, bots: [...live.bots, local],
+        openChats: [...primary.map((c) => ({ ...c, current: c.sid === 'fourth' })), ...background]
+      }
+      await load(twoBots)
+      assert.equal(await current.locator('.topo-name').textContent(), '检查账户额度')
+      assert.equal(await stage.locator('button.topo-chat').count(), 4)
+      const switched = {
+        ...twoBots, openChats: [...primary, background[0], { ...background[1], current: true }]
+      }
+      await load(switched)
+      const oldTabs = stage.locator('.topo-chat[data-jump-bot="' + bot + '"]')
+      assert.equal(await stage.locator('button.topo-chat').count(), 6)
+      assert.equal(await oldTabs.count(), 4)
+      assert.deepEqual(await oldTabs.locator('.topo-tab').allTextContents(), Array(4).fill('已打开'))
+      assert.equal(await current.getAttribute('data-jump-chat'), 'second')
+      assert.equal(await stage.locator('.topo-elapsed').count(), 1)
+      await stage.locator('[data-jump-chat="fourth"]').click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'fourth', exact: true })
+      await current.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: local.id, chatId: 'second', exact: true })
+      await view.evaluate((el) => { el.scrollTop = 0 })
+      await checkTip(view)
+      await page.mouse.move(1, 1)
+      await page.screenshot({ path: '.dev/switched-' + width + '-' + (light ? 'light' : 'dark') + '.png' })
+      // A quiet background Bot stays in the roster. Its disclosure button
+      // exposes chat targets without making the Bot itself clickable.
+      const quiet = { ...switched, sessions: [], activeItems: [] }
+      await load(quiet)
+      const roster = view.locator('details[data-group="idle"]')
+      const more = roster.locator('[data-tabs-for="' + bot + '"]')
+      const list = roster.locator('.topo-open-list')
+      if (!(await roster.evaluate((el) => el.open))) await roster.locator('summary').click()
+      assert.equal(await more.getAttribute('aria-expanded'), 'false')
+      assert.equal(await list.locator('.topo-chat').count(), 0)
+      await more.click()
+      assert.equal(await more.getAttribute('aria-expanded'), 'true')
+      assert.equal(await list.locator('.topo-chat').count(), 4)
+      assert.equal(await page.locator('dialog[open]').count(), 0)
+      assert.equal(await list.locator('input').count(), 0)
+      await list.locator('[data-jump-chat="fourth"]').click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'fourth', exact: true })
+      await view.evaluate((el) => { el.scrollTop = 0 })
+      await page.mouse.move(1, 1)
+      await page.screenshot({ path: '.dev/background-tabs-' + width + '-' + (light ? 'light' : 'dark') + '.png' })
+      await load({ ...quiet, openChats: quiet.openChats.filter((c) => c.sid !== 'fourth') })
+      assert.equal(await list.locator('.topo-chat').count(), 3)
+      assert.equal(await view.locator('[data-jump-chat="fourth"]').count(), 0)
+      await more.press('Enter')
+      assert.equal(await more.getAttribute('aria-expanded'), 'false')
+      assert.ok(await more.evaluate((el) => el === document.activeElement))
+      await roster.locator('summary').click()
       await page.setViewportSize(size)
       await load(globalLive)
       await view.evaluate((el) => { el.scrollTop = 0 })

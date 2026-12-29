@@ -60,6 +60,7 @@ export type OpenChat = {
   sid: string
   homeChat: boolean
   title?: string
+  activeWorkspace?: boolean
   current?: boolean
 }
 export type BotTask = {
