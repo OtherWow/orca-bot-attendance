@@ -1,13 +1,18 @@
 // Cross-platform adapter for Orca (macOS & Windows).
 // No shell interpolation, credentials, raw CLI output buffers or database rows in logs.
 import { execFile } from 'node:child_process'
-import { join } from 'node:path'
-import { readFile } from 'node:fs/promises'
+import { basename, dirname, join } from 'node:path'
+import { homedir } from 'node:os'
+import { constants } from 'node:fs'
+import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
 import { childEnv, orcaDataDir, orcaPaths } from './entry.ts'
 import {
+  AVATAR_CHUNK,
+  HISTORY_LIMIT,
   RETENTION,
   UNREAD_WINDOW,
+  isAvatarEmoji,
   isFolderColor,
   validTime,
   type Bot,
@@ -167,8 +172,9 @@ export async function querySqlite<T>(
 const sql = <T>(db: string, query: string, params: readonly SqlParam[] = []) =>
   querySqlite<T>(join(root, db), query, params)
 
-type Roster = Pick<Bot, 'id' | 'name' | 'workspace' | 'agent' | 'model' | 'effort' | 'paused'> & {
+type Roster = Pick<Bot, 'id' | 'name' | 'workspace' | 'agent' | 'model' | 'effort' | 'paused' | 'avatar'> & {
   home: string
+  avatarFolder?: string
 }
 export type DirectoryEntry = Pick<Bot, 'id' | 'name' | 'agent' | 'paused' | 'specialty'> & { server: string }
 type Member = {
@@ -852,6 +858,83 @@ export async function readBotFolders(baseRoot = root): Promise<BotFolder[] | nul
     return null
   }
 }
+const botHomes = join(homedir(), '.orca', 'bots')
+const uploadRef = /^upload:[a-zA-Z0-9_-]{1,64}$/
+const mascotRef = /^mascot:[A-Z][0-9]$/
+const validFolder = (value: unknown): value is string =>
+  typeof value === 'string' &&
+  /^[\p{L}\p{N}_-]{1,128}$/u.test(value) &&
+  !/^(?:CON|PRN|AUX|NUL|COM\d|LPT\d)$/i.test(value)
+
+function avatarFields(value: unknown, revision: unknown, folder: unknown) {
+  if (typeof value !== 'string') return {}
+  if (uploadRef.test(value) && validFolder(folder)) {
+    const rev = typeof revision === 'number' && Number.isSafeInteger(revision) && revision >= 0 ? ':' + revision : ''
+    return { avatar: value + rev, avatarFolder: folder }
+  }
+  if (mascotRef.test(value) || isAvatarEmoji(value)) return { avatar: value }
+  return {}
+}
+
+// Each base64 reply fits the 1 MiB panel bridge. Only the current roster supplies
+// the folder. Panel requests cannot choose a file, URL, or remote machine.
+export async function avatarChunk(
+  bot: Pick<Roster, 'avatar' | 'avatarFolder'>,
+  index: number,
+  homes = botHomes,
+  assets?: string
+) {
+  if (!Number.isInteger(index) || index < 0 || index > 3) return null
+  const { avatar, avatarFolder } = bot
+  if (!avatar) return null
+  try {
+    const mascot = mascotRef.test(avatar)
+    let dir: string, file: string
+    if (mascot) {
+      if (index !== 0) return null
+      dir = assets ?? join(dirname(dirname(orcaPaths().cli)), 'app.asar.unpacked', 'out', 'renderer', 'assets')
+      const prefix = avatar.slice(7) + '-'
+      const match = (await readdir(dir)).find((s) => s.startsWith(prefix) && /^[A-Z]\d-[\w-]+\.svg$/.test(s))
+      if (!match) return null
+      file = join(dir, match)
+    } else {
+      if (!avatar.startsWith('upload:') || !validFolder(avatarFolder)) return null
+      dir = join(homes, avatarFolder)
+      if (!(await lstat(homes)).isDirectory() || !(await lstat(dir)).isDirectory()) return null
+      file = join(dir, 'avatar.png')
+    }
+    const info = await lstat(file)
+    const offset = index * AVATAR_CHUNK
+    const limit = mascot ? 64 * 1024 : 2 * 1024 * 1024
+    if (!info.isFile() || info.nlink !== 1 || info.size > limit || info.size <= offset) return null
+    const expected = mascot ? join(await realpath(dir), basename(file)) : join(await realpath(homes), avatarFolder!, 'avatar.png')
+    if ((await realpath(file)) !== expected) return null
+    const handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    try {
+      const current = await handle.stat()
+      if (!current.isFile() || current.dev !== info.dev || current.ino !== info.ino || current.size !== info.size)
+        return null
+      if (!mascot) {
+        // Validate even continuation requests, which can arrive out of order.
+        const header = Buffer.alloc(24)
+        if ((await handle.read(header, 0, header.length, 0)).bytesRead !== header.length) return null
+        if (header.toString('hex', 0, 16) !== '89504e470d0a1a0a0000000d49484452') return null
+        const side = header.readUInt32BE(16)
+        if (!side || side > 2000 || header.readUInt32BE(20) !== side) return null
+      }
+      const data = Buffer.alloc(Math.min(AVATAR_CHUNK, info.size - offset))
+      const { bytesRead } = await handle.read(data, 0, data.length, offset)
+      if (bytesRead !== data.length) return null
+      if (mascot && !/^<svg[\s>]/.test(data.toString('utf8').trimStart())) return null
+      return { data: data.toString('base64'), more: offset + bytesRead < info.size }
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return null
+  }
+}
+
 export async function roster(): Promise<Roster[]> {
   // Orca 1.4.319+ splits bots across `bots` (legacy agent types) and
   // `botsNewerAgents` (newer agent types). Merge both domains and let
@@ -866,6 +949,9 @@ export async function roster(): Promise<Roster[]> {
       model: string | null
       effort: string | null
       paused: unknown
+      avatar: unknown
+      revision: unknown
+      folder: unknown
     }
   >(
     await profileStatePath(),
@@ -878,7 +964,13 @@ export async function roster(): Promise<Roster[]> {
            CASE WHEN json_type(b.value,'$.chatSessionId')='text' THEN b.value->>'$.chatSessionId' END home,
            CASE WHEN json_type(b.value,'$.launch.model')='text' THEN b.value->>'$.launch.model' END model,
            CASE WHEN json_type(b.value,'$.launch.options.effort')='text' THEN b.value->>'$.launch.options.effort' END effort,
-           b.value->>'$.paused' paused
+           b.value->>'$.paused' paused,
+           CASE WHEN json_type(b.value,'$.avatar')='text' AND length(b.value->>'$.avatar') <= 71
+                THEN b.value->>'$.avatar' END avatar,
+           CASE WHEN json_type(b.value,'$.avatarRevision')='integer' AND b.value->>'$.avatarRevision' BETWEEN 0 AND 9007199254740991
+                THEN b.value->>'$.avatarRevision' END revision,
+           CASE WHEN json_type(b.value,'$.folder')='text' AND length(b.value->>'$.folder') <= 128 AND b.value->>'$.avatar' LIKE 'upload:%'
+                THEN b.value->>'$.folder' END folder
     FROM profile_state_documents d,
          json_each(CASE WHEN json_valid(d.payload) THEN CASE WHEN json_type(d.payload)='array' THEN d.payload ELSE '[]' END ELSE '[]' END) b
     WHERE d.domain IN ('bots', 'botsNewerAgents')
@@ -887,7 +979,7 @@ export async function roster(): Promise<Roster[]> {
     ORDER BY CASE d.domain WHEN 'bots' THEN 0 ELSE 1 END, CAST(b.key AS INTEGER)`
   )
   const byId = new Map<string, Roster>()
-  for (const { id, name, workspace, agent, home, model, effort, paused } of rows) {
+  for (const { id, name, workspace, agent, home, model, effort, paused, avatar, revision, folder } of rows) {
     if (typeof id !== 'string' || !id) continue
     if (typeof workspace !== 'string' || !/^folder:[a-f0-9-]{36}$/i.test(workspace)) continue
     byId.set(id, {
@@ -898,7 +990,8 @@ export async function roster(): Promise<Roster[]> {
       home: typeof home === 'string' ? home : '',
       model: cleanText(model).slice(0, 80) || undefined,
       effort: cleanText(effort).slice(0, 32) || undefined,
-      paused: pausedFlag(paused)
+      paused: pausedFlag(paused),
+      ...avatarFields(avatar, revision, folder)
     })
   }
   return [...byId.values()]
@@ -1264,7 +1357,7 @@ export function buildTurnsQuery(
     condition = 'c.workspace_id IN (' + idPlaceholders + ')'
   }
   params.push(cutoff)
-  // Materialize the 1,801-row turn window before aggregating submission attempts
+  // Materialize one row beyond the history limit to detect truncation before aggregating attempts
   // and provider retries so large multi-GB session journals never fall into
   // O(turns x items) correlated scans before LIMIT.
   const query = `
@@ -1287,7 +1380,7 @@ export function buildTurnsQuery(
         AND i.turn_marker=1 AND i.hidden=0 AND i.subagent_row=0 AND i.kind='turn'
         AND i.turn_scope_kind='thread' AND i.unverified_end=0
         AND (i.turn_completed_at IS NULL OR i.turn_completed_at>=?)
-      ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT 1801
+      ORDER BY coalesce(i.turn_completed_at, 9999999999999) DESC LIMIT ${HISTORY_LIMIT + 1}
     ),
     sessions AS MATERIALIZED (
       SELECT DISTINCT sid,epoch FROM top_turns
@@ -1633,6 +1726,9 @@ export function localReader() {
     if (refresh) {
       ;[names, members] = await Promise.all([optional(roster()), optional(groups())])
       lastNames = now
+    } else if (profileChanged) {
+      // Avatar changes arrive via the profile watcher. Keep turn reads incremental.
+      names = await optional(roster())
     }
     // Always include unfinished turns. Replay the last minute on incremental reads,
     // periodically recheck older corrections, and reconcile all on wake or startup.
@@ -1729,6 +1825,7 @@ export function assemble(input: Inputs, now: number): Sample {
       workspace: r.workspace,
       name: r.name,
       agent: r.agent,
+      ...(r.avatar ? { avatar: r.avatar } : {}),
       model: r.model,
       effort: r.effort,
       paused: r.paused,

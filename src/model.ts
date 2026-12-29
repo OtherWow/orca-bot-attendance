@@ -7,7 +7,13 @@ export const LOCAL_TTL = 90_000
 export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
+export const HISTORY_LIMIT = 3600
+export const SNAPSHOT_BYTES = 2_000_000
 export const UNREAD_WINDOW = 7 * 86400_000
+export const AVATAR_CHUNK = 576 * 1024
+export const isAvatarEmoji = (value: string) =>
+  value.length <= 32 &&
+  /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\uFE0F?\u20E3)[\p{Extended_Pictographic}\p{Emoji_Component}]*$/u.test(value)
 export type Bot = {
   id: string
   botId?: string
@@ -20,6 +26,8 @@ export type Bot = {
   effort?: string
   paused?: boolean
   specialty?: string
+  // A revisioned local reference or emoji. Image bytes never enter the book.
+  avatar?: string
 }
 export type BotFolder = {
   id: string
@@ -267,6 +275,14 @@ function reconcile(book: Book, t: Turn, now: number) {
   book.history.push({ ...t, until: t.end })
 }
 
+export function retainHistory(book: Book, earliest: number) {
+  book.history = book.history
+    .filter((h) => h.until >= earliest)
+    .sort((a, b) => b.until - a.until)
+    .slice(0, HISTORY_LIMIT)
+  if (book.history.length === HISTORY_LIMIT) book.warnings.push('仅保留最近 3,600 条记录')
+}
+
 export function apply(book: Book, data: Sample, now: number) {
   if (now < book.at) return
   if (Array.isArray(data.folders)) book.folders = data.folders
@@ -296,14 +312,10 @@ export function apply(book: Book, data: Sample, now: number) {
   for (const t of data.turns) reconcile(book, t, now)
   const cutoff = now - RETENTION
   book.sessions = book.sessions.filter((s) => s.at > cutoff || s.seen > cutoff)
-  book.history = book.history
-    .filter((h) => h.until > cutoff)
-    .sort((a, b) => b.until - a.until)
-    .slice(0, 1800)
   if (book.pauses) book.pauses = book.pauses.filter((h) => h.until > cutoff).slice(-600)
   book.at = now
   book.warnings = data.warnings.slice()
-  if (book.history.length === 1800) book.warnings.push('仅保留最近 1,800 条记录')
+  retainHistory(book, cutoff + 1)
 }
 
 export function counted(s: Span): Interval[] {

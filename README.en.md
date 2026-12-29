@@ -4,7 +4,13 @@
 
 See when bots worked, what they are doing and how much time they have logged today on local and paired Orca hosts. Each bot has one row covering its main chat, subchats, group chats and dispatched tasks whose ownership can be verified.
 
-## What’s new in v1.6.3
+## What’s new in v1.6.4
+
+**Find bots by avatar.** Gantt, Overview, Topology and member details show the local Orca avatar to the left of the bot name. Uploaded pictures, built-in mascots and emoji are supported. The status dot or concurrency count sits on the bottom right of the avatar. Paired bots and bots without a usable avatar get a default icon.
+
+**Roster coverage.** Since v1.5.6, the dashboard combines Orca’s `bots` and `botsNewerAgents` lists by bot ID, including DSH and CodeBuddy on Windows. This release raises the shared 30-day history limit from 1,800 to 3,600 records. If a snapshot exceeds the size limit, the dashboard shows a warning and keeps the newest records first.
+
+## Views and Overview in v1.6.3
 
 Use **Gantt | Topology** in the board toolbar to switch between today’s work history and a live view of bots with activity or open tasks. Each bot has its own swimlane. Follow **Bot → Tasks → Workers** to see who’s handling each task. Active chats connect directly to the bot. Timers update every second. Choose **Horizontal** for a wide window or **Vertical** for a narrow sidebar.
 
@@ -28,17 +34,17 @@ The marketplace name and description, sidebar entry, editor title, command and i
 
 Requires Orca 1.4.311 or later on **macOS** or **Windows**. The plugin uses Node.js’s built-in `node:sqlite` for read-only queries and processes results in memory. No separate `sqlite3` or `jq` installation is needed.
 
-Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.6.3 from GitHub. Omit `@v1.6.3` to install the latest stable release.
+Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.6.4 from GitHub. Omit `@v1.6.4` to install the latest stable release.
 
 ```sh
-orca plugin install OtherWow/orca-bot-attendance@v1.6.3
+orca plugin install OtherWow/orca-bot-attendance@v1.6.4
 ```
 
 If Orca requests approval, read [Permissions and privacy](#permissions-and-privacy) and review the prompt.
 
 The current version is in the lower right. The plugin queries GitHub tags only when you choose **Check for updates** or **Check again**. There is no background polling for releases. For community marketplace or Git installations, choose **Update to v…** to let Orca update the plugin. The dialog shows the current step, elapsed time and progress during checks and installation. If the marketplace version still trails GitHub, the plugin refreshes the community catalog (about 30–60 seconds) and retries once. This requires no extra plugin permissions. Review any access changes manually in Orca.
 
-To update from v1.6.2 to v1.6.3, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
+To update from v1.6.3 to v1.6.4, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
 
 ```sh
 orca plugin list
@@ -82,6 +88,8 @@ The status bar follows the saved host selection. Search, folder, group and statu
 
 ## Permissions and privacy
 
+The plugin reads avatar information on demand from the local roster, the bot’s `avatar.png` and Orca’s built-in assets. Avatars stay in memory. The plugin never downloads external pictures or saves avatars or their file paths in work history.
+
 | Execution, permission or event | Purpose |
 | --- | --- |
 | `trusted-worker` | Runs in a separate Node.js process with the local access of your system account. Approve only code you trust. |
@@ -94,7 +102,7 @@ Each entry in `orca-plugin.json`’s `capabilities` array accepts only `kind`. O
 - Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), task and worker titles and `conversationName` (up to 80 characters each), view timestamps and task ownership metadata. Titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. The plugin does not read item descriptions, comments or conversation bodies. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
 - The read-only `orca bot list --json` command supplies the public role description (`specialty`, up to 240 characters). Other fields taken from this command are identifiers, names, hosts, agent types and pause status. The plugin does not read memory files or save chat lists or associations from this command.
 - The plugin does not read, open, change or delete project files, collect message bodies, terminal output or credentials, call models or modify bots or paired hosts.
-- Local plugin storage holds work records, filters including search text, ignored and read markers, card width and display preferences. It retains up to 1,800 records and 600 blocked intervals from the last 30 days. The first standalone launch creates an empty document for Orca in `~/Library/Application Support/Bot 工作面板/` on macOS or `%APPDATA%\Bot 工作面板\` on Windows. The document contains no work records.
+- Local plugin storage holds work records, filters including search text, ignored and read markers, card width and display preferences. It retains up to 3,600 records and 600 blocked intervals from the last 30 days. The first standalone launch creates an empty document for Orca in `~/Library/Application Support/Bot 工作面板/` on macOS or `%APPDATA%\Bot 工作面板\` on Windows. The document contains no work records.
 
 ## Contribute translations
 

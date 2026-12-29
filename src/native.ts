@@ -14,11 +14,13 @@ import {
 import {
   apply,
   empty,
+  HISTORY_LIMIT,
   isWait,
   LOCAL_TTL,
   PEER_TTL,
   origin,
   RETENTION,
+  retainHistory,
   same,
   UNREAD_WINDOW,
   validTime,
@@ -230,15 +232,11 @@ function applyTurn(b: Book, id: Identity, t: LocalTurn, now: number) {
 }
 
 function finish(b: Book, now: number) {
-  b.history = b.history
-    .filter((h) => h.until >= now - RETENTION)
-    .sort((a, b) => b.until - a.until)
-    .slice(0, 1800)
   b.pauses = b.pauses?.filter((p) => p.until >= now - RETENTION).slice(-600)
   b.sessions = b.sessions.filter((s) => s.seen >= now - RETENTION)
   b.at = Math.max(b.at, now)
   b.warnings = [...new Set([...(b.localWarnings ?? []), ...(b.remoteWarnings ?? [])])]
-  if (b.history.length === 1800) b.warnings.push('仅保留最近 1,800 条记录')
+  retainHistory(b, now - RETENTION)
 }
 
 function retainProfiles(previous: Bot[], next: Bot[]) {
@@ -267,11 +265,11 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   retainProfiles(b.bots, sample.bots)
   const warnings: string[] = []
   if (!data.members) warnings.push('本机群成员名册未同步')
-  if (data.turns.length >= 1801) warnings.push('本机轮次记录已截断')
+  if (data.turns.length > HISTORY_LIMIT) warnings.push('本机轮次记录已截断')
   const names = new Set(sample.bots.map((v) => v.id))
   b.bots = [
     ...sample.bots.map((v) => ({ ...v, ok: true })),
-    ...b.bots.filter((v) => !names.has(v.id)).map((v) => (v.host === 'local' ? { ...v, ok: false } : v))
+    ...b.bots.filter((v) => !names.has(v.id)).map((v) => (v.host === 'local' ? { ...v, ok: false, avatar: undefined } : v))
   ]
   if (data.members) b.groups = [...sample.groups, ...b.groups.filter((g) => g.host !== 'local')]
   const links = new Map((data.members ?? []).map((m) => [m.sid, m]))

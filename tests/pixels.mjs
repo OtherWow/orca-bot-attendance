@@ -278,8 +278,122 @@ try {
   await page.reload()
   await rows.first().waitFor()
   assert.equal(await page.getAttribute('#merge', 'aria-checked'), 'true')
+  await checkAvatars(page)
   assert.deepEqual(errors, [])
   console.log('PASS same pixel, nearest hit, keyboard and touch, two themes')
 } finally {
   await browser.close()
+}
+
+async function checkAvatars(page) {
+  const names = ['Design', 'Research', 'Editor', 'QA', 'Analytics', 'Docs', 'Support', 'Reports', 'Search', 'Build',
+    'Monitor', 'Planner', 'Notes', 'Data', 'Mobile', 'Web', 'Backend', 'Review', 'Test', 'Release', 'Audit', 'Archive']
+  const refs = ['upload:one', 'mascot:D1', '🌱', 'upload:missing', '🧭', '📖', '🐳', '🌻', '🔎', '🦉', '🪐', '🌊',
+    '🖋️', '📊', '🦋', '☀️', '🐝', '🧩', '🧪', '🚀', '👩‍💻', 'https://invalid.example/p.png']
+  const bots = names.map((name, i) => ({
+    id: 'local/' + i, host: 'local', name, ok: true, workspace: 'ws-' + i, avatar: refs[i],
+    agent: i < 15 ? 'codex' : i < 21 ? 'dsh' : 'codebuddy'
+  }))
+  const hour = 3600_000
+  const data = {
+    ...empty(), bots, at: asOf, localAt: asOf, native: true,
+    sessions: [0, 0, 1, 2, 3, 4].map((i, j) => ({
+      ...book.sessions[0], bot: bots[i].id, sid: 'live-' + j,
+      at: asOf - hour / (j + 1), since: asOf - hour / (j + 1)
+    })),
+    history: bots.flatMap(({ id }, i) => [0, 1].map((j) => {
+      const start = zero + (7 + (i * 17 % 15) / 10 + j * 3) * hour
+      const end = start + (18 + (i * 11 + 9 * j) % 70) * 60000
+      return { bot: id, sid: 'complete-' + j, group: '', result: 'success', start, end, until: end }
+    })),
+    needsYou: [{ bot: bots[1].id, uid: 'a', number: 1, group: '', chatId: 'c', title: '确认计划', start: asOf - hour / 2, end: 0 }],
+    unreadReplies: [{ bot: bots[2].id, key: 'b', sid: 'c', group: '', title: '更新文档', end: asOf - 120000, ackAt: 0 }]
+  }
+  const refresh = async () => {
+    await page.evaluate((packed) => { window.snapshot = packed }, deflateRawSync(JSON.stringify(data)).toString('base64'))
+    await page.click('#refresh')
+    await page.locator('#refresh:enabled').waitFor()
+  }
+  await page.evaluate(() => {
+    window.requests = []
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 64
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = '#3455eb'
+    ctx.fillRect(0, 0, 64, 64)
+    ctx.fillStyle = '#ffffff'
+    ctx.font = 'bold 42px sans-serif'
+    ctx.fillText('D', 16, 47)
+    const png = canvas.toDataURL().split(',')[1]
+    const svg = btoa('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#ef7046"/><circle cx="16" cy="16" r="9" fill="white"/></svg>')
+    window.orca.plugin.request = async (name, opts) => {
+      if (name === 'attendance.snapshot') return window.snapshot
+      if (name !== 'attendance.avatar') throw Error('unexpected request')
+      window.requests.push(opts.avatar)
+      if (opts.avatar === 'mascot:D1') return { data: svg, more: false }
+      if (opts.avatar === 'upload:one') return { data: opts.index ? png.slice(32) : png.slice(0, 32), more: !opts.index }
+      if (opts.avatar === 'upload:slow') await new Promise((resolve) => { window.finish = resolve })
+      return opts.avatar === 'upload:missing' ? null : { data: png, more: false }
+    }
+  })
+  await refresh()
+  const photo = (el) => getComputedStyle(el, '::after').backgroundImage
+  const row = (i) => page.locator('button.member[data-bot="local/' + i + '"]')
+  await page.waitForFunction(() => [...document.querySelectorAll('button.member .avatar')]
+    .filter((el) => getComputedStyle(el, '::after').backgroundImage.startsWith('url(')).length === 2)
+  assert.equal(await page.locator('button.member .avatar[aria-hidden="true"]').count(), 22)
+  assert.equal(await row(2).locator('.avatar').getAttribute('data-emoji'), '🌱')
+  assert.equal(await row(3).locator('.avatar').evaluate(photo), 'none')
+  assert.equal(await row(0).getAttribute('data-concur'), '2')
+  const first = await row(0).locator('.avatar').evaluate(photo)
+  assert.notEqual(first, await row(1).locator('.avatar').evaluate(photo))
+  for (const width of [280, 390, 820, 1280]) {
+    await page.setViewportSize({ width, height: 912 })
+    for (const theme of ['light', 'dark']) {
+      await page.evaluate(async (mode) => {
+        document.documentElement.classList.toggle('light', mode === 'light')
+        await Promise.all(document.getAnimations().filter((a) => a instanceof CSSTransition).map((a) => a.finished))
+      }, theme)
+      assert.ok(await page.locator('button.member').evaluateAll((members) => members.every((el) => {
+        const box = el.getBoundingClientRect()
+        const image = el.querySelector('.avatar').getBoundingClientRect()
+        const text = el.querySelector('span').getBoundingClientRect()
+        const badge = getComputedStyle(el, '::before')
+        return image.left >= box.left && image.right < text.left && image.top >= box.top &&
+          image.bottom <= box.bottom && text.width >= 10 && text.right <= box.right &&
+          (badge.content === 'none' || box.left + parseFloat(badge.left) + parseFloat(badge.width) < text.left)
+      })), 'avatar and status must fit before the name at ' + width)
+      if (width === 390 || width === 1280) await page.screenshot({ path: '.dev/avatars-' + width + '-' + theme + '.png' })
+    }
+  }
+  await row(0).hover()
+  assert.equal(await page.locator('.profile-head .avatar').evaluate(photo), first)
+  await row(0).locator('.avatar').click()
+  assert.equal(await page.locator('.summary .avatar').evaluate(photo), first)
+  await page.click('#close')
+  await page.click('#toggleOverviewBar')
+  assert.equal(await page.locator('.ov-bot-link[data-open-bot="local/0"] .avatar').evaluate(photo), first)
+  await page.click('#viewSwitch [data-switch-view="topology"]')
+  assert.equal(await page.locator('.topo-bot[data-open-bot="local/0"] .avatar').evaluate(photo), first)
+  await page.click('#viewSwitch [data-switch-view="gantt"]')
+  assert.deepEqual(await page.evaluate(() => window.requests.slice().sort()), ['mascot:D1', 'upload:missing', 'upload:one', 'upload:one'])
+  await page.click('#filter')
+  for (const [term, count] of [['dsh', 6], ['codebuddy', 1], ['', 22]]) {
+    await page.fill('#search', term)
+    assert.equal(await page.locator('button.member').count(), count)
+  }
+  await page.click('#filter')
+  bots[0].avatar = 'upload:slow'
+  await refresh()
+  await page.waitForFunction(() => !!window.finish)
+  bots[0].avatar = '🍋'
+  await refresh()
+  await page.evaluate(() => window.finish())
+  assert.equal(await row(0).locator('.avatar').getAttribute('data-emoji'), '🍋')
+  assert.equal(await row(0).locator('.avatar').evaluate(photo), 'none')
+  delete bots[0].avatar
+  await refresh()
+  assert.equal(await row(0).locator('.avatar svg').count(), 1)
+  assert.equal(await row(0).locator('.avatar').getAttribute('data-emoji'), '')
+  console.log('PASS 22 bots, uploaded, mascot, emoji, fallback, cache, switching, search and both themes')
 }

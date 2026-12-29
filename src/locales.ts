@@ -280,7 +280,9 @@ export const en = {
   mergedHint: 'Merged for display. Gaps excluded. Press Enter to see all segments.',
   outside: 'Other',
 
-  warnLimit: 'Only the latest 1,800 records are kept',
+  warnLegacyLimit: 'Only the latest 1,800 records are kept',
+  warnLimit: 'Only the latest 3,600 records are kept',
+  warnSize: 'Some older records were omitted to fit the snapshot size limit',
   warnTurnsSync: 'Local turn sync interrupted. Retrying.',
   warnMembers: 'Local group members not synced',
   warnTruncated: 'Local turn history truncated',
@@ -657,7 +659,9 @@ export const hans: Record<Key, string> = {
   mergedHint: '已合并显示，间隔不计时，按回车查看全部时段',
   outside: '群外',
 
-  warnLimit: '仅保留最近 1,800 条记录',
+  warnLegacyLimit: '仅保留最近 1,800 条记录',
+  warnLimit: '仅保留最近 3,600 条记录',
+  warnSize: '快照大小受限，已省略部分较早记录',
   warnTurnsSync: '本机轮次同步中断，等待重试',
   warnMembers: '本机群成员名册未同步',
   warnTruncated: '本机轮次记录已截断',
@@ -1029,7 +1033,9 @@ export const hant: Record<Key, string> = {
   mergedHint: '已合併顯示，間隔不計時，按 Enter 查看全部時段',
   outside: '群外',
 
-  warnLimit: '僅保留最近 1,800 筆紀錄',
+  warnLegacyLimit: '僅保留最近 1,800 筆紀錄',
+  warnLimit: '僅保留最近 3,600 筆紀錄',
+  warnSize: '快照大小受限，已略過部分較早的紀錄',
   warnTurnsSync: '本機輪次同步中斷，等待重試',
   warnMembers: '本機群組成員名冊尚未同步',
   warnTruncated: '本機輪次紀錄已截斷',

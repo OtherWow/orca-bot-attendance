@@ -11,12 +11,14 @@ import type { PluginPanelEvents } from 'orca'
 import {
   activeNeeds,
   activity,
+  AVATAR_CHUNK,
   botFoldersFor,
   describe,
   empty,
   folderMemberIds,
   hostName,
   ignoredActiveNeeds,
+  isAvatarEmoji,
   isFolderColor,
   isNeedActive,
   LOCAL_TTL,
@@ -25,6 +27,7 @@ import {
   primaryFolderId,
   scopedNeeds,
   scopedUnreadReplies,
+  SNAPSHOT_BYTES,
   total,
   UNREAD_WINDOW,
   type Book,
@@ -224,8 +227,9 @@ $('incomplete').onclick = () => {
   review()
   openDrawer(t('incomplete'))
 }
-function botName(id: string) {
-  return book.bots.find((b) => b.id === id)?.name || t('unknownBot')
+function botLabel(id: string) {
+  const bot = book.bots.find((b) => b.id === id)
+  return `<span class="pop-bot">${avatar(bot)}<span>${esc(bot?.name || t('unknownBot'))}</span></span>`
 }
 function waitAge(ms: number) {
   const minutes = Math.max(0, Math.floor(ms / 60000))
@@ -265,7 +269,7 @@ function needRowStructHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored'
     mode === 'ignored'
       ? `<button type="button" class="pop-btn restore" data-restore-need="${esc(n.uid)}">${t('restore')}</button>`
       : `<button type="button" class="pop-btn ignore" data-ignore-need="${esc(n.uid)}">${t('ignore')}</button>`
-  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title"><span>${esc(botName(n.bot))}</span>${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>${t('jump')}</button>${actionBtn}</div></div>`
+  return `<div class="pop-row${mode === 'history' ? ' is-history' : ''}"><div class="pop-info"><div class="pop-title">${botLabel(n.bot)}${groupTag}${num}${statusChip}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForNeed(n)}>${t('jump')}</button>${actionBtn}</div></div>`
 }
 function needRowHtml(n: NeedRecord, mode: 'active' | 'history' | 'ignored') {
   return needRowStructHtml(n, mode, esc(needRowMeta(n, mode)))
@@ -276,7 +280,7 @@ function unreadRowMeta(r: UnreadReply) {
 function unreadRowStructHtml(r: UnreadReply, metaHtml = '') {
   const groupTag = r.group && r.group !== '?' ? tag(r.group) : ''
   const titleHtml = r.title ? `<div class="pop-item-title" title="${esc(r.title)}">${esc(r.title)}</div>` : ''
-  return `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span>${esc(botName(r.bot))}</span>${groupTag}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>${t('jump')}</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">${t('read')}</button></div></div>`
+  return `<div class="pop-row"><div class="pop-info"><div class="pop-title">${botLabel(r.bot)}${groupTag}</div>${titleHtml}<div class="pop-meta">${metaHtml}</div></div><div class="pop-actions"><button type="button" class="pop-btn jump" ${jumpAttrsForReply(r)}>${t('jump')}</button><button type="button" class="pop-btn ignore" data-dismiss-reply="${esc(r.key)}" data-dismiss-end="${r.end}">${t('read')}</button></div></div>`
 }
 function unreadRowHtml(r: UnreadReply) {
   return unreadRowStructHtml(r, esc(unreadRowMeta(r)))
@@ -392,7 +396,7 @@ function renderOverviewBoard(
         : ''
     return {
       key: 'w:' + r.bot.id,
-      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${esc(r.bot.name)}</button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
+      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${avatar(r.bot)}<span>${esc(r.bot.name)}</span></button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
       meta: metaParts.join(' · ') || t('working')
     }
   })
@@ -500,16 +504,97 @@ function tag(g: string) {
   return `<span class="tag ${g ? '' : 'single'}" title="${esc(source(g))}">${esc(source(g))}</span>`
 }
 function agentName(agent: string) {
+  if (agent === 'dsh') return 'DSH'
+  if (agent === 'codebuddy') return 'CodeBuddy'
   return agent === 'antigravity' ? 'AGY' : agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent
 }
-function avatar(agent: string) {
-  const tint = agent === 'codex' || agent === 'claude' ? agent : ''
-  return `<i class="avatar ${tint}" aria-hidden="true">${icon('bot')}</i>`
+// Share one small thumbnail across the chart, overview, card and drawer. A CSS
+// variable keeps image bytes out of the HTML diff that runs on every clock tick.
+type Portrait = { botId: string; ref: string; variable: string; failed?: boolean }
+const portraits = new Map<string, Portrait>()
+const pendingPortraits: Portrait[] = []
+let portraitId = 0
+let loadingPortraits = 0
+
+async function loadPortrait(job: Portrait) {
+  const { botId, ref, variable } = job
+  const mime = ref.startsWith('mascot:') ? 'image/svg+xml' : 'image/png'
+  let base64 = ''
+  for (let index = 0; index < 4; index++) {
+    if (portraits.get(botId) !== job) return
+    const part = await orca.plugin.request('attendance.avatar', { botId, avatar: ref, index })
+    if (!part || typeof part.data !== 'string' || part.data.length > (AVATAR_CHUNK * 4) / 3)
+      throw Error('invalid avatar')
+    base64 += part.data
+    if (!part.more) break
+    if (index === 3) throw Error('oversized avatar')
+  }
+  const image = new Image()
+  image.src = 'data:' + mime + ';base64,' + base64
+  await image.decode()
+  if (portraits.get(botId) !== job) return
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 80
+  const ctx = canvas.getContext('2d')!
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(image, 0, 0, 80, 80)
+  document.documentElement.style.setProperty(
+    variable,
+    `var(--panel) url("${canvas.toDataURL()}") center / cover no-repeat`
+  )
+}
+function pumpPortraits() {
+  while (loadingPortraits < 3 && pendingPortraits.length) {
+    const job = pendingPortraits.shift()!
+    if (portraits.get(job.botId) !== job) continue
+    loadingPortraits++
+    void loadPortrait(job)
+      .catch(() => {
+        job.failed = true
+      })
+      .finally(() => {
+        loadingPortraits--
+        pumpPortraits()
+      })
+  }
+}
+function clearOldPortraits(retry: boolean) {
+  const current = new Map(book.bots.map((bot) => [bot.id, bot.avatar]))
+  for (const [id, job] of portraits) {
+    if (current.get(id) === job.ref) {
+      if (retry && job.failed) {
+        job.failed = false
+        pendingPortraits.push(job)
+      }
+      continue
+    }
+    document.documentElement.style.removeProperty(job.variable)
+    portraits.delete(id)
+  }
+  pumpPortraits()
+}
+function avatar(bot?: Bot) {
+  const agent = bot?.agent
+  const tint = agent === 'codex' || agent === 'claude' || agent === 'dsh' || agent === 'codebuddy' ? agent : ''
+  const ref = bot?.host === 'local' && typeof bot.avatar === 'string' ? bot.avatar : ''
+  const emoji = isAvatarEmoji(ref) ? ref : ''
+  let photo = 'none'
+  if (bot && /^(?:mascot:[A-Z]\d|upload:[\w-]{1,64}(?::\d+)?)$/.test(ref)) {
+    let job = portraits.get(bot.id)
+    if (!job) {
+      job = { botId: bot.id, ref, variable: '--bot-avatar-' + ++portraitId }
+      portraits.set(bot.id, job)
+      pendingPortraits.push(job)
+      pumpPortraits()
+    }
+    photo = 'var(' + job.variable + ', none)'
+  }
+  return `<i class="avatar ${tint}" aria-hidden="true" data-emoji="${esc(emoji)}" style="--photo:${photo}">${emoji ? '' : icon('bot')}</i>`
 }
 function identity(r: Row) {
   const { name, host, agent } = r.bot
   const sub = [displayHost(host), agentName(agent)].filter(Boolean).join(' · ')
-  return `<div class="identity">${avatar(agent)}<div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
+  return `<div class="identity">${avatar(r.bot)}<div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
 }
 function status(r: Row) {
   const label =
@@ -1900,11 +1985,13 @@ function topoNode(node: TopoNode, style: string) {
   const label = root ? labelText(status) : t(topoStatuses[node.status])
   const attrs = root ? `type="button" data-open-bot="${esc(node.botId)}"` : jumpAttrs(node.jump)
   const tag = attrs ? 'button' : 'div'
-  const prefix = task
-    ? node.name === '#' + node.number
-      ? ''
-      : `<span class="topo-number">${esc(branchTag(node))}</span>`
-    : icon(node.kind)
+  const prefix = root
+    ? avatar(book.bots.find((b) => b.id === node.botId))
+    : task
+      ? node.name === '#' + node.number
+        ? ''
+        : `<span class="topo-number">${esc(branchTag(node))}</span>`
+      : icon(node.kind)
   const detail = root
     ? label + (node.activeCount > 1 ? ' ×' + ui.number(node.activeCount) : '')
     : task || status !== 'working'
@@ -1942,6 +2029,7 @@ function renderTopology(rows: Row[]) {
   const containerWidth = topoView.clientWidth
   const signature = JSON.stringify([
     graph,
+    rows.map((r) => [r.bot.avatar, r.bot.agent]),
     ui.locale,
     book.hostNames,
     direction,
@@ -2008,7 +2096,7 @@ function memberCard(r: Row, liveList: string) {
     bot.host === 'local'
       ? `<button type="button" class="pop-btn jump" data-jump-kind="bot" data-jump-bot="${esc(bot.id)}">${t('openWindow')} ↗</button>`
       : ''
-  return `<div class="profile-head">${avatar(bot.agent)}
+  return `<div class="profile-head" data-avatar="${esc(bot.avatar ?? '')}">${avatar(bot)}
     <strong>${esc(bot.name)}</strong>
     <div class="profile-badges"><span class="state ${esc(r.state)}"><b class="dot"></b>${esc(labelText(r.state) + count)}</span>
       ${bot.paused ? `<span class="profile-paused">${t('paused')}</span>` : ''}</div></div>
@@ -2068,6 +2156,7 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
       labelText(row.state) + (row.active.length > 1 ? ' ×' + ui.number(row.active.length) : '')
     if (
       todayEl?.dataset.profileBot === row.bot.id &&
+      tip.querySelector<HTMLElement>('.profile-head')?.dataset.avatar === (row.bot.avatar ?? '') &&
       elapsedEl &&
       stateEl?.textContent === nextState &&
       topoEl?.dataset.topoSig === nextSig
@@ -2275,7 +2364,8 @@ function folderTrack({ id, name, color, rows }: FolderSection, rail: string) {
 function draw(rows: Row[]) {
   if (viewport.hidden) return
   const vw = viewport.clientWidth
-  const member = vw < 450 ? Math.max(78, Math.min(108, Math.round(vw * 0.29))) : vw < 850 ? 126 : 155
+  // Leave at least 175 px of unobscured rail at the 280 px sidebar minimum.
+  const member = vw < 450 ? Math.max(78, Math.min(122, Math.round(vw * 0.36) - 18)) : vw < 850 ? 126 : 168
   const visible = vw - member - (vw < 510 ? 9 : 16)
   const width = Math.max(110, visible * zoom)
   const { period, display, pos, ticks, dataWidth } = timeScale(range, now, width, zoom)
@@ -2564,7 +2654,9 @@ function draw(rows: Row[]) {
         meta +
         '" data-bot="' +
         esc(r.bot.id) +
-        '"><span>' +
+        '">' +
+        avatar(r.bot) +
+        '<span>' +
         name +
         '</span>' +
         (outside ? `<em>${t('outside')}</em>` : '') +
@@ -3349,7 +3441,6 @@ function toast(key: Key, source?: 'jump') {
   else target.textContent = t(key)
   target.hidden = false
 }
-const MAX_SNAPSHOT_BYTES = 2_000_000
 async function unpack(value: unknown): Promise<Book> {
   if (typeof value !== 'string' || value.length > 3_000_000) throw Error('invalid snapshot')
   const bytes = Uint8Array.from(atob(value), (ch) => ch.charCodeAt(0))
@@ -3361,7 +3452,7 @@ async function unpack(value: unknown): Promise<Book> {
     const { done, value: chunk } = await reader.read()
     if (done) break
     size += chunk.byteLength
-    if (size > MAX_SNAPSHOT_BYTES) {
+    if (size > SNAPSHOT_BYTES) {
       await reader.cancel()
       throw Error('snapshot too large')
     }
@@ -3387,6 +3478,7 @@ async function sync(manual = false, open = false) {
     )
     if (n !== revision) return
     book = next
+    clearOldPortraits(manual)
     failed = false
   } catch {
     // Do not disguise an offline copy as a live response.
@@ -3394,7 +3486,11 @@ async function sync(manual = false, open = false) {
       const saved = await unpack(await orca.storage.get('attendance.v1'))
       delete saved.activeItems
       delete saved.sessionMeta
-      if (n === revision && saved.at >= book.at) book = saved
+      if (n === revision && saved.at >= book.at) {
+        for (const bot of saved.bots) delete bot.avatar
+        book = saved
+        clearOldPortraits(false)
+      }
     } catch {
       /* preserve last good view */
     }

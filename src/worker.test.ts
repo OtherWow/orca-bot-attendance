@@ -2,6 +2,7 @@ import { createI18n } from './i18n.ts'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
   activeNeeds,
+  AVATAR_CHUNK,
   apply,
   botFolderKey,
   botFoldersFor,
@@ -41,7 +42,7 @@ import {
 } from './source.ts'
 import { computeUnreadReplies } from './native.ts'
 import { layoutNeeds } from './timeline.ts'
-import { persistable, restore, start, fromEvent } from './worker.ts'
+import { encode, persistable, restore, start, fromEvent } from './worker.ts'
 import { buildBotTopology, buildGlobalTopology, layoutGlobalTopology } from './topology.ts'
 
 const t = Date.parse('2026-12-10T12:00:00+08:00')
@@ -1552,16 +1553,20 @@ async function loadProfileModules(home: string, dataDir: string) {
   for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts'])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
+  const prevProfile = process.env.USERPROFILE
   const prevData = process.env.ORCA_USER_DATA_PATH
   try {
     process.env.HOME = home
+    process.env.USERPROFILE = home
     process.env.ORCA_USER_DATA_PATH = dataDir
     const source: typeof import('./source.ts') = await import(pathToFileURL(join(home, 'source.ts')).href)
     const worker: typeof import('./worker.ts') = await import(pathToFileURL(join(home, 'worker.ts')).href)
-    return { source, worker }
+    return { source, worker, home }
   } finally {
     if (prevHome === undefined) delete process.env.HOME
     else process.env.HOME = prevHome
+    if (prevProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = prevProfile
     if (prevData === undefined) delete process.env.ORCA_USER_DATA_PATH
     else process.env.ORCA_USER_DATA_PATH = prevData
   }
@@ -3064,6 +3069,160 @@ test('roster reads only local launch settings and normalizes pause flags in an i
   })
 })
 
+test('Windows profile with 15 legacy, 6 DSH and one CodeBuddy bot reaches the board and status bar once each', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const bots = Array.from({ length: 22 }, (_, i) => ({
+      id: 'bot-' + i,
+      name: 'Member ' + i,
+      agent: i < 15 ? 'codex' : i < 21 ? 'dsh' : 'codebuddy',
+      hostId: 'local',
+      folderWorkspaceId: solo.slice(0, -2) + String(i).padStart(2, '0'),
+      chatSessionId: testId(7).slice(0, -3) + String(i).padStart(3, '0')
+    }))
+    const put = db.prepare('INSERT INTO profile_state_documents VALUES (?, ?)')
+    put.run('bots', JSON.stringify(bots.slice(0, 15)))
+    put.run('botsNewerAgents', JSON.stringify(bots.slice(15)))
+    const roster = await source.roster()
+    const book = empty()
+    const turns = bots.slice(15).map((b) => ({
+      ...native(t - 1000), sid: b.chatSessionId, workspace: 'folder:' + b.folderWorkspaceId
+    }))
+    syncLocal(book, { roster, turns, page: null, members: [] }, t)
+    assert.deepEqual(book.bots.map((b) => [b.id, b.agent]), bots.map((b) => ['local/' + b.id, b.agent]))
+    const summary = statusBarSummary(book, t, { host: 'local' })
+    assert.equal(summary.total, 22)
+    assert.equal(summary.active, 7)
+    assert.equal(describe(book, book.bots[21], '', t).today, 1000)
+  })
+})
+
+test('avatar references follow the active roster, never persist and cannot select arbitrary files', async () => {
+  await withProfile(async (db, file, { source, worker }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const base = { hostId: 'local', folderWorkspaceId: solo, name: 'Sample', agent: 'dsh' }
+    const uploaded = { ...base, id: 'b', folder: 'bot-1', avatar: 'upload:a1b2', avatarRevision: 1 }
+    put.run('bots', JSON.stringify([
+      { ...base, id: 'b', avatar: '🦊' }, { ...base, id: 'c', avatar: 'mascot:D1' },
+      { ...base, id: 'd', avatar: '👩‍💻' }, { ...base, id: 'e', avatar: 'https://example.invalid/p.png' },
+      { ...base, id: 'f', avatar: '<img onerror=alert(1)>' }, { ...uploaded, id: 'g', folder: '../etc' },
+      { ...base, id: 'h', avatar: 'mascot:../../secret' }, { ...uploaded, id: 'i', folder: 'CON' }
+    ]))
+    put.run('botsNewerAgents', JSON.stringify([uploaded]))
+    const rows = await source.roster()
+    assert.deepEqual(rows.map((r) => r.avatar), [
+      'upload:a1b2:1', 'mascot:D1', '👩‍💻', undefined, undefined, undefined, undefined, undefined
+    ])
+    const book = empty()
+    syncLocal(book, { ...input(), roster: rows }, t)
+    assert.equal(book.bots[0].avatar, 'upload:a1b2:1')
+    assert.equal(JSON.stringify(book).includes('bot-1'), false)
+    assert.ok(!JSON.stringify(worker.persistable(book)).includes('avatar'))
+    assert.equal(worker.restore(encode(book)).bots[0].avatar, undefined)
+    const homes = path.dirname(file)
+    const folder = join(homes, 'bot-1')
+    await mkdir(folder)
+    const png = Buffer.alloc(AVATAR_CHUNK + 24)
+    png.write('89504e470d0a1a0a0000000d49484452', 'hex')
+    png.writeUInt32BE(512, 16)
+    png.writeUInt32BE(512, 20)
+    png.fill(42, AVATAR_CHUNK)
+    const image = join(folder, 'avatar.png')
+    await writeFile(image, png)
+    const first = await source.avatarChunk(rows[0], 0, homes)
+    const last = await source.avatarChunk(rows[0], 1, homes)
+    assert.equal(first?.more, true)
+    assert.equal(last?.more, false)
+    assert.ok(Buffer.byteLength(JSON.stringify(first)) < 1024 * 1024)
+    assert.ok(Buffer.from(first!.data + last!.data, 'base64').equals(png))
+    for (const index of [-1, 0.5, 2, 4, NaN]) assert.equal(await source.avatarChunk(rows[0], index, homes), null)
+    for (const bad of ['..', '..\\etc', 'C:\\temp', '/tmp', '.', 'NUL', 'a:stream', 'x\0x'])
+      assert.equal(await source.avatarChunk({ ...rows[0], avatarFolder: bad }, 0, homes), null)
+    await writeFile(join(homes, 'D1-Test.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>')
+    assert.ok((await source.avatarChunk(rows[1], 0, homes, homes))?.data)
+    assert.equal(await source.avatarChunk(rows[2], 0, homes, homes), null)
+    await writeFile(image, 'not a PNG')
+    assert.equal(await source.avatarChunk(rows[0], 0, homes), null)
+    await writeFile(image, Buffer.alloc(2 * 1024 * 1024 + 1))
+    assert.equal(await source.avatarChunk(rows[0], 0, homes), null)
+    await rm(image)
+    if (process.platform !== 'win32') {
+      await writeFile(join(homes, 'sample.png'), png)
+      fs.symlinkSync(join(homes, 'sample.png'), image)
+      assert.equal(await source.avatarChunk(rows[0], 0, homes), null)
+    }
+    const read = source.localReader()
+    assert.equal((await read(true)).roster?.[0].avatar, 'upload:a1b2:1')
+    put.run('botsNewerAgents', JSON.stringify([{ ...uploaded, avatarRevision: 2 }]))
+    assert.equal((await read(false, true)).roster?.[0].avatar, 'upload:a1b2:2')
+    put.run('botsNewerAgents', JSON.stringify([{ ...uploaded, avatar: null }]))
+    assert.equal((await read(false, true)).roster?.[0].avatar, undefined)
+  })
+})
+
+test('avatar bridge requires a current local bot and revision and ignores panel-supplied folders', async () => {
+  await withProfile(async (db, _file, { source, worker, home }) => {
+    const put = db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('bots', ?)")
+    const item = { id: 'b', folder: 'example', hostId: 'local', folderWorkspaceId: solo, avatar: 'upload:v1' }
+    put.run(JSON.stringify([item]))
+    const folder = join(home, '.orca', 'bots', 'example')
+    await mkdir(folder, { recursive: true })
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvZAAAAAElFTkSuQmCC', 'base64')
+    await writeFile(join(folder, 'avatar.png'), png)
+    let stop!: () => Promise<void>
+    const host = mockHost()
+    const mounted = await mountWorker({
+      default(orca) {
+        stop = worker.start(orca, async () => ({ ...input(), roster: await source.roster() }), () => t, 0)
+      },
+      deactivate: () => stop()
+    }, { host })
+    try {
+      const query = { botId: 'local/b', avatar: 'upload:v1', index: 0, folder: '../ignored' }
+      const reply = await mounted.request('attendance.avatar', query)
+      assert.equal(reply?.data, png.toString('base64'))
+      assert.equal(await mounted.request('attendance.avatar', { ...query, botId: 'peer/b' }), null)
+      assert.equal(await mounted.request('attendance.avatar', { ...query, avatar: 'upload:v2' }), null)
+      const before = mounted.posts.length
+      put.run(JSON.stringify([{ ...item, avatar: '🌱' }]))
+      await mounted.request('attendance.refresh')
+      assert.ok(mounted.posts.length > before)
+      assert.equal(await mounted.request('attendance.avatar', query), null)
+      assert.equal(restore(host.data().storage['attendance.v1']).bots[0].avatar, undefined)
+    } finally {
+      await mounted.deactivate()
+    }
+  })
+})
+
+test('both history paths retain beyond 1,800 records and bound the latest 3,600 independently of roster size', () => {
+  const turns = Array.from({ length: 3601 }, (_, i) => span(t - 2 * i - 2, t - 2 * i - 1))
+  for (const legacy of [true, false]) {
+    const book = empty()
+    book.history = turns.slice().reverse()
+    if (legacy) apply(book, assemble(input(), t), t)
+    else syncLocal(book, input(), t)
+    assert.equal(book.history.length, 3600)
+    assert.equal(book.history[0].until, t - 1)
+    assert.equal(book.history.at(-1)?.until, t - 7199)
+    assert.ok(book.warnings.some((w) => w.includes('3,600')))
+    assert.equal(restore(encode(book)).history.length, 3600)
+  }
+})
+
+test('oversized history snapshots remain readable and keep the most recent turns and live state', () => {
+  const book = run()
+  book.history = Array.from({ length: 3600 }, (_, i) => ({
+    ...span(t - i - 1, t - i), uid: String(i), group: '组'.repeat(180)
+  }))
+  const saved = restore(encode(book))
+  assert.equal(book.history.length, 3600)
+  assert.ok(saved.history.length > 1800 && saved.history.length < book.history.length)
+  assert.equal(saved.history[0].uid, '0')
+  assert.equal(saved.history.at(-1)?.uid, String(saved.history.length - 1))
+  assert.equal(saved.sessions.length, book.sessions.length)
+  assert.ok(saved.warnings.includes('快照大小受限，已省略部分较早记录'))
+})
+
 test('roster merges bots and botsNewerAgents, deduplicates with newer precedence, and ignores malformed or unreadable domains', async () => {
   await withProfile(async (db, _file, { source }) => {
     const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
@@ -3701,6 +3860,22 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
     assert.equal(workerRow?.convName, null)
     assert.equal(workerRow?.retries, 0)
     assert.equal(workerRow?.submitted, null)
+    const writer = new DatabaseSync(dbPath)
+    try {
+      writer.exec(`
+        WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<3602)
+        INSERT INTO journal_items
+        SELECT session_id, epoch, n+10, 'extra-'||n, NULL, NULL, 1, 1, 0, 0, 'turn', 'thread', 0,
+          'completed', 5000+n, payload_json FROM journal_items CROSS JOIN seq WHERE item_id='turn-1'
+      `)
+    } finally {
+      writer.close()
+    }
+    const window = await querySqlite<LocalTurn>(dbPath, unbound.query, unbound.params)
+    assert.equal(window.length, 3601)
+    assert.equal(window[0].phase, 'running')
+    assert.equal(window[1].end, 8602)
+    assert.equal(window.at(-1)?.end, 5003)
   })
 })
 
@@ -3730,7 +3905,7 @@ test('the release manifest matches Marketplace searches by name with or without 
 
 test('the fallback version, footer and update dialog agree before the worker responds', () => {
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.6.3')
+  assert.equal(VERSION, '1.6.4')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion"'))
   assert.equal(updater().request('status').current, VERSION)
@@ -4208,14 +4383,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.6.4']) {
+    for (const after of [VERSION, '1.6.5']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.6.4')
+      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.6.5')
       assert.match(zh.format(result.notes), after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -4265,13 +4440,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.6.4' })
+  const partial = releaseFixture({ after: '1.6.5' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.6.4')
+  assert.equal(result.current, '1.6.5')
   assert.equal(result.version, '1.7.0')
-  assert.equal(zh.format(result.message), '已更新至 v1.6.4')
+  assert.equal(zh.format(result.message), '已更新至 v1.6.5')
   assert.match(zh.format(result.notes), /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

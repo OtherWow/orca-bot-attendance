@@ -134,7 +134,7 @@ async function createView(initial = {}) {
             if (name === 'attendance.release')
               return {
                 stage: 'installing',
-                current: '1.6.3',
+                current: '1.6.4',
                 version: '2.0.0',
                 message: { key: 'stale' },
                 notes: '',
@@ -211,9 +211,14 @@ try {
       await page.selectOption('#sort', 'name')
       for (const width of [280, 390, 600, 650, 720, 860, 1440]) {
         await page.setViewportSize({ width, height: 820 })
-        await page.evaluate(
-          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-        )
+        // Wait for the vertical graph's ResizeObserver to lay out this viewport.
+        // Under load two animation frames can still see the previous graph.
+        await page.waitForFunction((target) => {
+          const view = document.getElementById('topoView')
+          const stage = view.querySelector('.topo-stage[data-direction="TB"]')
+          return innerWidth === target &&
+            stage?.offsetWidth === Math.max(244, Math.min(520, view.clientWidth - 24))
+        }, width)
         await check(locale + ' ' + theme + ' topology ' + width, [
           'html',
           '#tools',
@@ -335,7 +340,7 @@ try {
   await page.evaluate(() =>
     window.mock.release({
       stage: 'available',
-      current: '1.6.3',
+      current: '1.6.4',
       version: '2.0.0',
       message: { key: 'available', values: { version: '2.0.0' } },
       notes: { key: 'autoUpdate' }

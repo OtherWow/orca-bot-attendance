@@ -8,27 +8,33 @@ import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { stripTypeScriptTypes } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { syncLocal, syncPeers } from '../src/native.ts'
-import { collect, localReader } from '../src/source.ts'
+import { avatarChunk, collect, localReader } from '../src/source.ts'
 import { empty } from '../src/model.ts'
 import assert from 'node:assert/strict'
 
 const book = empty()
+let roster = []
 if (process.argv.includes('--stored')) {
   const key = await resolvePluginKey()
   const file = join(orcaDataDir(), 'plugins-data', key, 'storage.json')
   const store = JSON.parse(await readFile(file, 'utf8'))
   Object.assign(book, JSON.parse(inflateRawSync(Buffer.from(store['attendance.v1'], 'base64'))))
-  if (process.argv.includes('--preview')) syncLocal(book, await localReader()(), Date.now())
+  if (process.argv.includes('--preview')) {
+    const data = await localReader()()
+    roster = data.roster ?? []
+    syncLocal(book, data, Date.now())
+  }
 } else {
   const data = await collect(),
     now = Date.now()
+  roster = data.roster ?? []
   syncLocal(book, data, now)
   syncPeers(book, data.page, now)
 }
 console.log({
   bots: book.bots.length,
   history: book.history.length,
-  groups: book.groups.map((g) => [g.name, g.members.length]),
+  groups: book.groups.length,
   warnings: book.warnings
 })
 const browser = await chromium.launch({
@@ -40,6 +46,15 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 752 }, hasTouch: true })
   page.setDefaultTimeout(3500)
   const errors = []
+  const loaded = new Set()
+  await page.exposeFunction('readAvatar', ({ botId, avatar, index }) => {
+    const bot = roster.find((r) => 'local/' + r.id === botId && r.avatar === avatar)
+    if (!bot) return null
+    return avatarChunk(bot, index).then((chunk) => {
+      if (chunk && !chunk.more) loaded.add(botId)
+      return chunk
+    })
+  })
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
@@ -59,6 +74,7 @@ try {
         plugin: {
           on() {},
           request: async (name, opts) => {
+            if (name === 'attendance.avatar') return window.readAvatar(opts)
             if (name === 'attendance.jump') return { ok: true }
             if (name === 'attendance.release') {
               window.releaseCalls.push(opts.action)
@@ -66,8 +82,8 @@ try {
               if (opts.action !== 'check') {
                 return {
                   stage: 'installing',
-                  current: '1.6.3',
-                  version: '1.6.4',
+                  current: '1.6.4',
+                  version: '1.6.5',
                   message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…',
                   notes: '',
                   phase: 'refresh-catalog',
@@ -78,9 +94,9 @@ try {
               }
               return {
                 stage: 'available',
-                current: '1.6.3',
-                version: '1.6.4',
-                message: '发现新版本 v1.6.4',
+                current: '1.6.4',
+                version: '1.6.5',
+                message: '发现新版本 v1.6.5',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -97,12 +113,22 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.6.3')
+  assert.equal(await page.innerText('#version'), 'v1.6.4')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
   const rows = page.locator('button.member')
   await rows.first().waitFor()
   assert.equal(await rows.count(), book.bots.length)
+  assert.equal(await rows.locator('.avatar').count(), book.bots.length)
+  if (roster.length) {
+    const expected = roster.filter((r) => /^(upload|mascot):/.test(r.avatar ?? '')).length
+    await page.waitForFunction((count) => document.querySelectorAll('button.member .avatar').length >= count &&
+      [...document.querySelectorAll('button.member .avatar')].filter(
+        (el) => getComputedStyle(el, '::after').backgroundImage.startsWith('url(')
+      ).length === count, expected, { timeout: 15000 })
+    assert.equal(loaded.size, expected)
+    console.log('Browser rendered', expected, 'local image avatars')
+  }
   await shot('wide')
   await page.setViewportSize({ width: 820, height: 870 })
   await page.click('#filter')
