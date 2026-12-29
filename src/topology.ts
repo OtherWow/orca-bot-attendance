@@ -1,5 +1,6 @@
 import { english } from './i18n.ts'
 import {
+  canCloseTab,
   peerWorkerKey,
   type Book,
   type BotTask,
@@ -10,7 +11,10 @@ import {
   type UnreadReply
 } from './model.ts'
 
-type Jump = { kind: 'group'; groupId: string } | { kind: 'chat'; botId: string; chatId: string }
+type Jump =
+  | { kind: 'group'; groupId: string }
+  | { kind: 'chat'; botId: string; chatId: string }
+  | { kind: 'terminal'; botId: string; paneKey: string }
 type Root = {
   id: string
   botId: string
@@ -37,6 +41,8 @@ type Exec = {
   taskIds: string[]
   reply?: UnreadReply
   tab?: 'open' | 'current'
+  terminal?: boolean
+  closable?: boolean
   name: string
   status: 'working' | 'waiting' | 'blocked' | 'idle' | 'unread' | 'unknown'
   host: string
@@ -86,8 +92,10 @@ export function buildBotTopology(
   const unread = local
     ? replies.filter((r) => r.bot === row.bot.id && r.sid && (!groupFilter || r.group === groupFilter))
     : []
-  const opened = local && !groupFilter ? tabs.filter((c) => c.bot === row.bot.id && c.sid) : []
-  if (!items.length && !row.active.length && !row.waiting.length && !unread.length && !opened.length) return null
+  const opened = !groupFilter ? tabs.filter((c) => c.bot === row.bot.id && c.sid) : []
+  const terminals = row.terminals
+  if (!items.length && !row.active.length && !row.waiting.length && !unread.length && !opened.length && !terminals.length)
+    return null
 
   const jump = (group: string, chatId: string): Jump =>
     group && group !== '?' && book.groups.some((g) => g.id === group && g.workspace)
@@ -109,8 +117,31 @@ export function buildBotTopology(
   const sessions = new Map<string, Exec>()
   const byChat = new Map(visible.map((item) => [item.chatId, item]))
   const byReply = new Map(unread.map((r) => [r.sid, r]))
-  const byTab = new Map(opened.map((c) => [c.sid, c]))
-  function add(s: Identity & Partial<Session>, status: Exec['status']) {
+  const byTab = new Map(opened.filter((c) => !c.terminal).map((c) => [c.sid, c]))
+  const terminalTabs = new Map(opened.filter((c) => c.terminal).map((c) => [c.sid, c]))
+  const byPane = new Map(terminals.map((s) => [s.sid, s]))
+  const resolved = new Set<string>()
+  function addTerminal(pane: string, status: Exec['status']) {
+    const key = 'terminal/' + pane
+    if (sessions.has(key)) return
+    const terminal = byPane.get(pane)
+    const tabId = pane.split(':')[0]
+    const tab = terminalTabs.get(tabId)
+    const first = !resolved.has(tabId)
+    resolved.add(tabId)
+    const agent = terminal?.agent
+    const name = displayName(tab?.title) || displayName(terminal?.title) ||
+      (agent ? agent[0].toUpperCase() + agent.slice(1) : ui.t('topoTerminal'))
+    sessions.set(key, {
+      id: 'exec-' + sessions.size, kind: 'chat', terminal: true, taskIds: [], name,
+      host: row.bot.host, grouped: false, status,
+      since: terminal?.at && terminal.at <= now ? terminal.at : 0,
+      tab: tab?.current && first ? 'current' : 'open',
+      ...(local ? { jump: { kind: 'terminal' as const, botId: row.bot.id, paneKey: pane } } : {})
+    })
+  }
+  function add(s: Identity & Partial<Pick<Session, 'since' | 'at'>>, status: Exec['status']) {
+    if (byPane.has(s.sid)) return addTerminal(s.sid, status)
     if (sessions.has(s.sid)) return
     const meta = local && status !== 'idle' && status !== 'unread' ? book.sessionMeta?.[s.sid] : undefined
     const owner = byChat.get(s.sid)
@@ -152,6 +183,7 @@ export function buildBotTopology(
       status,
       since: since > 0 && since <= now ? since : 0,
       ...(reply ? { reply } : {}),
+      ...(tab && status === 'idle' && canCloseTab(book, tab, now) ? { closable: true } : {}),
       ...(tab ? { tab: tab.current ? 'current' : 'open' } : {}),
       ...(local ? { jump: jump(s.group, s.sid) } : {})
     })
@@ -173,7 +205,16 @@ export function buildBotTopology(
   )
   const overflowExecs = live.length - execs.length
   for (const reply of unread) add(reply, 'unread')
-  for (const { bot, sid } of opened) add({ bot, sid, group: '' }, 'idle')
+  for (const { bot, sid, terminal } of opened) {
+    if (!terminal) add({ bot, sid, group: '' }, 'idle')
+    else {
+      for (const p of terminals) {
+        if (p.sid.startsWith(sid + ':')) addTerminal(p.sid, p.state === 'done' ? 'idle' : 'unknown')
+      }
+      if (!resolved.has(sid)) addTerminal(sid, 'unknown')
+    }
+  }
+  for (const p of terminals) addTerminal(p.sid, p.state === 'done' ? 'idle' : 'unknown')
   for (const { bot, chatId: sid, group } of visible) {
     if (sid) add({ bot, sid, group }, 'idle')
   }
@@ -251,7 +292,7 @@ export function buildGlobalTopology(
       lane &&
       !foreground.has(row.bot.id) &&
       !lane.tasks.length &&
-      lane.execs.every((e) => e.status === 'idle' && e.tab === 'open')
+      lane.execs.every((e) => e.tab === 'open' && (e.status === 'idle' || (e.terminal && e.status === 'unknown')))
     if (!lane || tabsOnly) {
       const list = row.state === 'unknown' ? unknown : idle
       list.push(lane ? { ...lane.bot, openTabs: lane.execs } : botNode(row))

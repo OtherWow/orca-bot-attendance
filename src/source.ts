@@ -24,7 +24,8 @@ import {
   type Point,
   type Sample,
   type SessionMeta,
-  type Signal
+  type Signal,
+  type Terminal
 } from './model.ts'
 
 const root = orcaDataDir()
@@ -230,13 +231,24 @@ export type LocalTurn = {
 }
 type Agent = Point & {
   childWorking?: boolean
+  tabTitle?: string
   parent?: string
   taskTitle?: string
   sid: string
   pane: string
   agent: string
 }
-type Workspace = { host: string; id: string; home: boolean; bot: string; group: string; agents: Agent[] }
+type TerminalPane = Omit<Terminal, 'seen' | 'bot' | 'group'>
+type Workspace = {
+  host: string
+  id: string
+  home: boolean
+  bot: string
+  group: string
+  agents: Agent[]
+  terminals?: TerminalPane[]
+  ownerId?: string
+}
 export type PeerEnv = { id: string; name: string }
 export type Page = {
   knownPeers?: string[]
@@ -347,7 +359,7 @@ export function applyDirectory(bots: Bot[], names: Page['hostNames'], entries?: 
   }
 }
 
-function projectAgents(rawAgents: unknown, ownerChat: string, outside: boolean): Agent[] {
+function projectAgents(rawAgents: unknown, ownerChat: string, outside: boolean, home: boolean): Agent[] {
   if (!Array.isArray(rawAgents)) return []
   const result: Agent[] = []
   for (const item of rawAgents) {
@@ -376,6 +388,11 @@ function projectAgents(rawAgents: unknown, ownerChat: string, outside: boolean):
       sid,
       pane,
       ...(linked ? { parent } : {}),
+      // The paired host's Bot workspace inventory includes idle chat tabs.
+      // Exclude projects, group members and children even on a direct host read.
+      ...(home && validPane && !a.parentPaneKey && isReopenableLocalBotChatId(sid)
+        ? { tabTitle: shortTitle(a.conversationName) }
+        : {}),
       ...(taskTitle ? { taskTitle } : {}),
       agent: typeof a.agentType === 'string' ? a.agentType : '',
       childWorking: children.some((c) => asObj(c)?.state === 'working'),
@@ -385,6 +402,37 @@ function projectAgents(rawAgents: unknown, ownerChat: string, outside: boolean):
     })
   }
   return result
+}
+
+export function terminalTab(pane: unknown): string {
+  if (typeof pane !== 'string' || pane.length !== 73) return ''
+  const [tab, leaf] = pane.split(':')
+  return uuidPattern.test(tab) && uuidPattern.test(leaf) ? tab : ''
+}
+
+// Keep only explicit agent metadata. Shell labels, command lines, task
+// descriptions and output previews must never serve as terminal titles.
+function projectTerminals(raw: unknown, workspace: string): TerminalPane[] {
+  if (!workspace || !Array.isArray(raw)) return []
+  const out: TerminalPane[] = []
+  for (const value of raw) {
+    const a = asObj(value)
+    if (!a || typeof a.paneKey !== 'string' || !terminalTab(a.paneKey) || a.hasLivePty === false) continue
+    const main = asObj(a.mainAgent)
+    const state = main?.outcome === 'unconfirmed' ? undefined : main?.state ?? a.state
+    const started = main?.stateStartedAt ?? a.stateStartedAt
+    const title = shortTitle(a.conversationName)
+    const agent = cleanText(a.agentType)
+    out.push({
+      workspace, sid: a.paneKey,
+      ...(isReopenableLocalBotChatId(a.orcaSessionId) ? { sessionId: a.orcaSessionId } : {}),
+      ...(title ? { title } : {}),
+      ...(/^[a-z0-9_-]{1,32}$/i.test(agent) ? { agent } : {}),
+      ...(state === 'working' || state === 'done' || state === 'waiting' || state === 'blocked' ? { state } : {}),
+      at: typeof started === 'number' && Number.isSafeInteger(started) && started > 0 ? started : 0
+    })
+  }
+  return out
 }
 
 export function projectPairedHosts(raw: unknown): PeerEnv[] {
@@ -439,7 +487,7 @@ export function projectWorktreePage(raw: unknown): Page {
     const bot = typeof w.bot === 'string' ? w.bot : ''
     const home = w.botHome === true
     const ownerChat = bot && !home && worktreeId ? cleanText(asObj(w.botOwner)?.originChatSessionId) : ''
-    const agents = projectAgents(w.agents, ownerChat, !bot && !!worktreeId)
+    const agents = projectAgents(w.agents, ownerChat, !bot && !!worktreeId, home && !!bot && !!worktreeId)
     if (!bot) {
       for (const agent of agents) {
         outside.push({ ...agent, host, workspace: worktreeId })
@@ -453,13 +501,17 @@ export function projectWorktreePage(raw: unknown): Page {
           : ''
         : ''
     if (bot || group !== '') {
+      const terminals = bot && !group ? projectTerminals(w.agents, worktreeId) : []
+      const ownerId = terminals.length && !home ? asObj(w.botOwner)?.botId : undefined
       rows.push({
         host,
         id: home || group !== '' ? worktreeId : '',
         home,
         bot,
         group,
-        agents
+        agents,
+        ...(terminals.length ? { terminals } : {}),
+        ...(isValidLocalBotId(ownerId) ? { ownerId } : {})
       })
     }
   }
@@ -574,7 +626,11 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
       args,
       { env: childEnv(), timeout: 12_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', windowsHide: true },
       (err, out) => {
-        if (err) return reject(new Error('metadata unavailable'))
+        // Orca returns a structured per-chat refusal with exit code 1.
+        // No other failed command, timeout, or receipt signals success.
+        const refusal = err?.code === 1 && !err.killed && !err.signal &&
+          args[0] === 'bot' && args[1] === 'chats' && args[2] === 'close'
+        if (err && !refusal) return reject(new Error('metadata unavailable'))
         let parsed: unknown
         try {
           parsed = JSON.parse(out.trim() || 'null')
@@ -582,6 +638,11 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
           return reject(new Error('invalid metadata'))
         }
         try {
+          if (refusal) {
+            const rows = asObj(asObj(parsed)?.result)?.chats
+            if (!Array.isArray(rows) || rows.length !== 1 || asObj(rows[0])?.status !== 'refused')
+              return reject(new Error('metadata unavailable'))
+          }
           resolve(project(parsed))
         } catch {
           reject(new Error('invalid metadata'))
@@ -736,6 +797,82 @@ export function projectReopenLocalBotChat(
     focused: res.focused === true,
     ...(needsBotNameVerify ? { needsBotNameVerify } : {})
   }
+}
+
+export type CloseChatStatus =
+  | 'closed' | 'already' | 'busy' | 'viewed' | 'items' | 'linked' | 'protected' | 'changed' | 'permission' | 'failed'
+
+// Only an explicit, confirmed local UI action may reach this command. The
+// host checks for subscribers, pending mail, work and other protected uses
+// atomically. Do not retry, force, or fall back to a name or terminal ID.
+export async function closeLocalBotChat(
+  bot: Pick<Roster, 'id' | 'name'>,
+  chatId: string,
+  execCli: OrcaCliRunner = runOrcaCli
+): Promise<CloseChatStatus> {
+  if (!isValidLocalBotId(bot.id) || !isReopenableLocalBotChatId(chatId)) return 'changed'
+  try {
+    return await execCli(
+      ['bot', 'chats', 'close', chatId, '--bot=' + bot.id, '--environment', 'local', '--json'],
+      (raw): CloseChatStatus => {
+        const envelope = asObj(raw)
+        const result = asObj(envelope?.result)
+        if (envelope?.ok !== true || result?.bot !== bot.name ||
+            !Array.isArray(result.chats) || result.chats.length !== 1) return 'failed'
+        const row = asObj(result.chats[0])
+        if (!row || typeof row.chatId !== 'string' || normalizeReturnedChatId(row.chatId) !== chatId.toLowerCase())
+          return 'failed'
+        if (row.status === 'closed') return 'closed'
+        if (row.status === 'already-closed') return 'already'
+        if (row.status !== 'refused') return 'failed'
+        // Keep diagnostic text and titles outside the panel and storage.
+        const why = cleanText(row.reason)
+        if (/looking at it|has it open/i.test(why)) return 'viewed'
+        if (/open items/i.test(why)) return 'items'
+        if (/working,|running workers|unread mail|waits for an answer/i.test(why)) return 'busy'
+        if (/automation|another app/i.test(why)) return 'linked'
+        if (/changed|cannot tell|no such chat/i.test(why)) return 'changed'
+        if (/could not/i.test(why)) return 'failed'
+        return 'protected'
+      }
+    )
+  } catch {
+    return 'failed'
+  }
+}
+
+// A panel supplies a pane key only. Resolve the handle afresh in the
+// authorized local workspace. A split tab without a unique pane fails closed.
+export async function focusLocalTerminal(
+  workspace: string,
+  pane: string,
+  sessionId: string | undefined,
+  cancelled: () => boolean,
+  execCli: OrcaCliRunner = runOrcaCli
+): Promise<boolean> {
+  const tabOnly = uuidPattern.test(pane)
+  if ((!tabOnly && !terminalTab(pane)) || !workspace || workspace.length > 550 ||
+      /[\x00-\x1f\x7f]/.test(workspace) || cancelled()) return false
+  const handle = await execCli(
+    ['agent', 'list', '--worktree=' + workspace, '--environment', 'local', '--json'],
+    (raw) => {
+      const envelope = asObj(raw)
+      const result = asObj(envelope?.result)
+      if (envelope?.ok !== true || !Array.isArray(result?.agents) || (tabOnly && result.truncated !== false)) return
+      const matches = result.agents.map(asObj).filter((a) =>
+        a?.kind === 'terminal' && a.hostId === 'local' && a.worktreeId === workspace &&
+        (tabOnly ? terminalTab(a.paneKey) === pane : a.paneKey === pane) &&
+        (!sessionId || a.orcaSessionId === sessionId)
+      )
+      const id = matches.length === 1 ? matches[0]?.terminalHandle : undefined
+      return typeof id === 'string' && /^term_[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : undefined
+    }
+  )
+  if (!handle || cancelled()) return false
+  return execCli(['terminal', 'switch', '--terminal', handle, '--environment', 'local', '--json'], (raw) => {
+    const envelope = asObj(raw)
+    return envelope?.ok === true && asObj(asObj(envelope.result)?.focus)?.navigated === true
+  })
 }
 
 export async function reopenLocalBotChat(
@@ -1289,6 +1426,7 @@ async function readTabLayout(bots: readonly ChatOwner[]): Promise<ChatTab[]> {
     workspace: string
     sid: string
     label: string | null
+    terminal: number
     custom: string | null
     focused: number | null
     current: number | null
@@ -1307,11 +1445,17 @@ async function readTabLayout(bots: readonly ChatOwner[]): Promise<ChatTab[]> {
       ),l.activeId) END activeId
       FROM layout l
     )
-    SELECT a.workspace, t.value->>'$.entityId' sid, a.focused,
-           substr(t.value->>'$.customLabel',1,80) custom, substr(t.value->>'$.label',1,80) label,
+    SELECT a.workspace, a.focused,
+           coalesce(nullif(t.value->>'$.entityId',''),
+                    CASE WHEN t.value->>'$.contentType'='terminal' THEN t.value->>'$.id' END) sid,
+           t.value->>'$.contentType'='terminal' terminal,
+           substr(t.value->>'$.customLabel',1,80) custom,
+           substr(CASE WHEN t.value->>'$.contentType'='agent-session' THEN t.value->>'$.label'
+                       WHEN json_type(t.value,'$.aiVaultTitle')='text' THEN t.value->>'$.aiVaultTitle'
+                       ELSE t.value->>'$.aiVaultTitle.title' END,1,80) label,
            (t.value->>'$.id')=a.activeId current
     FROM active a JOIN json_each(a.tabs) t
-    WHERE json_type(a.tabs)='array' AND t.type='object' AND t.value->>'$.contentType'='agent-session'
+    WHERE json_type(a.tabs)='array' AND t.type='object' AND t.value->>'$.contentType' IN ('agent-session','terminal')
       AND coalesce(t.value->>'$.executionHostId','local')='local'
       AND coalesce(t.value->>'$.worktreeId',a.workspace)=a.workspace
     ORDER BY a.position,t.key`,
@@ -1322,14 +1466,15 @@ async function readTabLayout(bots: readonly ChatOwner[]): Promise<ChatTab[]> {
     const { workspace, sid, current } = row
     const owner = owners.get(workspace)
     if (!owner || !isReopenableLocalBotChatId(sid)) continue
-    const key = owner.id + '/' + sid
+    const key = owner.id + (row.terminal ? '/terminal/' : '/') + sid
     const previous = tabs.get(key)
     if (previous && (previous.current || !current)) continue
     tabs.set(key, {
       bot: 'local/' + owner.id,
       sid,
       workspace,
-      homeChat: sid === owner.home,
+      homeChat: !row.terminal && sid === owner.home,
+      ...(row.terminal ? { terminal: true } : {}),
       label: shortTitle(row.label),
       custom: shortTitle(row.custom),
       ...(row.focused ? { activeWorkspace: true } : {}),
@@ -1340,10 +1485,10 @@ async function readTabLayout(bots: readonly ChatOwner[]): Promise<ChatTab[]> {
 }
 
 async function withTabNames(tabs: readonly ChatTab[]): Promise<OpenChat[]> {
-  const wanted = new Set(tabs.filter((t) => !t.homeChat && !t.custom).map((t) => t.sid))
+  const wanted = new Set(tabs.filter((t) => !t.terminal && !t.homeChat && !t.custom).map((t) => t.sid))
   const names = await chatNames(root, wanted)
   return tabs.map(({ workspace, label, custom, ...chat }) => {
-    const record = names.get(chat.sid)
+    const record = chat.terminal ? undefined : names.get(chat.sid)
     const name = !chat.homeChat && record?.workspace === workspace ? shortTitle(record.title) : ''
     const title = custom || name || (label === 'Codex Chat' ? '' : label)
     if (title && !(chat.homeChat && title === 'Home')) chat.title = title

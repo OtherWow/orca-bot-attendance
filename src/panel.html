@@ -83,6 +83,17 @@
  <div id="drawerStatus" role="status" aria-live="polite" aria-atomic="true"></div>
  <div id="detail"></div>
 </dialog>
+<dialog id="closeChat" aria-labelledby="closeChatTitle" aria-describedby="closeChatTarget closeChatNote">
+ <section>
+  <strong id="closeChatTitle" data-t="closeChatTitle"></strong>
+  <p id="closeChatTarget"></p>
+  <p id="closeChatNote" data-t="closeChatNote"></p>
+  <div class="update-actions">
+   <button type="button" id="cancelChatClose" data-t="closeChatCancel"></button>
+   <button type="button" id="confirmChatClose" data-t="closeChatAction"></button>
+  </div>
+ </section>
+</dialog>
 <dialog id="upgrade" aria-labelledby="upgradeTitle">
  <div class="line detail-head"><strong id="upgradeTitle" data-t="updateTitle"></strong><button id="dismissUpgrade" data-aria-label="closeUpdate"><i data-i="close"></i></button></div>
  <section>

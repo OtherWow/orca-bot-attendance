@@ -35,6 +35,10 @@ import {
   parseSessionAcks,
   readActiveItems,
   readWorkerContexts,
+  focusLocalTerminal,
+  closeLocalBotChat,
+  type CloseChatStatus,
+  type OrcaCliRunner,
   reopenLocalBotChat,
   type Inputs,
   sessionFromPane,
@@ -3049,6 +3053,65 @@ function peerWorktreeSample(host: string, titles: string[], parent = solo) {
   })
 }
 
+test('paired workspace tabs include idle chats beside the active worker, across local reads and closures', async () => {
+  const p = peerWorktreeSample('local', ['Run checks'])
+  const home = p.rows[0]
+  const chats = Array.from({ length: 8 }, (_, i) => {
+    const chatId = testId(i)
+    return {
+      orcaSessionId: chatId, paneKey: chat(chatId, 'done', t).pane, conversationName: 'Window ' + i,
+      mainAgent: { state: 'done', stateStartedAt: t }, prompt: 'excluded', lastAssistantMessage: 'excluded'
+    }
+  })
+  const tabs = projectWorktreePage({ ok: true, result: {
+    hostScope: { hostIds: ['local'], omittedHostIds: [] }, truncated: false,
+    worktrees: [{ hostId: 'local', worktreeId: home.id, bot: home.bot, botHome: true,
+      agents: [
+        ...chats, { ...chats[0], orcaSessionId: testId(8), parentPaneKey: chats[1].paneKey, paneKey: chat(testId(8), 'done', t).pane,
+          conversationName: 'excluded' },
+        { ...chats[0], orcaSessionId: sid, paneKey: pane, conversationName: 'excluded' }
+      ] }]
+  } })
+  // The dispatched agent must have a different identity from its parent and all tabs.
+  Object.assign(p.rows[1].agents[0], { sid: testId(9), pane: chat(testId(9), 'working', t).pane })
+  p.rows[0] = tabs.rows[0]
+  assert.equal(JSON.stringify(p).includes('excluded'), false)
+  const data = await collectPage(
+    async () => ({ hosts: ['local'], partial: false, omitted: [remoteHost], rows: [] }),
+    async () => [{ id: solo, name: 'Paired' }], async () => p
+  )
+  const b = empty()
+  const graph = () => buildGlobalTopology(b.bots.map((v) => describe(b, v, '', b.at)), b, '', b.at)
+  syncPeers(b, data, t + 10)
+  const bot = b.bots[0]
+  const top = graph()
+  assert.equal(top.lanes.length, 1)
+  assert.equal(top.lanes[0].execs.length, 9)
+  assert.equal(top.lanes[0].execs.filter((n) => n.tab === 'open').length, 8)
+  assert.equal(top.lanes[0].execs.filter((n) => n.kind === 'worker').length, 1)
+  assert.ok(top.lanes[0].execs.every((n) => !n.jump && !n.closable))
+  assert.equal(top.lanes[0].bot.activeCount, 1)
+  assert.equal(persistable(b).openChats, undefined)
+  syncLocal(b, { ...input(), openChats: [{ bot: a.bot, sid: solo, homeChat: true }] }, t + 20)
+  assert.equal(b.openChats!.length, 9)
+  const homeRows = data.rows.find((w) => w.home)!.agents
+  Object.assign(homeRows[0], { state: 'working', at: t + 25, tabTitle: 'Renamed' })
+  syncPeers(b, data, t + 30)
+  const sameTab = graph().lanes[0].execs.filter((n) => n.name === 'Renamed')
+  assert.equal(sameTab.length, 1)
+  assert.equal(sameTab[0].status, 'working')
+  assert.equal(sameTab[0].tab, 'open')
+  assert.equal(buildGlobalTopology([describe(b, bot, 'other', b.at)], b, 'other', b.at).lanes.length, 0)
+  homeRows.splice(0, 1)
+  for (const w of data.rows) for (const s of w.agents) Object.assign(s, { state: 'done', at: t + 40 })
+  syncPeers(b, data, t + 50)
+  assert.equal(graph().lanes.length, 0)
+  assert.equal([...graph().idle, ...graph().unknown].find((v) => v.botId === bot.id)?.openTabs?.length, 7)
+  syncPeers(b, null, t + 60)
+  assert.equal(b.openChats!.length, 1)
+  assert.equal(b.openChats![0].bot, a.bot)
+})
+
 test('paired Bot worktrees keep three distinct live tasks and their titles across local refreshes', async () => {
   const titles = ['Review  filters', 'Run\nchecks', 'Verify UI']
   const page = await collectPage(
@@ -3898,6 +3961,253 @@ test('opening, switching and closing Bot tabs updates the panel without refreshi
       await mounted.deactivate()
     }
   })
+})
+
+test('standalone panes use the terminal title and live state, never shell labels or ledger time', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const x = input(), owner = x.roster![0], tab = testId(1), paneKey = tab + ':' + testId(2)
+    const shell = { id: tab, entityId: tab, contentType: 'terminal', worktreeId: owner.workspace,
+      label: 'excluded shell', aiVaultTitle: { title: 'Terminal   title', sessionId: 'excluded' } }
+    const profile = (terminal = shell) => db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('workspaceSession',?)")
+      .run(JSON.stringify({ activeWorkspaceKey: owner.workspace, activeTabId: tab,
+        unifiedTabs: { [owner.workspace]: [
+          { id: 'main', entityId: solo, contentType: 'agent-session' }, terminal,
+          { ...terminal, executionHostId: 'paired', entityId: testId(8) },
+          { ...terminal, worktreeId: 'folder:other', entityId: testId(9) }
+        ] }
+      }))
+    profile()
+    x.openChats = await source.readOpenChats(x.roster!)
+    assert.equal(x.openChats.length, 2)
+    assert.deepEqual(x.openChats[1], {
+      bot: a.bot, sid: tab, homeChat: false, terminal: true, activeWorkspace: true, current: true, title: 'Terminal title'
+    })
+    const b = empty()
+    syncLocal(b, x, t)
+    const graph = (at = t + 50) => buildGlobalTopology([row(b, at)], b, '', at)
+    const nodes = () => graph().lanes[0].execs.filter((e) => e.terminal)
+    assert.equal(nodes()[0].status, 'unknown')
+    assert.equal(nodes()[0].tab, 'current')
+    const main = {
+      paneKey, agentType: 'codex', hasLivePty: true, orcaSessionId: uid,
+      mainAgent: { state: 'working', stateStartedAt: t - 80_000 },
+      conversationName: 'Fallback', prompt: 'excluded', preview: 'excluded', toolInput: 'excluded', taskTitle: 'excluded'
+    }
+    const runtime = projectWorktreePage({ ok: true, result: {
+      hostScope: { hostIds: ['local'], omittedHostIds: [] }, truncated: false, worktrees: [{
+        hostId: 'local', botHome: true, bot: owner.name, worktreeId: owner.workspace,
+        agents: [main, main, { ...main, paneKey: tab + ':bad' },
+          { ...main, paneKey: tab + ':' + testId(4), hasLivePty: false }]
+      }]
+    } })
+    assert.equal(JSON.stringify(runtime).includes('excluded'), false)
+    syncPeers(b, runtime, t + 1)
+    assert.equal(nodes().length, 1)
+    assert.equal(nodes()[0].name, 'Terminal title')
+    assert.equal(nodes()[0].since, t - 80_000)
+    assert.equal(nodes()[0].status, 'working')
+    assert.deepEqual(nodes()[0].jump, { kind: 'terminal', botId: a.bot, paneKey })
+    assert.equal(row(b, t + 2).active.length, 1)
+    assert.equal(row(b, t + 2, 'local/g').active.length, 0)
+    assert.equal(row(b, t + 2).today, 0)
+    assert.equal(row(b, t + 2).spans.length, 0)
+    assert.equal(row(b, t + 70_000).active.length, 0)
+    assert.equal(persistable(b).terminals, undefined)
+    assert.equal(JSON.stringify(persistable(b)).includes('Fallback'), false)
+    assert.equal(JSON.stringify(persistable(b)).includes('Terminal title'), false)
+    const panes = runtime.rows[0].terminals!
+    panes[1] = { ...panes[0], sid: tab + ':' + testId(5), at: t + 5000, state: 'blocked' }
+    syncPeers(b, runtime, t + 3)
+    assert.equal(nodes().length, 2)
+    assert.equal(nodes().filter((e) => e.tab === 'current').length, 1)
+    assert.equal(nodes().find((e) => e.status === 'blocked')!.since, 0)
+    assert.equal(row(b, t + 4).waiting.length, 1)
+    assert.equal(row(b, t + 4).pauses.length, 0)
+    syncLocal(b, { ...x, openChats: [x.openChats[0]] }, t + 5)
+    assert.equal(nodes().length, 0)
+    assert.equal(row(b, t + 6).active.length, 0)
+    assert.equal(b.history.length + b.sessions.length, 0)
+  })
+})
+
+test('terminal jumps re-resolve a single local pane and never select an ambiguous tab', async () => {
+  const workspace = 'folder:' + testId(1), tab = testId(2), key = tab + ':' + solo
+  const target = { hostId: 'local', kind: 'terminal', paneKey: key, orcaSessionId: uid,
+    worktreeId: workspace, terminalHandle: 'term_exact' }
+  let agents = [target, { ...target, hostId: 'paired' }, { ...target, worktreeId: 'folder:other' },
+    { ...target, kind: 'chat' }, { ...target, paneKey: tab + ':' + testId(8) }]
+  const calls: string[][] = []
+  let navigated = true, truncated = false, cancelled = false
+  const exec: OrcaCliRunner = async (args, project) => {
+    calls.push(args)
+    return project({ ok: true, result: args[0] === 'agent' ? { agents, truncated } : { focus: { navigated } } })
+  }
+  const focus = (pane: string, id: string | undefined = uid) =>
+    focusLocalTerminal(workspace, pane, id, () => cancelled, exec)
+  assert.equal(await focus(key), true)
+  assert.deepEqual(calls[1], ['terminal', 'switch', '--terminal', 'term_exact', '--environment', 'local', '--json'])
+  assert.equal(await focus(tab), false)
+  assert.equal(await focus(key, solo), false)
+  agents = [target]
+  truncated = true
+  assert.equal(await focus(tab), false)
+  cancelled = true
+  assert.equal(await focus(key), false)
+  cancelled = false
+  agents = [{ ...target, terminalHandle: '--all' }]
+  assert.equal(await focus(key), false)
+  assert.equal(await focus('wrong'), false)
+  assert.equal(calls.filter((args) => args[0] === 'terminal').length, 1)
+  agents = [target]
+  navigated = false
+  assert.equal(await focus(key), false)
+})
+
+test('terminal jump authorizes the recorded local workspace, ignores client lookalikes and never reopens a chat', async () => {
+  const x = input(), owner = x.roster![0]
+  const workspace = owner.workspace = 'folder:' + testId(3)
+  const paneKey = testId(1) + ':' + testId(2)
+  const botId = 'local/' + owner.id
+  const target = { kind: 'terminal' as const, botId, paneKey }
+  x.page!.rows[0].id = workspace
+  x.page!.rows[0].terminals = [{ workspace, sid: paneKey, sessionId: uid, state: 'working', at: t }]
+  x.openChats = [{ bot: botId, sid: solo, homeChat: true }]
+  const calls: unknown[] = []
+  let stop!: () => Promise<void>
+  const mounted = await mountWorker({
+    default(orca) {
+      stop = start(orca, async () => x, () => t, 0, async () => x.page, undefined, undefined, undefined,
+        undefined, undefined, async () => { calls.push('unexpected reopen'); return { ok: true } }, undefined,
+        async (ws, key, sessionId) => { calls.push({ ws, key, sessionId }); return true })
+    }, deactivate: () => stop()
+  }, { host: mockHost() })
+  try {
+    await mounted.request('attendance.refresh')
+    assert.deepEqual(await mounted.request('attendance.jump', target), { ok: true })
+    for (const forged of [{ botId: 'local/c' }, { paneKey: solo }, { paneKey: 'invalid' }]) {
+      assert.equal((await mounted.request('attendance.jump', { ...target, ...forged })).ok, false)
+    }
+    x.page!.rows[0].terminals = []
+    await mounted.request('attendance.refresh')
+    assert.equal((await mounted.request('attendance.jump', target)).ok, false)
+    assert.deepEqual(calls, [{ ws: workspace, key: paneKey, sessionId: uid }])
+  } finally {
+    await mounted.deactivate()
+  }
+})
+
+test('project terminals honor an explicit Bot owner even across renames and host-local name collisions', () => {
+  const x = input(), bot = testId(2), workspace = 'repo::project'
+  x.roster![0].id = bot
+  const project = {
+    worktreeId: workspace, hostId: 'local', bot: x.roster![1].name, botOwner: { botId: bot },
+    agents: [{ paneKey: testId(6) + ':' + testId(7), agentType: 'codex',
+      mainAgent: { state: 'working', stateStartedAt: t }, orcaSessionId: uid }]
+  }
+  const page = projectWorktreePage({ ok: true, result: {
+    hostScope: { hostIds: ['local'], omittedHostIds: [] }, truncated: false, worktrees: [project]
+  } })
+  const b = empty()
+  syncLocal(b, x, t)
+  syncPeers(b, page, t)
+  assert.equal(b.terminals?.length, 1)
+  assert.equal(b.terminals?.[0].bot, 'local/' + bot)
+  assert.equal(b.terminals?.[0].workspace, workspace)
+  assert.equal(row(b, t).active.length, 1)
+  page.rows[0].ownerId = testId(3)
+  syncPeers(b, page, t + 1)
+  assert.equal(b.terminals, undefined)
+})
+
+test('only the requested local chat can close, with strict checks on the host receipt', async () => {
+  const bot = { id: testId(1), name: 'Local' }
+  const calls: string[][] = []
+  let reply: Record<string, unknown> = { chatId: 'chat:' + solo, status: 'closed', title: 'excluded' }
+  const exec: OrcaCliRunner = async (args, project) => {
+    calls.push(args)
+    return project({ ok: true, result: { bot: bot.name, chats: [reply] } })
+  }
+  const close = () => closeLocalBotChat(bot, solo, exec)
+  assert.equal(await closeLocalBotChat(bot, '--all', exec), 'changed')
+  assert.equal(await closeLocalBotChat({ ...bot, id: 'other' }, solo, exec), 'changed')
+  assert.equal(calls.length, 0)
+  assert.equal(await close(), 'closed')
+  assert.deepEqual(calls[0], ['bot', 'chats', 'close', solo, '--bot=' + bot.id, '--environment', 'local', '--json'])
+  reply = { chatId: uid, status: 'closed' }
+  assert.equal(await close(), 'failed')
+  reply = { chatId: solo, status: 'already-closed' }
+  assert.equal(await close(), 'already')
+  for (const [reason, decision] of [
+    ['Someone is looking at it.', 'viewed'], ['It has open items.', 'items'],
+    ['An automation runs in it.', 'linked'], ['It is working, has a message waiting, or waits for an answer.', 'busy'],
+    ['It is a Home Chat.', 'protected'], ['It changed while it was being closed. Try again.', 'changed']
+  ]) {
+    reply = { chatId: solo, status: 'refused', reason }
+    assert.equal(await close(), decision)
+  }
+  assert.equal(await closeLocalBotChat(bot, solo, async () => { throw Error('unavailable') }), 'failed')
+})
+
+test('close handler rechecks a full snapshot and refuses stale, remote, busy and incomplete targets', async () => {
+  const owner = testId(1), bot = 'local/' + owner, home = testId(2), work = testId(3)
+  const workspace = 'folder:' + testId(4)
+  const idle = { bot, sid: solo, title: 'Same title', homeChat: false }
+  const request = { botId: bot, chatId: solo, confirmed: true as const }
+  const data: Inputs = {
+    roster: [{ id: owner, name: 'Local', agent: 'codex', workspace, home }],
+    members: [], page: { hosts: ['local'], omitted: [], partial: false, rows: [] }, turns: [],
+    activeItems: [{ botId: owner, uid: '123', number: 1, chatId: work, status: 'needs_you' }],
+    openChats: [
+      { ...idle, sid: home, homeChat: true }, { ...idle, sid: uid, current: true },
+      { ...idle, sid: testId(5), terminal: true }, { ...idle, sid: work }, idle
+    ]
+  }
+  let stop!: () => Promise<void>
+  const calls: string[] = []
+  let next: CloseChatStatus = 'viewed'
+  const mounted = await mountWorker({
+    default(orca) {
+      stop = start(orca, async () => structuredClone(data), () => t, 0, async () => data.page,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        async (target, id) => { calls.push(target.id + '/' + id); return next })
+    }, deactivate: () => stop()
+  }, { host: mockHost() })
+  try {
+    const close = (fields: Partial<typeof request> = {}) =>
+      mounted.request('attendance.closeChat', { ...request, ...fields })
+    const first = await mounted.request('attendance.read')
+    const lane = buildGlobalTopology([row(first, t)], first, '', t).lanes[0]
+    assert.deepEqual(lane.execs.filter((e) => e.closable).map((e) => e.jump), [
+      { kind: 'chat', botId: bot, chatId: solo }
+    ])
+    assert.equal(await close({ confirmed: false as true }), 'changed')
+    assert.equal(await close({ botId: remoteHost + '/' + owner }), 'changed')
+    for (const chatId of [home, uid, work, testId(5), testId(9)]) assert.equal(await close({ chatId }), 'changed')
+    data.rosterPartial = true
+    assert.equal(await close(), 'changed')
+    data.rosterPartial = false
+    data.openChats![4] = { ...idle, current: true }
+    assert.equal(await close(), 'changed')
+    data.openChats![4] = idle
+    await mounted.request('attendance.refresh')
+    data.activeItems = null
+    assert.equal(await close(), 'changed')
+    data.activeItems = []
+    assert.deepEqual(calls, [])
+    assert.equal(await close(), 'viewed')
+    assert.equal((await mounted.request('attendance.read')).openChats?.length, 5)
+    next = 'closed'
+    const results = await Promise.all([close(), close()])
+    assert.deepEqual(results.sort(), ['busy', 'closed'])
+    assert.deepEqual(calls, [owner + '/' + solo, owner + '/' + solo])
+    const after = await mounted.request('attendance.read')
+    assert.equal(after.openChats?.length, 4)
+    assert.equal(after.openChats?.some((c) => c.sid === solo), false)
+    assert.equal(after.openChats?.some((c) => c.sid === uid && c.current), true)
+    assert.equal(await close(), 'changed')
+  } finally {
+    await mounted.deactivate()
+  }
 })
 
 test('tabs, items, unread badges and running turns share one session without changing totals', () => {

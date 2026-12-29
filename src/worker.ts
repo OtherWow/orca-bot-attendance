@@ -7,10 +7,14 @@ import { updater, type UpdateState } from './update.ts'
 import type { JsonValue, PluginRequests } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
 import { deflateRawSync, inflateRawSync } from 'node:zlib'
-import { apply, empty, hostName, isCurrentWarning, observe, statusBarSummary, GAP, type Book } from './model.ts'
+import { apply, canCloseTab, empty, hostName, isCurrentWarning, observe, statusBarSummary, GAP, type Book } from './model.ts'
 import {
   discoverLocal,
   dispatchFile,
+  focusLocalTerminal,
+  terminalTab,
+  closeLocalBotChat,
+  type CloseChatStatus,
   isReopenableLocalBotChatId,
   isValidLocalBotId,
   isValidLocalBotName,
@@ -45,9 +49,14 @@ declare module 'orca' {
     }
     'attendance.refresh': { output: Book }
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
+    'attendance.closeChat': {
+      input: { botId: string; chatId: string; confirmed: true }
+      output: CloseChatStatus
+    }
     'attendance.jump': {
       input: {
-        kind: 'bot' | 'group' | 'chat'
+        kind: 'bot' | 'group' | 'chat' | 'terminal'
+        paneKey?: string
         botId?: string
         groupId?: string
         chatId?: string
@@ -82,9 +91,9 @@ export const persistable = (b: Book): Book => {
   const stripAvatars = b.bots.some((bot) => bot.avatar !== undefined)
   const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
   const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
-  const transient = b.activeItems || b.openChats || b.sessionMeta || b.peerWorkerTitles
+  const transient = b.activeItems || b.openChats || b.terminals || b.sessionMeta || b.peerWorkerTitles
   if (!stripAvatars && !stripNeeds && !stripReplies && !transient) return b
-  const { activeItems: _items, openChats: _tabs, sessionMeta: _meta, peerWorkerTitles: _peerTitles, ...ledger } = b
+  const { activeItems: _items, openChats: _tabs, terminals: _terminals, sessionMeta: _meta, peerWorkerTitles: _peerTitles, ...ledger } = b
   return {
     ...ledger,
     ...(stripAvatars ? { bots: b.bots.map(({ avatar: _avatar, ...rest }) => rest) } : {}),
@@ -106,6 +115,7 @@ export function restore(value: unknown): Book {
   for (const bot of b.bots) delete bot.avatar
   delete b.activeItems
   delete b.openChats
+  delete b.terminals
   delete b.sessionMeta
   delete b.peerWorkerTitles
   delete b.unreadHistory
@@ -180,7 +190,9 @@ export function start(
   },
   readDirectory?: typeof botDirectory,
   reopenChat?: typeof reopenLocalBotChat,
-  setupWorkflow?: (jump: (req: JumpReq) => Promise<JumpResult>) => () => void
+  setupWorkflow?: (jump: (req: JumpReq) => Promise<JumpResult>) => () => void,
+  focusPane: typeof focusLocalTerminal = focusLocalTerminal,
+  closeOne: typeof closeLocalBotChat = closeLocalBotChat
 ) {
   // The worker has no locale API. Keep the newest observation in memory only.
   let latestLocale: LocaleReport | undefined
@@ -195,6 +207,7 @@ export function start(
     timer: ReturnType<typeof setInterval> | undefined
   let refreshing: Promise<void> | undefined
   let roster: Inputs['roster'] = null
+  let verifiedRosterRevision = 0
   let persisted = 0
   let lastState = ''
   let lastTabs = ''
@@ -236,7 +249,7 @@ export function start(
       book.warnings
     ])
     // Switching tabs updates the panel without writing the attendance ledger.
-    const tabs = JSON.stringify(book.openChats ?? [])
+    const tabs = JSON.stringify([book.openChats, book.terminals?.map(({ seen: _seen, ...pane }) => pane)])
     const changed = signature !== lastState
     if (writing && (changed || !persisted || now - persisted >= 24000 || issue)) {
       try {
@@ -380,7 +393,13 @@ export function start(
           const now = clock()
           roster = data.roster
           if (peerRead) {
+            const newTerminal = !force && data.openChats?.some((t) =>
+              t.terminal && !book.openChats?.some((p) => p.terminal && t.bot === p.bot && t.sid === p.sid)
+            )
             syncLocal(book, { ...data, directory: data.directory ?? directory }, now)
+            if (force && book.localAt === now && roster && !data.rosterPartial && data.turns && data.openChats && data.activeItems)
+              verifiedRosterRevision++
+            if (newTerminal) triggerRemotePoll()
             await publish()
             void refreshDirectory(force)
             return
@@ -463,6 +482,8 @@ export function start(
     const hosts = [...new Set(book.bots.filter((b) => b.host !== 'local').map((b) => b.host))]
     const canCheck =
       pulse &&
+      !book.terminals?.length &&
+      !book.openChats?.some((t) => t.terminal) &&
       hosts.length === 1 &&
       /^runtime:[a-f0-9-]{36}$/i.test(hosts[0]) &&
       !force &&
@@ -545,13 +566,14 @@ export function start(
         if (period <= 0) return
         const active =
           !!book.liveOnly?.length ||
+          !!book.terminals?.length ||
           book.sessions.some((s) => !s.bot.startsWith('local/') && s.state !== 'done' && !s.lost)
         const count = new Set(book.bots.filter((b) => b.host !== 'local').map((b) => b.host)).size
         const delay = peerDelay(
           failures,
           active,
           !!lastOpen && clock() - lastOpen < 7_000,
-          count,
+          count || (book.terminals?.length || book.openChats?.some((t) => t.terminal) ? 1 : 0),
           stableChecks
         )
         peerTimer = setTimeout(() => void pollPeers(), delay)
@@ -739,6 +761,46 @@ export function start(
     await Promise.all([refresh(true), pollPeers(true)])
     return JSON.parse(JSON.stringify(snapshot())) as Book
   })
+  const closing = new Set<string>()
+  const closeChat = orca.panels.handle('attendance.closeChat', async (req, ctx): Promise<CloseChatStatus> => {
+    if (req?.confirmed !== true || typeof req.botId !== 'string' || !req.botId.startsWith('local/') ||
+        !isValidLocalBotId(req.botId.slice(6)) || !isReopenableLocalBotChatId(req.chatId)) return 'changed'
+    if (Array.isArray(orca.grantedCapabilities) && !orca.grantedCapabilities.includes('workspace:write'))
+      return 'permission'
+    if (closing.has(req.chatId)) return 'busy'
+    closing.add(req.chatId)
+    try {
+      await ready
+      const eligible = () => {
+        const tab = book.openChats?.find((c) => !c.terminal && c.bot === req.botId && c.sid === req.chatId)
+        return !stopped && !ctx?.signal?.aborted && !!tab && canCloseTab(book, tab, clock())
+      }
+      if (!eligible()) return 'changed'
+      // A user may have switched tabs or started a new turn in the dialog.
+      // Refresh profile, roster and journal together, then leave the final
+      // decision to Orca. Never close the current tab or a pinned Home Chat.
+      const previous = verifiedRosterRevision
+      await refresh(true)
+      const owner = roster?.find((r) => 'local/' + r.id === req.botId)
+      if (previous === verifiedRosterRevision || !eligible() || !owner || !isValidLocalBotId(owner.home) ||
+          owner.home === req.chatId || !book.bots.some((b) => b.id === req.botId && b.workspace === owner.workspace))
+        return 'changed'
+      const status = await closeOne(owner, req.chatId).catch(() => 'failed' as const)
+      if (status === 'closed' || status === 'already') {
+        await run(async () => {
+          if (stopped) return
+          // Invalidate the layout cached by localReader even if the host's
+          // file notification was coalesced with the confirmation refresh.
+          profileDirty = true
+          book.openChats = book.openChats?.filter((t) => t.terminal || t.bot !== req.botId || t.sid !== req.chatId)
+          await publish(true)
+        })
+      }
+      return status
+    } finally {
+      closing.delete(req.chatId)
+    }
+  })
   type JumpWaiter = {
     signal?: AbortSignal
     resolve: (res: JumpResult) => void
@@ -869,6 +931,20 @@ export function start(
     await queue
     const afterQueue = stopReason()
     if (afterQueue) return { ok: false, reason: afterQueue }
+    if (req.kind === 'terminal') {
+      const bot = book.bots.find((b) => b.id === req.botId)
+      if (!bot || !req.paneKey || typeof req.paneKey !== 'string') return { ok: false, reason: 'not_found' }
+      if (bot.host !== 'local') return { ok: false, reason: 'remote' }
+      if (checkWorkspaceWriteCapability() !== 'ok') return { ok: false, reason: 'permission' }
+      const pane = book.terminals?.find((s) => s.bot === bot.id && s.sid === req.paneKey)
+      const tab = book.openChats?.find((t) => t.terminal && t.bot === bot.id && t.sid === req.paneKey)
+      if (!pane && !tab) return { ok: false, reason: 'not_found' }
+      const focused = await focusPane(pane?.workspace ?? bot.workspace, req.paneKey, pane?.sessionId,
+        () => !!stopReason()).catch(() => false)
+      const reason = stopReason()
+      if (reason) return { ok: false, reason }
+      return focused ? { ok: true } : { ok: false, reason: 'not_found' }
+    }
     if (req.kind === 'group') {
       const target = book.groups.find((g) => g.id === req.groupId)
       if (!target) return { ok: false, reason: 'not_found' }
@@ -1066,7 +1142,7 @@ export function start(
   }
   const requestJump = async (req: JumpReq, signal?: AbortSignal): Promise<JumpResult> => {
     if (!req || typeof req !== 'object') return { ok: false, reason: 'invalid' }
-    if (req.kind !== 'bot' && req.kind !== 'group' && req.kind !== 'chat') {
+    if (req.kind !== 'bot' && req.kind !== 'group' && req.kind !== 'chat' && req.kind !== 'terminal') {
       return { ok: false, reason: 'invalid' }
     }
     if (stopped) return { ok: false, reason: 'superseded' }
@@ -1076,6 +1152,7 @@ export function start(
       typeof req.botId === 'string' ? req.botId : '',
       typeof req.groupId === 'string' ? req.groupId : '',
       typeof req.chatId === 'string' ? req.chatId : '',
+      typeof req.paneKey === 'string' ? req.paneKey : '',
       req.exact === true,
       typeof req.itemUid === 'string' ? req.itemUid : null
     ])
@@ -1118,8 +1195,17 @@ export function start(
   const jump = orca.panels.handle('attendance.jump', (req, ctx) => requestJump(req, ctx?.signal))
   const disposeWorkflow = setupWorkflow?.(requestJump)
   const subscription = orca.events.on('agent.status.changed', async (e) => {
+    if (stopped) return
     const sid = sessionFromPane(e.paneKey)
-    if (!sid || stopped) return
+    if (!sid) {
+      if (peerRead && terminalTab(e.paneKey)) {
+        await ready
+        // Reconcile through the authoritative snapshot. Do not infer a
+        // native chat turn from a terminal event or copy its window title.
+        triggerRemotePoll()
+      }
+      return
+    }
     await ready
     const wsMatches = (ws: string | undefined) => !!ws && (ws === e.workspaceId || ws === e.workspaceListId)
     const hasRemoteBots = book.bots.some((b) => b.host !== 'local')
@@ -1206,6 +1292,7 @@ export function start(
     packed.dispose()
     handle.dispose()
     manual.dispose()
+    closeChat.dispose()
     disposeWorkflow?.()
     jump.dispose()
     subscription.dispose()

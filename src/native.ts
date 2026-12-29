@@ -31,6 +31,7 @@ import {
   type Session,
   type SessionMeta,
   type Span,
+  type Terminal,
   type UnreadReply
 } from './model.ts'
 
@@ -266,6 +267,7 @@ function retireMissingLocalBots(b: Book, roster: NonNullable<Inputs['roster']>) 
   if (b.liveOnly) b.liveOnly = b.liveOnly.filter(keep)
   if (b.activeItems) b.activeItems = b.activeItems.filter(keep)
   if (b.openChats) b.openChats = b.openChats.filter(keep)
+  if (b.terminals) b.terminals = b.terminals.filter(keep)
   if (b.needsYou) b.needsYou = b.needsYou.filter(keep)
   if (b.unreadReplies) b.unreadReplies = b.unreadReplies.filter(keep)
   for (const group of b.groups) {
@@ -277,8 +279,15 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   if (now < (b.localAt ?? 0)) return
   b.native = true
   if (Array.isArray(data.folders)) b.folders = data.folders
+  if (Array.isArray(data.openChats) && b.terminals && b.openChats) {
+    // An explicit tab removal takes effect before the next runtime poll.
+    const removed = new Set(b.openChats.filter((t) => t.terminal).map((t) => t.bot + '/' + t.sid))
+    for (const t of data.openChats) if (t.terminal) removed.delete(t.bot + '/' + t.sid)
+    if (removed.size) b.terminals = b.terminals.filter((p) => !removed.has(p.bot + '/' + p.sid.split(':')[0]))
+  }
   if (data.openChats !== undefined) {
-    if (data.openChats?.length) b.openChats = data.openChats
+    const tabs = [...(data.openChats ?? []), ...(b.openChats ?? []).filter((t) => !local(t.bot))]
+    if (tabs.length) b.openChats = tabs
     else delete b.openChats
   }
   if (data.roster && !data.rosterPartial) retireMissingLocalBots(b, data.roster)
@@ -462,6 +471,59 @@ export function computeUnreadReplies(
   return [...byKey.values()].sort((a, b) => b.end - a.end).slice(0, 60)
 }
 
+// Paired Bot tabs have no local profile row. Only the host's own workspace
+// inventory is authoritative. Never infer an open tab from historical spans.
+function syncPeerTabs(b: Book, page: Inputs['page']) {
+  const tabs = (b.openChats ?? []).filter((t) => local(t.bot))
+  const seen = new Set<string>()
+  for (const row of page?.rows ?? []) {
+    if (row.host === 'local' || !row.home || !row.id || !row.bot || row.group ||
+        !page?.hosts.includes(row.host) || page.omitted.includes(row.host)) continue
+    const owner = b.bots.find((bot) => bot.host === row.host && bot.workspace === row.id)
+    if (!owner) continue
+    for (const { sid, tabTitle: title } of row.agents) {
+      if (title === undefined) continue
+      const key = owner.id + '/' + sid
+      if (seen.has(key)) continue
+      seen.add(key)
+      const homeChat = title === 'Home'
+      tabs.push({ bot: owner.id, sid, homeChat, ...(title && !homeChat ? { title } : {}) })
+    }
+  }
+  if (tabs.length) b.openChats = tabs
+  else delete b.openChats
+}
+
+// Resolve terminal ownership after both rosters have been updated. A project
+// name alone, a same-named Bot on another host, or a group is not evidence.
+function syncTerminals(b: Book, page: Inputs['page'], now: number) {
+  if (!page) return
+  const panes = new Map<string, Terminal>()
+  for (const row of page.rows) {
+    if (!row.terminals?.length || row.group || !row.bot || !page.hosts.includes(row.host) ||
+        page.omitted.includes(row.host)) continue
+    const owners = b.bots.filter((bot) => {
+      if (bot.host !== row.host) return false
+      if (row.home) return bot.workspace === row.id
+      // A known owner ID wins even if the Bot was renamed. A peer without
+      // directory metadata can still be identified by a unique host-local name.
+      const id = local(bot.id) ? bot.id.slice(6) : bot.botId
+      return row.ownerId && id ? row.ownerId === id : bot.name === row.bot
+    })
+    if (owners.length !== 1) continue
+    const bot = owners[0].id
+    for (const pane of row.terminals) {
+      if (row.home && pane.workspace !== row.id) continue
+      const key = bot + '/' + pane.sid
+      const prior = panes.get(key)
+      if (prior && prior.at >= pane.at) continue
+      panes.set(key, { ...pane, bot, group: '', seen: now, at: validTime(pane.at, now) ? pane.at : 0 })
+    }
+  }
+  if (panes.size) b.terminals = [...panes.values()]
+  else delete b.terminals
+}
+
 export function syncPeers(
   b: Book,
   page: Inputs['page'],
@@ -585,6 +647,8 @@ export function syncPeers(
   if (b.hostNames && !Object.keys(b.hostNames).length) delete b.hostNames
   applyDirectory(peer.bots, b.hostNames, directory)
   b.sessions = [...retained, ...peer.sessions]
+  syncPeerTabs(b, page)
+  syncTerminals(b, page, now)
   b.history = [...b.history.filter((v) => local(v.bot)), ...peer.history]
   b.pauses = [...(b.pauses ?? []).filter((v) => local(v.bot)), ...(peer.pauses ?? [])]
   for (const row of page?.rows ?? [])

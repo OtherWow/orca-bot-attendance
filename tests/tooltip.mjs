@@ -253,6 +253,10 @@ try {
       plugin: {
         on() {},
         async request(name, payload) {
+          if (name === 'attendance.closeChat') {
+            ;(window.closeCalls ??= []).push(payload)
+            return window.closeResult
+          }
           if (name === 'attendance.jump') {
             window.jump = payload
             return window.jumpResult ?? { ok: true }
@@ -748,6 +752,76 @@ try {
       await checkTip(view)
       await page.mouse.move(1, 1)
       await page.screenshot({ path: '.dev/switched-' + width + '-' + (light ? 'light' : 'dark') + '.png' })
+      // A running terminal is not a structured chat. An idle local chat
+      // next to it can be closed only by confirming its exact identity.
+      const terminalId = 'test-tab'
+      const paneKey = terminalId + ':pane'
+      const terminalTitle = 'Run project checks <input>'
+      const idleChat = { bot, sid: 'close-me', homeChat: false, title: namesake }
+      const mixed = {
+        ...snapshot, localAt: now,
+        openChats: [...tabs, idleChat, { bot, sid: terminalId, terminal: true, title: terminalTitle }],
+        terminals: [{ bot, group: '', sid: paneKey, workspace: 'test', state: 'working', at: now - 88000, seen: now }]
+      }
+      await load(mixed)
+      const terminal = stage.locator('[data-jump-kind="terminal"]')
+      assert.equal(await terminal.count(), 1)
+      assert.equal(await terminal.locator('.topo-name').innerText(), terminalTitle)
+      assert.match(await terminal.locator('.topo-detail').innerText(), /独立终端 · 运行中/)
+      assert.equal(await terminal.locator('.topo-elapsed').innerText(), '01:28')
+      assert.equal(await stage.locator('input').count(), 0)
+      await terminal.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'terminal', botId: bot, paneKey })
+      const btn = stage.locator('.topo-close')
+      const dialog = page.locator('#closeChat')
+      assert.equal(await btn.count(), 1)
+      assert.equal(await btn.getAttribute('data-close-chat'), idleChat.sid)
+      await stage.locator('[data-jump-chat="close-me"]').hover()
+      await btn.click()
+      assert.equal(await dialog.isVisible(), true)
+      assert.match(await dialog.locator('#closeChatTarget').innerText(), /Atlas · 同名会话 <input>/)
+      assert.equal(await dialog.locator('input').count(), 0)
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'cancelChatClose')
+      await page.keyboard.press('Escape')
+      assert.equal(await dialog.isVisible(), false)
+      assert.equal(await page.evaluate(() => window.closeCalls?.length ?? 0), 0)
+      await btn.focus()
+      await page.keyboard.press('Enter')
+      await dialog.locator('#cancelChatClose').click()
+      assert.equal(await page.evaluate(() => window.closeCalls?.length ?? 0), 0)
+      await stage.locator('[data-jump-chat="close-me"]').hover()
+      await btn.click()
+      await dialog.screenshot({
+        path: '.dev/close-chat-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
+      })
+      await page.evaluate(() => { window.closeResult = 'viewed' })
+      await dialog.locator('#confirmChatClose').click()
+      await dialog.waitFor({ state: 'hidden' })
+      assert.match(await page.locator('#toast').innerText(), /正在查看/)
+      assert.deepEqual(await page.evaluate(() => window.closeCalls), [{ botId: bot, chatId: 'close-me', confirmed: true }])
+      assert.equal(await btn.count(), 1)
+      await page.evaluate(() => { window.closeResult = 'closed' })
+      await stage.locator('[data-jump-chat="close-me"]').hover()
+      await btn.click()
+      await page.evaluate((snapshot) => { window.snapshot = snapshot }, pack({
+        ...mixed, openChats: mixed.openChats.filter((t) => t.sid !== idleChat.sid)
+      }))
+      await dialog.locator('#confirmChatClose').click()
+      await btn.waitFor({ state: 'detached' })
+      assert.match(await page.locator('#toast').innerText(), /记录已保留/)
+      assert.equal(await page.evaluate(() => window.closeCalls.length), 2)
+      assert.equal(await page.evaluate(() => window.jump.kind), 'terminal')
+      await page.evaluate(() => { window.closeCalls = [] })
+      const peerTabs = Array.from({ length: 8 }, (_, i) => ({
+        bot: peer.id, sid: 'tab-' + i, title: 'Test window ' + i, homeChat: false
+      }))
+      await load({ ...peerLive, sessions: peerRuns.slice(0, 1), openChats: peerTabs })
+      assert.equal(await stage.locator('.topo-worker').count(), 1)
+      assert.equal(await stage.locator('.topo-node[data-tab]').count(), 8)
+      assert.equal(await stage.locator('.topo-elapsed').count(), 1)
+      assert.equal(await stage.locator('.topo-close, [data-jump-kind]').count(), 0)
+      await checkTip(view)
       // Each quiet Bot gets its own lane. The expanded chats align with the live graph.
       const quiet = { ...switched, sessions: [], activeItems: [] }
       await load(quiet)

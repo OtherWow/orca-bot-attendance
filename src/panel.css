@@ -1061,6 +1061,7 @@ footer {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+#closeChat,
 #upgrade {
   inset: 0;
   margin: auto;
@@ -1071,9 +1072,20 @@ footer {
   border-radius: 12px;
   box-shadow: 0 12px 36px #0003;
 }
+#closeChat section,
 #upgrade section {
   padding: 16px;
   overflow-wrap: anywhere;
+}
+#closeChatTitle {
+  font-size: 15px;
+}
+#closeChatTarget {
+  margin: 10px 0 6px;
+  font-weight: 550;
+}
+#closeChatNote {
+  color: var(--dim);
 }
 #currentVersion {
   font-size: 11px;
@@ -1168,6 +1180,7 @@ footer {
   color: var(--soft);
   opacity: 1;
 }
+#confirmChatClose,
 #applyRelease {
   background: var(--blue);
   border-color: var(--blue);
@@ -3075,6 +3088,37 @@ main:has(#filters:not([hidden])) #topoView {
   border-radius: 7px;
   box-shadow: 0 1px 3px #0f172a0a;
   white-space: nowrap;
+}
+/* Keep close and jump separate buttons, with distinct keyboard targets. */
+.topo-close {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: var(--caption);
+  background: var(--node);
+}
+.topo-close svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.topo-close:is(:hover, :focus-visible) {
+  background: var(--lift);
+  color: var(--text);
+  outline: 1px solid var(--edge);
+}
+.topo-close:focus-visible {
+  outline: 2px solid var(--blue);
+}
+@media (hover: hover) {
+  .topo-chat:not(:hover, :focus-visible) + .topo-close:not(:hover, :focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 .topo-node[aria-current='true'] {
   border-color: var(--sky);

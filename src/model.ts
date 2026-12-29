@@ -4,6 +4,7 @@ export const GAP = 32_000
 // The original threshold only applies to legacy observations. Native turns survive
 // a quiet event stream and are checked against the journal, independently of peers.
 export const LOCAL_TTL = 90_000
+export const TERMINAL_TTL = 60_000
 export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
@@ -59,6 +60,7 @@ export type OpenChat = {
   bot: string
   sid: string
   homeChat: boolean
+  terminal?: boolean
   title?: string
   activeWorkspace?: boolean
   current?: boolean
@@ -94,6 +96,17 @@ export type UnreadReply = {
 export type State = 'working' | 'done' | 'waiting' | 'blocked'
 export type Point = { state: State; at: number; outcome: string }
 export type Identity = { worker?: boolean; bot: string; sid: string; group: string }
+// A standalone pane is not a journal turn. Its pane key (tab:leaf), not
+// the agent's rotating session ID, identifies the card within a Bot.
+export type Terminal = Identity & {
+  workspace: string
+  sessionId?: string
+  title?: string
+  agent?: string
+  state?: State
+  at: number
+  seen: number
+}
 export type Signal = Identity & Point
 export type Interval = [number, number]
 export type Evidence = {
@@ -151,6 +164,7 @@ export type Book = {
   unreadReplies?: UnreadReply[]
   activeItems?: BotTask[]
   openChats?: OpenChat[]
+  terminals?: Terminal[]
   sessionMeta?: Record<string, SessionMeta>
   peerWorkerTitles?: Record<string, string>
   at: number
@@ -367,8 +381,17 @@ export function describe(book: Book, bot: Bot, group: string, now: number) {
   const unclocked = (book.liveOnly ?? []).filter(
     (s) => scoped(s) && now >= s.seen && now - s.seen <= 30_000 && !timed.some((t) => same(t, s))
   )
+  // The runtime can prove present activity but cannot reconstruct terminal
+  // history. Keep these observations out of all duration and pause totals.
+  const terminals = (book.terminals ?? []).filter((s) =>
+    scoped(s) && now >= s.seen && now - s.seen <= TERMINAL_TTL
+  )
+  unclocked.push(...terminals.filter((s) => s.state === 'working'))
   const active: Identity[] = [...timed, ...unclocked]
-  const waiting = here.filter((s) => isWait(s.state) && alive(s))
+  const waiting = [
+    ...here.filter((s) => isWait(s.state) && alive(s)),
+    ...terminals.filter((s) => s.state && isWait(s.state))
+  ]
   const elsewhere = sessions.filter((s) => !scoped(s) && s.state === 'working' && alive(s))
   const stamp = book.native ? (bot.host === 'local' ? book.localAt : book.remoteAt) : book.at
   const unknown =
@@ -432,6 +455,7 @@ export function describe(book: Book, bot: Bot, group: string, now: number) {
     unknown,
     active,
     timed,
+    terminals,
     unclocked,
     waiting,
     elsewhere,
@@ -445,6 +469,18 @@ export function describe(book: Book, bot: Bot, group: string, now: number) {
     today: total(spans, midnight, now)
   }
 }
+// Evaluate the full, unfiltered snapshot. A hidden item or a dismissed
+// unread badge must not turn an occupied tab into a close target.
+export function canCloseTab(book: Book, tab: OpenChat, now: number): boolean {
+  if (tab.terminal || tab.current || tab.homeChat !== false || !tab.bot.startsWith('local/') ||
+      !book.localAt || now < book.localAt || now - book.localAt > LOCAL_TTL) return false
+  const owns = (s: { bot: string; sid: string }) => s.bot === tab.bot && s.sid === tab.sid
+  return !!book.bots.find((b) => b.id === tab.bot && b.host === 'local' && b.ok) &&
+    !book.sessions.some((s) => owns(s) && (s.state !== 'done' || s.worker || s.group)) &&
+    !book.liveOnly?.some(owns) && !book.unreadReplies?.some(owns) &&
+    !book.activeItems?.some((i) => i.bot === tab.bot && i.chatId === tab.sid)
+}
+
 export type Row = ReturnType<typeof describe>
 
 // Both surfaces report the same lower bound. Never infer zero work from

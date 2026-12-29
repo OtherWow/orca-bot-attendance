@@ -15,6 +15,7 @@ import {
   activity,
   AVATAR_CHUNK,
   botFoldersFor,
+  canCloseTab,
   describe,
   empty,
   folderMemberIds,
@@ -66,6 +67,7 @@ const icons: Record<string, string> = {
   bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
   topology: 'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3',
   worker: 'M6 7v10M6 15c0-6 12 0 12-8M9 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  terminal: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M6 9l3 3-3 3m6 0h5',
   chat: 'M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3M8 9h8M8 13h5',
   search: 'M17 17l5 5M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
   down: 'M7 10l5 5 5-5',
@@ -1933,12 +1935,15 @@ function branchTime(since: number) {
 type Branch = Exclude<TopoNode, { kind: 'bot' }>
 function jumpAttrs(jump: Branch['jump']) {
   if (!jump) return ''
+  if (jump.kind === 'terminal')
+    return `type="button" data-jump-kind="terminal" data-jump-bot="${esc(jump.botId)}" data-jump-pane="${esc(jump.paneKey)}"`
   return jump.kind === 'group'
     ? `type="button" data-jump-kind="group" data-jump-group="${esc(jump.groupId)}"`
     : `type="button" data-jump-kind="chat" data-jump-bot="${esc(jump.botId)}" data-jump-chat="${esc(jump.chatId)}"`
 }
 function branchTag(node: Branch) {
   if (node.kind === 'task') return '#' + node.number
+  if (node.terminal) return t('topoTerminal')
   return t(node.kind === 'worker' ? 'topoWorker' : node.grouped ? 'topoGroupChat' : 'topoChatTag')
 }
 function branchTimer(node: Branch) {
@@ -2011,12 +2016,15 @@ function topoNode(node: PlacedNode, disclosure?: { count: number; open: boolean 
       ? node.name === '#' + node.number
         ? ''
         : `<span class="topo-number">${esc(branchTag(node))}</span>`
-      : icon(node.kind)
+      : icon(node.terminal ? 'terminal' : node.kind)
+  const terminal = !root && !task && node.terminal
   const detail = root
     ? label + (node.activeCount > 1 ? ' ×' + ui.number(node.activeCount) : '')
-    : task || status !== 'working'
-      ? label
-      : t(node.kind === 'worker' ? 'topoWorkerLive' : node.grouped ? 'topoGroupLive' : 'topoChatLive')
+    : terminal
+      ? t('topoTerminal') + ' · ' + label
+      : task || status !== 'working'
+        ? label
+        : t(node.kind === 'worker' ? 'topoWorkerLive' : node.grouped ? 'topoGroupLive' : 'topoChatLive')
   const timer = root ? '' : branchTimer(node)
   const pending = !root && !task && node.reply && isLiveBranch(node) ? t('unread') : ''
   const replyTag = pending ? `<span class="topo-reply">${esc(pending)}</span>` : ''
@@ -2030,12 +2038,18 @@ function topoNode(node: PlacedNode, disclosure?: { count: number; open: boolean 
   const hint = task
     ? t(node.jump ? 'topoItemChat' : 'topoMissingChat')
     : !root && node.jump && t('topoJumpHint')
-  const title = [node.name, label, pending, tabLabel, hint].filter(Boolean).join(' · ')
+  const close = !root && !task && node.closable && node.jump?.kind === 'chat'
+    ? `<button type="button" class="topo-close" aria-haspopup="dialog" data-close-bot="${esc(node.jump.botId)}"
+        data-close-chat="${esc(node.jump.chatId)}" title="${esc(t('closeChatAction'))}"
+        aria-label="${esc(t('closeChatAction') + ' · ' + node.name)}"
+        style="left:${node.x + node.w - 28}px;top:${node.y + node.h - 27}px">${icon('close')}</button>`
+    : ''
+  const title = [node.name, terminal ? detail : label, pending, tabLabel, hint].filter(Boolean).join(' · ')
   return `<${tag} ${attrs} class="topo-node topo-${node.kind}${compact}" data-topo-id="${node.id}"${botKey}${taskKey}${tabAttrs}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
     <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}${control}</span>
-  </${tag}>`
+  </${tag}>${close}`
 }
 function topoEdge(edge: TopoEdge, index: number) {
   const { from, to, d, kind, status, x1, y1 } = edge
@@ -2128,7 +2142,7 @@ function renderTopology(rows: Row[]) {
     topologySection(graph, direction, containerWidth, 'idle')
   if (focused) {
     // A chat and several item cards can all open the same window.
-    const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster', 'tabsFor']
+    const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'jumpPane', 'closeBot', 'closeChat', 'topoTask', 'roster', 'tabsFor']
     const replacement = Array.from(topoView.querySelectorAll<HTMLElement>(focusable)).find((el) =>
       keys.every((key) => el.dataset[key] === focused.dataset[key])
     )
@@ -2938,7 +2952,10 @@ function highlightTopology(node: HTMLElement | null) {
     edge.classList.toggle('is-topo-active', active.has(edge.dataset.from!) && active.has(edge.dataset.to!))
 }
 const topologyNode = (target: EventTarget | null) =>
-  target instanceof Element ? target.closest<HTMLElement>('.topo-node[data-topo-id]') : null
+  target instanceof Element
+    ? target.closest<HTMLElement>('.topo-node[data-topo-id]') ??
+      (target.closest('.topo-close')?.previousElementSibling as HTMLElement | null) ?? null
+    : null
 function topologyFocus(e: PointerEvent | FocusEvent) {
   const node = topologyNode(e.target)
   const related = topologyNode(e.relatedTarget)
@@ -2986,10 +3003,57 @@ unreadPillEl.onclick = (e) => {
     if (!e.detail) enterCard(unreadPillEl)
   }
 }
+const closeDialog = $<HTMLDialogElement>('closeChat')
+const confirmClose = $<HTMLButtonElement>('confirmChatClose')
+const cancelClose = $<HTMLButtonElement>('cancelChatClose')
+type ChatClose = PluginRequests['attendance.closeChat']
+const closeMessages: Record<ChatClose['output'], Key> = {
+  closed: 'closeChatDone', already: 'closeChatAlready', busy: 'closeChatBusy',
+  viewed: 'closeChatViewed', items: 'closeChatItems', linked: 'closeChatLinked',
+  protected: 'closeChatProtected', changed: 'closeChatChanged', permission: 'permission', failed: 'closeChatFailed'
+}
+let pendingClose: Pick<ChatClose['input'], 'botId' | 'chatId'> | undefined
+function askClose(el: HTMLElement) {
+  const { closeBot: botId, closeChat: chatId } = el.dataset
+  if (closeDialog.open || !botId || !chatId) return
+  const bot = book.bots.find((b) => b.id === botId)
+  const tab = book.openChats?.find((c) => c.bot === botId && !c.terminal && c.sid === chatId)
+  if (failed || !bot || !tab || !canCloseTab(book, tab, Date.now())) return toast('closeChatChanged')
+  pendingClose = { botId, chatId }
+  $('closeChatTarget').textContent = bot.name + ' · ' + (tab.title || t('topoChatTag'))
+  closeDialog.showModal()
+  cancelClose.focus()
+}
+cancelClose.onclick = () => closeDialog.close()
+closeDialog.oncancel = (e) => { if (confirmClose.disabled) e.preventDefault() }
+closeDialog.onclose = () => {
+  pendingClose = undefined
+  $('closeChatTarget').textContent = ''
+}
+confirmClose.onclick = async () => {
+  if (!closeDialog.open || !pendingClose || confirmClose.disabled) return
+  const target = pendingClose
+  confirmClose.disabled = cancelClose.disabled = true
+  confirmClose.textContent = t('closeChatPending')
+  let message: Key = 'closeChatFailed'
+  try {
+    const result = await orca.plugin.request('attendance.closeChat', { ...target, confirmed: true })
+    message = closeMessages[result] ?? message
+  } catch {
+    // A timeout can mean Orca already closed the chat. Never resend.
+  } finally {
+    closeDialog.close()
+    confirmClose.disabled = cancelClose.disabled = false
+    confirmClose.textContent = t('closeChatAction')
+    toast(message)
+    void sync()
+  }
+}
+
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-tabs-for],[data-switch-view],[data-workflow],#workflowCurrent'
+    '[data-jump-kind],[data-close-chat],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-tabs-for],[data-switch-view],[data-workflow],#workflowCurrent'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
@@ -3035,6 +3099,10 @@ function handleInteractiveAction(e: MouseEvent) {
   // Recheck at activation, including assistive clicks without key events.
   // A real pointer can also hit a visible edge of a partly clipped button.
   if (!e.detail && !centerHit(el)) return true
+  if (el.dataset.closeChat && topoView.contains(el)) {
+    askClose(el)
+    return true
+  }
   if (el.dataset.switchView === 'gantt' || el.dataset.switchView === 'topology') {
     viewMode.set(el.dataset.switchView)
     $('viewSwitch').querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()
@@ -3078,10 +3146,11 @@ function handleInteractiveAction(e: MouseEvent) {
     return true
   }
   if (el.dataset.jumpKind) {
-    const kind = el.dataset.jumpKind as 'bot' | 'group' | 'chat'
+    const kind = el.dataset.jumpKind as JumpTarget['kind']
     const fromGraph = topoView.contains(el)
     const req: JumpTarget = { kind }
     if (el.dataset.jumpBot) req.botId = el.dataset.jumpBot
+    if (el.dataset.jumpPane) req.paneKey = el.dataset.jumpPane
     if (el.dataset.jumpGroup) req.groupId = el.dataset.jumpGroup
     if (el.dataset.jumpChat) req.chatId = el.dataset.jumpChat
     if (fromGraph && kind === 'chat' && !el.classList.contains('topo-worker')) {
@@ -3167,7 +3236,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault()
     showCluster(data)
   }
-  if (e.key === 'Escape' && !upgrade.open) {
+  if (e.key === 'Escape' && !upgrade.open && !closeDialog.open) {
     dismiss()
     if (!drawer.open) openFilters(false)
   }
@@ -3594,6 +3663,7 @@ async function sync(manual = false, open = false) {
       const saved = await unpack(await orca.storage.get('attendance.v1'))
       delete saved.activeItems
       delete saved.openChats
+      delete saved.terminals
       delete saved.sessionMeta
       delete saved.peerWorkerTitles
       if (n === revision && saved.at >= book.at) {
