@@ -251,7 +251,10 @@ export function workflowOrigin(g: Graph, starters: string[] = []) {
   }
   const upstream = new Set([g.selected])
   for (const id of upstream) for (const parent of parents.get(id) || []) upstream.add(parent)
-  const source = calls.find((e) => upstream.has(e.from) && !parents.has(e.from))
+  // A later follow-up to the initiating session gives it an incoming edge.
+  // Keep it eligible alongside callers that have no recorded parent.
+  const recorded = new Set(starters)
+  const source = calls.find((e) => upstream.has(e.from) && (recorded.has(e.from) || !parents.has(e.from)))
   return (
     source?.from ||
     starters.find((id) => upstream.has(id)) ||
@@ -266,30 +269,36 @@ export function workflowColumns(ids: Set<string>, edges: Edge[], origin?: string
   const next = new Map<string, Set<string>>()
   const pending = new Map(Array.from(ids, (id) => [id, 0]))
   const columns = new Map<string, number>()
+  // Only reserve the leftmost column when its owner survives the current filters.
+  const reserveOrigin = origin !== undefined && ids.has(origin)
+  const reaches = (start: string, target: string) => {
+    if (!next.has(start)) return false
+    const seen = new Set([start])
+    for (const id of seen) {
+      for (const child of next.get(id) || []) {
+        if (child === target) return true
+        seen.add(child)
+      }
+    }
+    return false
+  }
   const calls = edges
     .filter((e) => e.kind !== 'reply' && e.from !== e.to && ids.has(e.from) && ids.has(e.to))
     .sort((a, b) => (a.at || Infinity) - (b.at || Infinity))
   for (const { from, to } of calls) {
-    if (to === origin || next.get(from)?.has(to)) continue
+    // Keep the first direction of a conversation. Calls back to an earlier
+    // session still render, but must not move the caller behind its children.
+    if (to === origin || next.get(from)?.has(to) || reaches(to, from)) continue
     if (!next.has(from)) next.set(from, new Set())
     next.get(from)!.add(to)
     pending.set(to, pending.get(to)! + 1)
   }
   const queue = [...ids].filter((id) => pending.get(id) === 0)
-  let head = 0
-  while (pending.size) {
-    // A follow-up can revisit a previous session. Continue at the first
-    // reached participant in the cycle and leave the return cable intact.
-    if (head === queue.length) {
-      const entry = calls.find((e) => !pending.has(e.from) && pending.has(e.to))
-      queue.push(entry?.to || calls.find((e) => pending.has(e.from))!.from)
-    }
-    const id = queue[head++]
-    pending.delete(id)
-    const depth = columns.get(id) || 0
+  for (let head = 0; head < queue.length; head++) {
+    const id = queue[head]
+    const depth = columns.get(id) ?? (reserveOrigin && id !== origin ? 1 : 0)
     columns.set(id, depth)
     for (const to of next.get(id) || []) {
-      if (!pending.has(to)) continue
       columns.set(to, Math.max(columns.get(to) || 0, depth + 1))
       const left = pending.get(to)! - 1
       pending.set(to, left)

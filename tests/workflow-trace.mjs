@@ -161,6 +161,20 @@ const chat = {
   turns: [],
   nodes: [startChat, { ...from, role: 'peer', kind: 'chat', number: 0, uid: '' }, to]
 }
+const severalCallers = {
+  ...graph,
+  nodes: [
+    ...graph.nodes,
+    { ...to, id: 'second', sid: 'second', owner: '质量检查', title: '补充检查记录' },
+    { ...to, id: 'reply', sid: 'reply', owner: '结果复核', title: '回复检查意见' }
+  ],
+  edges: [
+    ...edges,
+    { id: 'parallel', from: 'second', to: 'a', kind: 'handoff', at: start + 500 },
+    { id: 'return', from: 'a', to: 'start', kind: 'question', at: start + 600 },
+    { id: 'response', from: 'reply', to: 'a', kind: 'reply', at: start + 700 }
+  ]
+}
 export async function checkWorkflowGraph(browser, dir, checkContrast) {
   let data = graph
   const reads = []
@@ -339,6 +353,30 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
         await positions()
         await layout()
       }
+      data = severalCallers
+      server.setAppearance(theme, 'zh-Hans')
+      await page.waitForFunction(() => document.documentElement.lang === 'zh-Hans')
+      await page.setViewportSize({ width: 1920, height: 820 })
+      await click('reload')
+      await page.waitForSelector('.node[data-action="node:second"]')
+      const checkFirstColumn = async () => {
+        const first = await page.locator('.node.origin').boundingBox()
+        const others = await page
+          .locator('.node:not(.origin)')
+          .evaluateAll((els) => els.map((el) => el.getBoundingClientRect().left))
+        assert.equal(others.length, 4)
+        assert.ok(
+          others.every((x) => x > first.x + first.width),
+          'the origin needs a column to itself'
+        )
+        assert.equal(await page.getAttribute('.node.selected', 'data-action'), 'node:a')
+        assert.equal(await page.locator('.edge-pill').count(), 5)
+        await layout()
+      }
+      await checkFirstColumn()
+      await click('relayout')
+      await checkFirstColumn()
+      await shot('parallel-callers')
       data = solo
       await click('reload')
       await page.waitForSelector('#inspector [data-action=history]')

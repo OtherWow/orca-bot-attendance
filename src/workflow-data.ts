@@ -201,7 +201,8 @@ export function indexTurns(
     }
     for (const r of group) {
       if (r.kind === 'turn') {
-        for (const m of JSON.parse(r.value || '[]')) if (m?.messageId) link(received, m.messageId, id)
+        for (const m of JSON.parse(r.value || '[]'))
+          if (m?.messageId && !m.ownerSourced) link(received, m.messageId, id)
       }
       if (r.kind !== 'tool-call' || !r.value) continue
       const e = commandEvidence(r.value, r.code, 'journal_items · ' + r.at)
@@ -1025,12 +1026,14 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       current.role === 'item' ? selected : undefined,
       requests
     )
-    const raw = mail.filter(
-      (m) => (!m.sender || directory.has(m.sender)) && (!m.receiver || directory.has(m.receiver))
-    )
-    for (const m of raw) {
+    // Item notifications are part of the item's history. Their system
+    // mailbox is never a Bot session or an upstream handoff.
+    const raw: MailRow[] = []
+    for (const m of mail) {
+      if ((m.sender && !directory.has(m.sender)) || (m.receiver && !directory.has(m.receiver))) continue
       m.from = sessionId(m.from || '')
       m.to = sessionId(m.to || '')
+      if (m.from !== 'orca:items' && m.to !== 'orca:items') raw.push(m)
     }
     const index = new Map(raw.map((m) => [m.id, m]))
     const journals = [main]

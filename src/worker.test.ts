@@ -7837,6 +7837,44 @@ test('workflow columns follow callers through shortcuts, joins, cycles and retur
   }
 })
 
+test('only the initiating session occupies the first column with parallel callers and return calls', () => {
+  const ids = new Set(['picked', 'parallel', 'replyOnly', 'first', 'relay', 'orphan', 'child'])
+  const edges: Graph['edges'] = [
+    { id: 'request', from: 'first', to: 'relay', kind: 'handoff', at: 1 },
+    { id: 'return', from: 'relay', to: 'first', kind: 'question', at: 2 },
+    { id: 'forward', from: 'relay', to: 'picked', kind: 'handoff', at: 3 },
+    { id: 'second', from: 'parallel', to: 'picked', kind: 'handoff', at: 4 },
+    { id: 'answer', from: 'replyOnly', to: 'picked', kind: 'reply', at: 5 },
+    { id: 'subtask', from: 'picked', to: 'child', kind: 'dispatch', at: 6 },
+    { id: 'retry', from: 'child', to: 'relay', kind: 'question', at: 7 }
+  ]
+  const graph: Graph = {
+    selected: 'picked',
+    line: 'picked',
+    edges,
+    nodes: [],
+    messages: [],
+    gaps: [],
+    receiptDir: ''
+  }
+  for (const order of [edges, [...edges].reverse()]) {
+    const origin = workflowOrigin({ ...graph, edges: order }, ['first', 'parallel'])
+    assert.equal(origin, 'first')
+    const levels = workflowColumns(ids, order, origin)
+    assert.deepEqual(
+      [...ids].filter((id) => levels.get(id) === 0),
+      ['first']
+    )
+    assert.deepEqual(
+      ['parallel', 'relay', 'replyOnly', 'orphan', 'picked', 'child'].map((id) => levels.get(id)),
+      [1, 1, 1, 1, 2, 3]
+    )
+    const filtered = workflowColumns(new Set(['picked', 'child']), order, origin)
+    assert.equal(filtered.get('picked'), 0)
+    assert.equal(filtered.get('child'), 1)
+  }
+})
+
 test('opening a middle item traces its initiating session across pruned handoffs without merging chats', async () => {
   await withProfile(async (profile, file) => {
     const root = join(path.dirname(file), '..', '..')
@@ -7991,6 +8029,8 @@ test('workflow journal binds structured messages to one item per turn and ignore
   const indexed = indexTurns(turns, [a, b], undefined, outgoing)
   assert.equal(indexed.received.get('msg_9002'), a.id)
   assert.equal(indexed.received.get('msg_9003'), b.id)
+  const notice = { ...turns[0], value: JSON.stringify([{ messageId: 'msg_notice', ownerSourced: true }]) }
+  assert.equal(indexTurns([notice, turns[1]], [a]).received.size, 0)
   assert.equal(indexed.sent.get('msg_out9003'), b.id)
   assert.equal(indexTurns(turns, [a, b]).sent.size, 0)
   assert.equal(indexed.sent.has('msg_fake'), false)
@@ -8165,7 +8205,8 @@ test('workflow turn without a time range resolves the right item and preserves c
       `
       CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
       INSERT INTO journal_items VALUES
-        ('chat','t',7,3,'turn',NULL,0,'{"body":{"startedAt":3}}'),
+        ('chat','input',7,2,'message',NULL,0,'{"body":{"from":{"orchestration":{"messages":[{"messageId":"msg_notice"},{"messageId":"msg_old"}]}}}}'),
+        ('chat','t',7,3,'turn',NULL,0,'{"body":{"startedAt":3,"userItemId":"input"}}'),
         ('chat','n',7,4,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b"}]}}');`
     )
     seed(
@@ -8177,7 +8218,9 @@ test('workflow turn without a time range resolves the right item and preserves c
       CREATE TABLE dispatch_contexts(id,assignee_handle,assignee_orca_session_id);
       CREATE TABLE runs(id,coordinator_orca_session_id);
       CREATE TABLE peer_mail_messages(message_id);
-      INSERT INTO messages VALUES ('msg_full-id-42','handoff','Review',NULL,'2026-01-01','other-chat','chat','r','{}',1);
+      INSERT INTO messages VALUES ('msg_notice','status','Item updated',NULL,'2025-12-31','orca:items','chat','r','{}',0),
+        ('msg_old','status','Item updated',NULL,'2025-12-31','orca_session_id:orca:items','chat','r','{}',0),
+        ('msg_full-id-42','handoff','Review',NULL,'2026-01-01','other-chat','chat','r','{}',1);
       INSERT INTO bot_requests VALUES ('msg_full-id-42','root',NULL,'bot','{"item":"b"}');`
     )
     const data = workflowData(root)
@@ -8189,6 +8232,10 @@ test('workflow turn without a time range resolves the right item and preserves c
     )
     const graph = await data.graph('b')
     assert.equal(graph.nodes.find((n) => n.sid === 'other-chat')?.source, 'messages · msg_full-id-42')
+    assert.equal(graph.nodes.find((n) => n.id === graph.origin)?.sid, 'other-chat')
+    assert.equal(graph.nodes.some((n) => n.sid === 'orca:items'), false)
+    assert.deepEqual(graph.messages.map((m) => m.id), ['msg_full-id-42'])
+    assert.equal(graph.edges.length, 1)
     assert.deepEqual(graph.turns, [{ start: 3, end: 0, state: 'unknown', events: [], shared: false }])
     seed(
       'agent-session-domain.db',
