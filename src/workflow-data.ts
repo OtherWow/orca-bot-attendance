@@ -4,7 +4,7 @@ import { stat } from 'node:fs/promises'
 import { profileStateFile, querySqlite as readSqlite } from './source.ts'
 import { orcaDataDir } from './entry.ts'
 import { clean, commandEvidence, letter, receipts, reported } from './workflow-evidence.ts'
-import { attachExecution, type TurnBinding } from './workflow-trace.ts'
+import { attachExecution, attachSessionCalls, type TurnBinding } from './workflow-trace.ts'
 import {
   associate,
   buildWorkflowCatalog,
@@ -18,6 +18,8 @@ import {
   type Mail,
   type NodeData,
   type Period,
+  type SessionHistory,
+  type SessionRound,
   type Target,
   type WorkflowCatalog
 } from './workflow-model.ts'
@@ -82,6 +84,7 @@ type TurnRow = {
   code: number | null
 }
 type Journal = {
+  timeline: TimelineTurn[]
   periods: Period[]
   history: ItemTurn[]
   bindings: (TurnBinding & { turn: ItemTurn; others: string[] })[]
@@ -89,6 +92,14 @@ type Journal = {
   received: Map<string, string>
   sent: Map<string, string>
   commands: Map<string, Evidence[]>
+}
+type TimelineTurn = {
+  input: string
+  key: string
+  received: string[]
+  items: string[]
+  round: ItemTurn
+  missing: boolean
 }
 const unique = (a: string[]) => [...new Set(a.filter(Boolean))]
 const one = (a: string[]) => (unique(a).length === 1 ? a.find(Boolean) : undefined)
@@ -139,7 +150,8 @@ export function indexTurns(
   selected?: string,
   requests: Pick<RequestRow, 'id' | 'sender' | 'root' | 'item'>[] = []
 ): Journal {
-  const periods: Period[] = [],
+  const timeline: TimelineTurn[] = [],
+    periods: Period[] = [],
     bindings: Journal['bindings'] = [],
     received = new Map<string, string>(),
     sent = new Map<string, string>(),
@@ -161,18 +173,37 @@ export function indexTurns(
   }
   for (const group of turns.values()) {
     const turn = group.find((r) => r.kind === 'turn')
-    if (!turn) continue
     const notes = group
       .filter((r) => r.kind === 'bot-item-note')
       .sort((a, b) => (a.ordinal || 0) - (b.ordinal || 0))
       .flatMap((r): ItemNote[] => JSON.parse(r.value || '[]'))
     const ids = unique(notes.map((note) => note.uid))
+    const inbox = turn ? JSON.parse(turn.value || '[]') : []
+    if (selected && (turn || ids.includes(selected))) {
+      const row = turn || group.find((r) => r.kind === 'bot-item-note')!
+      timeline.push({
+        input: turn?.input || '',
+        key: turn?.id || '',
+        received: unique(
+          inbox
+            .filter((m: { ownerSourced?: boolean }) => !m?.ownerSourced)
+            .map((m: { messageId?: string }) => m?.messageId || '')
+        ),
+        items: ids,
+        round: itemTurn(
+          row,
+          notes.filter((n) => n.uid === selected),
+          ids.length > 1
+        ),
+        missing: !turn
+      })
+    }
+    if (!turn) continue
     if (selected && ids.length && !ids.includes(selected))
       foreignTurns.add(JSON.stringify([turn.sid, String(turn.epoch ?? ''), turn.turn]))
     // A turn can update several items. Its time and per-item actions are
     // attributable to each, but its mail and commands are not.
     if (selected && known.get(selected)?.sid === turn.sid && ids.includes(selected)) {
-      const inbox = JSON.parse(turn.value || '[]')
       const summary = itemTurn(
         turn,
         notes.filter((n) => n.uid === selected),
@@ -214,7 +245,7 @@ export function indexTurns(
   }
   bindings.sort((a, b) => a.at - b.at || a.end - b.end)
   const history = bindings.map((b) => b.turn)
-  return { periods, history, bindings, foreignTurns, received, sent, commands }
+  return { periods, history, bindings, foreignTurns, received, sent, commands, timeline }
 }
 type MailRow = Mail & { item: string; sender: string; receiver: string }
 type Details = { id: string; request: string; input: string; output: string }
@@ -255,6 +286,7 @@ type RequestRow = {
   subject: string
   outcome: string
   endedAt: number
+  recordedAt?: number
 }
 const hash20 = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 20)
 
@@ -511,6 +543,16 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         ).catch(() => [])
       : []
     const groups = new Map<string, RequestRow[]>()
+    if (outcomes && requests.length) {
+      // ended_at can mark the end of a handoff long after its answer.
+      // Older Orca versions only recorded that later time.
+      const outcomesAt = await querySqlite<{ id: string; at: number }>(
+        orch,
+        'SELECT message_id id,unixepoch(recorded_at)*1000 at FROM bot_request_outcomes'
+      ).catch(() => [])
+      const recorded = new Map(outcomesAt.map((r) => [r.id, r.at]))
+      for (const r of requests) r.recordedAt = recorded.get(r.id)
+    }
     for (const r of requests) {
       r.req = clean(r.req, 400)
       r.subject = clean(r.subject, 512)
@@ -738,7 +780,9 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
             'to',note.value->>'$.to')) FROM json_each(payload_json,'$.body.entries') note)
           ELSE substr(payload_json->>'$.body.input.command',1,4096) END,
         payload_json->>'$.observedAt',null,payload_json->>'$.body.exitCode'
-     FROM journal_items WHERE session_id IN (${list}) AND hidden=0 AND kind IN ('bot-item-note'${tools ? ",'tool-call'" : ''})`,
+     FROM journal_items n WHERE session_id IN (${list}) AND hidden=0 AND kind IN ('bot-item-note'${tools ? ",'tool-call'" : ''})
+       AND NOT EXISTS (SELECT 1 FROM journal_items h WHERE h.session_id=n.session_id AND h.epoch=n.epoch
+         AND h.item_id=n.turn_item_id AND h.kind='turn' AND h.hidden<>0)`,
       [...sids, ...sids]
     ).catch(() => {
       gaps.push('journal_items')
@@ -857,6 +901,98 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     ).catch(() => [])
   }
   type Catalog = Awaited<ReturnType<typeof catalog>>
+  // The chat that made the item and the chat that owns it now can differ.
+  // Resolve them by actor/session IDs and local workspace, never by title.
+  async function sessionLog(
+    g: Graph,
+    data: Catalog,
+    base: Candidate,
+    main?: Journal,
+    earlier?: EarlierSession
+  ) {
+    const local = new Map(data.bots.filter((b) => b.host === 'local' && b.workspace).map((b) => [b.id, b]))
+    const owner = base.bot.replace(/^local\//, '')
+    const events =
+      base.uid && !base.dispatch
+        ? await querySqlite<{ bot: string; sid: string; made: number }>(
+            bot,
+            `SELECT actor->>'$.botId' bot,actor->>'$.chatId' sid,max(kind='made') made
+           FROM item_events WHERE item_uid=? AND actor->>'$.kind'='bot'
+             AND actor->>'$.chatId' IS NOT NULL GROUP BY 1,2 ORDER BY min(id)`,
+            [base.uid]
+          ).catch(() => [])
+        : []
+    const maker = events.filter((e) => e.made)
+    const creator =
+      maker.length === 1
+        ? sessionId(maker[0].sid)
+        : earlier?.sid || (main?.timeline.some((t) => t.round.events.includes('made')) ? base.sid : '')
+    const actors = new Map<string, string>()
+    if (creator) actors.set(creator, maker[0]?.bot || owner)
+    for (const e of events) if (e.bot === owner && e.sid) actors.set(sessionId(e.sid), e.bot)
+    if (base.sid) actors.set(base.sid, owner)
+    const origin = g.nodes.find((n) => n.id === g.origin)
+    const wanted = unique([...actors.keys(), origin?.sid || ''])
+    if (!wanted.length || !local.size) return
+    const records = await querySqlite<{ sid: string; workspace: string; title: string; start: number }>(
+      agent,
+      `SELECT session_id sid, record_json->>'$.location.workspaceId' workspace,
+         record_json->>'$.conversationName' title, record_json->>'$.createdAt' start
+       FROM agent_session_records WHERE session_id IN (SELECT value FROM json_each(?))
+         AND coalesce(record_json->>'$.location.executionHostId',record_json->>'$.hostId','local')='local'`,
+      [JSON.stringify(wanted)]
+    )
+    const sessions: SessionHistory[] = []
+    const timelines: TimelineTurn[][] = []
+    const numbers = new Map(data.items.filter((c) => c.role === 'item').map((c) => [c.uid, c.number]))
+    for (const [sid, id] of actors) {
+      const bot = local.get(id)
+      const info = records.find((r) => r.sid === sid && r.workspace === bot?.workspace)
+      if (!bot || !info) continue
+      const log =
+        (base.sid === sid ? main : earlier?.sid === sid ? earlier.journal : undefined) ||
+        (await journal([sid], [{ ...base, sid }], false, g.gaps, base.uid || base.id))
+      const timeline = log.timeline.sort((a, b) => (a.round.start || Infinity) - (b.round.start || Infinity))
+      const rounds: SessionRound[] = timeline.map((t) => ({
+        ...t.round,
+        items: t.items.flatMap((i) => numbers.get(i) || []),
+        received: t.received.length,
+        ...(t.missing && { missing: true })
+      }))
+      sessions.push({
+        sid,
+        bot: 'local/' + id,
+        owner: bot.name,
+        title: clean(info.title),
+        start: info.start || 0,
+        creator: !!creator && creator === sid,
+        current: sid === base.sid,
+        rounds
+      })
+      timelines.push(timeline)
+    }
+    if (!sessions.length) return
+    const originOwner = origin?.bot && local.get(origin.bot.replace(/^local\//, ''))
+    const upstream =
+      originOwner && records.find((r) => r.sid === origin?.sid && r.workspace === originOwner.workspace)
+    g.log = { sessions, calls: [] }
+    if (origin && upstream && !sessions.some((s) => s.sid === origin.sid))
+      g.log.origin = { sid: origin.sid, bot: origin.bot, owner: origin.owner, title: clean(upstream.title) }
+    await attachSessionCalls(g, {
+      query: querySqlite,
+      agent,
+      orch,
+      local,
+      timelines,
+      requests: data.history.requests,
+      dispatches: data.history.dispatches,
+      items: data.items,
+      base,
+      message,
+      hasMail: data.history.tables.has('messages'),
+      localMail: data.history.localMail
+    })
+  }
   async function chatGraph(data: Catalog, selected: string, root: Candidate): Promise<Graph> {
     const { history, items, bots, gaps, workerRoots, contexts } = data
     const { groups, tables, localMail } = history
@@ -1057,7 +1193,9 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     }
     if (current.kind === 'chat') {
       const root = workerRoots.get(selected) || current
-      return withTrace(await chatGraph(data, selected, root), root)
+      const g = await withTrace(await chatGraph(data, selected, root), root)
+      await sessionLog(g, data, root).catch(() => g.gaps.push('session'))
+      return g
     }
     const { tables, requests, localMail } = history
     const purposes = new Map(requests.map((r) => [r.id, r.purpose]))
@@ -1379,6 +1517,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         ? await creationSession(current, directory.get(ownerId)?.workspace || '', gaps)
         : undefined
       itemActivity(result, current, items, directory, requests, main, previous)
+      await sessionLog(result, data, current, main, previous).catch(() => gaps.push('session'))
     }
     return result
   }

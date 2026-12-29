@@ -8316,6 +8316,25 @@ test('shared turns navigate to independently scoped workflows across a chat move
         ]
       )
       assert.equal(graph.edges.length + graph.messages.length + traceReaders(graph)!.size, 0)
+      assert.deepEqual(
+        graph.log?.sessions.map((s) => [s.sid, s.creator, s.current, s.rounds.length]),
+        [
+          ['old', true, false, 2],
+          ['current', false, true, 1]
+        ]
+      )
+      assert.equal(graph.log?.sessions[0].rounds.filter((r) => r.missing).length, 1)
+      assert.deepEqual(
+        graph.log?.calls.map((c) => [c.scope, c.from, c.to]),
+        [
+          ['shared', 'Studio', 'Review'],
+          ['shared', 'Review', 'Studio'],
+          ['chat', 'Studio', 'Review']
+        ]
+      )
+      assert.deepEqual(graph.log!.calls[0].sourceTurn, [0, 0])
+      assert.deepEqual(graph.log!.calls[1].targetTurn, [1, 0])
+      assert.equal(sessionReaders(graph)?.size, 3)
       assert.ok(
         !/msg_|old:in_old|other detail|foreign item|Only in the other workflow|Paired/.test(
           JSON.stringify(graph)
@@ -8345,11 +8364,20 @@ test('shared turns navigate to independently scoped workflows across a chat move
         handlers.get('attendance.workflowMessage')!({ id }, { panel: { contributionId: 'workflow-board' } })
       const open = handlers.get('attendance.workflowOpen')!
       assert.equal(await open({ id: 'board' }), true)
-      const { workflow, ref } = (await load('board')).activity!.calls[0]
+      const boardGraph = await load('board')
+      const { workflow, ref } = boardGraph.activity!.calls[0]
+      const sessionPrompt = boardGraph.log!.calls[0].prompt!
+      const sessionRead = (id: string, contributionId = 'workflow-board') =>
+        handlers.get('attendance.workflowMessage')!({ id, scope: 'session' }, { panel: { contributionId } })
+      assert.equal((await read(sessionPrompt)).state, 'unavailable')
+      assert.equal((await sessionRead(sessionPrompt, 'panel')).state, 'unavailable')
+      assert.equal((await sessionRead('msg_old')).state, 'unavailable')
+      assert.equal((await sessionRead(sessionPrompt)).body, 'Only in the other workflow')
       await assert.rejects(load('foreign'), /scope/)
       await assert.rejects(handlers.get('attendance.workflowDraft')!({ scope: 'task', id: 'clip' }), /scope/)
       assert.equal((await read('msg_old')).state, 'unavailable')
       const linked = await load(workflow)
+      assert.equal((await sessionRead(sessionPrompt)).state, 'unavailable')
       assert.equal(linked.edges.find((e) => e.ref === ref)?.id, 'msg_old')
       const handle = linked.trace!.entries.find((e) => e.edge === 'msg_old')!.prompt!
       assert.equal((await read(handle)).body, 'Only in the other workflow')
@@ -9803,7 +9831,60 @@ test('browser RPC shares graph scope, draft versions and the live worktree jump 
 })
 
 import { traceStep, traceReceipt } from './workflow-evidence.ts'
-import { traceReaders } from './workflow-trace.ts'
+import { sessionReaders, traceReaders } from './workflow-trace.ts'
+import { callTiming, type SessionCall } from './workflow-model.ts'
+
+test('call timing uses receiving turns, separates queueing and nesting, and never unions overlap chains', () => {
+  const call = (at: number, end: number, start?: number, stop?: number): SessionCall => ({
+    kind: 'question',
+    scope: 'chat',
+    from: 'A',
+    to: 'B',
+    sessions: [0],
+    steps: [],
+    at,
+    end,
+    processing: start && stop ? [{ start, end: stop }] : undefined
+  })
+  const result = callTiming([
+    call(1000, 8000, 2000, 4000),
+    call(1000, 7000, 3000, 5000),
+    call(4000, 8000, 4000, 5500),
+    call(7000, 9500, 8000, 9000),
+    call(8000, 10000),
+    call(8000, 0)
+  ])
+  assert.deepEqual(
+    result.map((m) => m.parallel),
+    [[1], [0, 2], [1], [], [], []]
+  )
+  assert.deepEqual(result[0].pending, [1, 2, 3])
+  assert.deepEqual(result[1].ties, [0])
+  assert.deepEqual(result[5].ties, [4])
+  assert.deepEqual(result[5].pending, [])
+  const nested = callTiming([
+    { ...call(100, 900, 120, 800), targetSid: 'x' },
+    { ...call(200, 800, 300, 700), targetSid: 'x' },
+    { ...call(300, 700, 310, 600), targetSid: 'z', parentCall: 1 },
+    { ...call(400, 500, 400, 500), targetSid: 'y', parentCall: 2 }
+  ])
+  assert.deepEqual(nested[1].parallel, [])
+  assert.deepEqual(nested[1].nested, [0, 2, 3])
+  assert.deepEqual(nested[0].parallel, [2, 3])
+  const resumed = callTiming([
+    {
+      ...call(1, 90),
+      processing: [
+        { start: 10, end: 20 },
+        { start: 40, end: 60 }
+      ]
+    },
+    call(22, 34, 25, 30),
+    call(40, 65, 42, 58)
+  ])
+  assert.deepEqual(resumed[0].parallel, [2])
+  assert.deepEqual(resumed[0].pending, [1, 2])
+})
 
 test('execution classifies the invoked tool, keeps results separate and never exposes arguments', () => {
   const step = (text: string) => traceStep(text, 'execute', 0, 30)!
@@ -10071,6 +10152,14 @@ test('execution follows exact delivery IDs after pruning, isolates shared chats 
       const partial = await readers.get(calls[0].prompt!)!()
       assert.equal(partial.state, 'summary')
       assert.equal(partial.body, 'summary fallback')
+      const longSummary = 'Only retained as a summary. '.repeat(30).trim()
+      orch
+        .prepare("UPDATE bot_requests SET record=json_set(record,'$.request',?) WHERE message_id='msg_q'")
+        .run(longSummary)
+      const sessionCall = g.log!.calls.find((c) => c.traceIndex === entries.indexOf(calls[0]))!
+      const summary = await sessionReaders(g)!.get(sessionCall.prompt!)!()
+      assert.equal(summary.state, 'summary')
+      assert.equal(summary.body, longSummary)
       agent.exec(
         "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.from.orchestration.messages[0].content.body[0]',-1) WHERE item_id='msg_a'"
       )
@@ -10080,6 +10169,169 @@ test('execution follows exact delivery IDs after pruning, isolates shared chats 
       bot.close()
       orch.close()
       agent.close()
+    }
+  })
+})
+
+test('session history follows the original chat, preserves every turn and repeated call, and times only single deliveries', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    try {
+      profile
+        .prepare("INSERT INTO profile_state_documents VALUES ('bots',?)")
+        .run(
+          JSON.stringify(
+            ['a', 'b', 'c'].map((id) => ({ id, name: 'Bot ' + id, hostId: 'local', folderWorkspaceId: id }))
+          )
+        )
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES('chosen',1,'Review','a','now',100,0,'working',1,'','',''),
+          ('other',2,'Audit','a','now',300,0,'done',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data,created_at,actor);
+        INSERT INTO item_events VALUES('chosen',1,'made','{}',100,'{"kind":"bot","botId":"a","chatId":"first"}'),
+          ('chosen',2,'commented','{}',201,'{"kind":"bot","botId":"a","chatId":"remote"}'),
+          ('chosen',3,'edited','{}',202,'{"kind":"bot","botId":"a","chatId":"unowned"}');`)
+      const first = '2026-01-01 00:00:'
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence,body,delivered_at);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE bot_request_outcomes(message_id,outcome,recorded_at,ended_at);
+        CREATE TABLE peer_mail_messages(message_id);
+        INSERT INTO peer_mail_messages VALUES('msg_paired');
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        INSERT INTO tasks VALUES('task','Verify','Task description','[]','Verified');
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        INSERT INTO dispatch_contexts VALUES ('worker','task','run','runner','',NULL,NULL,NULL,'done','${first}10','${first}25',NULL,'first',NULL);
+        INSERT INTO bot_requests VALUES
+          ('msg_one','first:in','a','b','question',1,'{}','${first}01',0),
+          ('msg_three','first:in','b','c','question',2,'{"answersRequest":"msg_one"}','${first}03',0),
+          ('msg_two','first:in','a','b','question',1,'{}','${first}02',0),
+          ('msg_again','first:later','a','b','question',1,'{}','${first}22',0),
+          ('msg_paired','first:in','a','b','question',1,'{}','${first}04',0),
+          ('msg_hidden','separate:in','a','b','question',1,'{}','${first}08',0),
+          ('msg_now','now:last','a','b','question',1,'{"item":"other"}','${first}24',0);
+        INSERT INTO bot_request_outcomes VALUES
+          ('msg_one','answered','${first}16','${first}30'),('msg_two','answered','${first}11',NULL);
+        INSERT INTO messages VALUES
+          ('msg_one','question','Check A',NULL,'${first}01','first','review','r','{}',1,'first prompt','${first}02'),
+          ('msg_two','question','Check B',NULL,'${first}02','first','review','r','{}',2,'second prompt','${first}03'),
+          ('msg_answer','status','B done','msg_two','${first}10','review','first','r','{}',3,'second reply','${first}11');`)
+      agent.exec(`CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+        CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES
+          ('first','{"location":{"workspaceId":"folder:a"},"conversationName":"Planning"}'),
+          ('now','{"location":{"workspaceId":"folder:a"},"conversationName":"Delivery"}'),
+          ('separate','{"location":{"workspaceId":"folder:a"}}'),
+          ('review','{"location":{"workspaceId":"folder:b"}}'),
+          ('runner','{"location":{"workspaceId":"folder:worker"}}'),
+          ('unowned','{"location":{"workspaceId":"folder:b"}}'),
+          ('remote','{"location":{"workspaceId":"folder:a","executionHostId":"remote"}}'),
+          ('editor','{"location":{"workspaceId":"folder:c"}}');`)
+      const item = agent.prepare('INSERT INTO journal_items VALUES (?,?,1,?,?,?,?,?)')
+      let seq = 0
+      const t0 = Date.parse('2026-01-01T00:00:00Z')
+      function turn(
+        sid: string,
+        input: string,
+        start: number,
+        end: number,
+        messages: string[] = [],
+        hidden = 0
+      ) {
+        item.run(
+          sid,
+          input,
+          ++seq,
+          'message',
+          '',
+          hidden,
+          JSON.stringify({
+            body: {
+              from: { orchestration: { messages: messages.map((messageId) => ({ messageId })) } },
+              blocks: [{ text: 'do not read the input text' }]
+            }
+          })
+        )
+        item.run(
+          sid,
+          'turn_' + input,
+          ++seq,
+          'turn',
+          '',
+          hidden,
+          JSON.stringify({
+            body: {
+              state: 'completed',
+              userItemId: input,
+              startedAt: t0 + start * 1000,
+              completedAt: t0 + end * 1000
+            }
+          })
+        )
+      }
+      turn('first', 'before', -4, -1)
+      turn('first', 'in', 0, 8)
+      turn('first', 'later', 20, 24)
+      turn('first', 'h', 33, 37, [], 1)
+      turn('now', 'last', 23, 29)
+      turn('review', 'request1', 2, 17, ['msg_one'])
+      turn('review', 'request2', 4, 11, ['msg_two'])
+      turn('review', 'batch', 23, 26, ['msg_again', 'msg_other'])
+      turn('editor', 'third', 4, 13, ['msg_three'])
+      turn('runner', 'run1', 18, 19)
+      turn('runner', 'resume', 22, 27)
+      turn('runner', 'after-dispatch', 40, 41)
+      const data = workflowData(root)
+      const graph = await data.graph('chosen'),
+        log = graph.log!
+      assert.deepEqual(
+        log.sessions.map((s) => [s.title, s.creator, s.current, s.rounds.length]),
+        [
+          ['Planning', true, false, 3],
+          ['Delivery', false, true, 1]
+        ]
+      )
+      assert.equal(graph.turns?.length, 0)
+      assert.deepEqual(
+        log.calls.map((c) => c.at - t0),
+        [1000, 2000, 3000, 10000, 22000, 24000]
+      )
+      assert.equal(log.calls[0].end, t0 + 16000)
+      assert.equal(log.calls[1].end, t0 + 10000)
+      assert.equal(log.calls[2].parentCall, 0)
+      assert.equal(log.calls[3].kind, 'dispatch')
+      assert.deepEqual(log.calls[3].processing, [
+        { start: t0 + 18000, end: t0 + 19000 },
+        { start: t0 + 22000, end: t0 + 27000 }
+      ])
+      assert.equal(log.calls[4].batched, true)
+      assert.equal(log.calls[4].processing, undefined)
+      assert.equal(log.calls[5].scope, 'other')
+      assert.equal(log.calls[5].item, 2)
+      assert.deepEqual(log.calls[0].sourceTurn, [0, 1])
+      const times = callTiming(log.calls)
+      assert.deepEqual(times[0].parallel, [])
+      assert.deepEqual(times[0].nested, [1, 2])
+      assert.deepEqual(times[1].parallel, [2])
+      assert.ok(
+        !/msg_|first prompt|second prompt|second reply|do not read|Task description|Verified/.test(
+          JSON.stringify(log)
+        )
+      )
+      const read = (i: number, side: 'prompt' | 'reply') => sessionReaders(graph)!.get(log.calls[i][side]!)!()
+      assert.equal((await read(0, 'prompt')).body, 'first prompt')
+      assert.equal((await read(1, 'prompt')).body, 'second prompt')
+      assert.equal((await read(1, 'reply')).body, 'second reply')
+      assert.equal((await read(3, 'prompt')).body, 'Task description')
+      assert.equal((await read(3, 'reply')).body, 'Verified')
+      assert.equal((await read(4, 'prompt')).state, 'unavailable')
+    } finally {
+      agent.close()
+      orch.close()
+      bot.close()
     }
   })
 })

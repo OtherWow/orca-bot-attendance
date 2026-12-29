@@ -198,6 +198,110 @@ const severalCallers = {
     { id: 'response', from: 'reply', to: 'a', kind: 'reply', at: start + 700 }
   ]
 }
+const sessionLog = {
+  ...graph,
+  log: {
+    origin: { ...startChat, title: '上游聊天' },
+    sessions: [
+      {
+        sid: 'original-chat',
+        bot: from.bot,
+        owner: from.owner,
+        title: '最初的会话 <demo>',
+        start: start - 120000,
+        creator: true,
+        current: false,
+        rounds: Array.from({ length: 600 }, (_, i) => ({
+          ...turns[0],
+          items: i === 10 ? [9001, 9002] : [],
+          events: i === 10 ? ['made'] : [],
+          start: start + (i - 10) * 10000,
+          end: start + (i - 10) * 10000 + 3000,
+          received: 0
+        }))
+      },
+      {
+        sid: 'demo-a',
+        bot: from.bot,
+        owner: from.owner,
+        title: '后来移交的聊天',
+        start: start + 6000000,
+        creator: false,
+        current: true,
+        rounds: [{ ...turns[0], start: start + 6002000, end: 0, items: [], received: 1 }]
+      }
+    ],
+    calls: [
+      {
+        ...entries[0],
+        end: start + 80000,
+        sourceSid: 'original-chat',
+        targetSid: 'review-1',
+        traceIndex: 0,
+        sourceTurn: [0, 10],
+        scope: 'shared',
+        sessions: [0],
+        processing: [{ start: start + 5000, end: start + 71000 }]
+      },
+      {
+        ...entries[1],
+        at: start + 5000,
+        end: start + 40000,
+        sourceSid: 'original-chat',
+        targetSid: 'review-2',
+        traceIndex: 1,
+        scope: 'item',
+        item: 9001,
+        sessions: [0],
+        processing: [{ start: start + 9000, end: start + 36000 }]
+      },
+      {
+        ...entries[2],
+        at: start + 5000,
+        end: start + 55000,
+        sourceSid: 'original-chat',
+        targetSid: 'review-1',
+        scope: 'chat',
+        sessions: [0],
+        batched: true
+      },
+      {
+        ...entries[0],
+        from: to.owner,
+        to: '二次复核',
+        at: start + 6000,
+        end: start + 38000,
+        route: 3,
+        scope: 'chain',
+        parentCall: 1,
+        sessions: [],
+        processing: [{ start: start + 16000, end: start + 33000 }]
+      },
+      ...Array.from({ length: 100 }, (_, i) => ({
+        ...entries[0],
+        to: '同一位复核人',
+        at: start + 100000 + i * 20000,
+        end: start + 101000 + i * 20000,
+        scope: 'chat',
+        route: 4,
+        sessions: [0],
+        sourceTurn: [0, 20 + i],
+        targetSid: 'review-1'
+      })),
+      {
+        ...entries[0],
+        to: '最终验收',
+        at: start + 6005000,
+        end: undefined,
+        reply: undefined,
+        scope: 'other',
+        item: 9002,
+        sessions: [1]
+      }
+    ]
+  }
+}
+
 export async function checkWorkflowGraph(browser, dir, checkContrast) {
   let data = graph
   const reads = []
@@ -271,7 +375,7 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
         const errors = await page.evaluate(() =>
           [
             ...document.querySelectorAll(
-              'body, #reader, #drawer, #inspector, #legend, .call-steps li, .round-focus, .round-focus button, .node-head, .edge-pill, #tabs'
+              'body, #reader, #drawer, #inspector, #legend, .call-steps li, .round-focus, .round-focus button, .node-head, .edge-pill, #tabs, .log-rail, .log-navigation, .log-card, #logEvents, .parallel-line, .log-link, .record-source, .event-line, .log-path'
             )
           ]
             .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 1)
@@ -419,8 +523,8 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       await noViews()
       const sharedReads = reads.length
       const checkTracker = async () => {
-        assert.equal(await page.locator('.node').count(), 8)
-        assert.equal(await page.locator('path.cable.shared').count(), 6)
+        assert.equal(await page.locator('.node').count(), 9)
+        assert.equal(await page.locator('path.cable.shared').count(), 7)
         assert.equal(await page.locator('.node.origin').count(), 1)
         const origin = await page.locator('.node.origin').boundingBox()
         const item = await page.locator('.node.item').boundingBox()
@@ -456,10 +560,11 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.equal(jumps.at(-1).chatId, 'original-chat')
       await click('backToCanvas')
       await page.locator('.node.context.peer').first().click()
-      assert.equal(await page.locator('#inspector .activity-link').count(), 2)
+      assert.equal(await page.locator('#inspector .activity-link').count(), 1)
       assert.equal(await page.locator('#tabs [data-action=draft]').count(), 0)
       assert.match(await page.innerText('#inspector'), /交付协调 → 代码审查/)
-      assert.match(await page.innerText('#inspector'), /代码审查 → 交付协调/)
+      assert.doesNotMatch(await page.innerText('#inspector'), /代码审查 → 交付协调/)
+      assert.match(await page.locator('.node.context.peer').nth(5).innerText(), /代码审查 → 交付协调/)
       assert.match(await page.innerText('#inspector [data-action="sharedCall:0"]'), /同轮事项 · #9002/)
       await click('sharedCall:0', '#inspector')
       await page.waitForSelector('#legend [data-action=returnItem]')
@@ -510,6 +615,124 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       await positions()
       await layout()
       await shot('chat')
+      data = sessionLog
+      await page.setViewportSize({ width: 1860, height: 850 })
+      await click('reload')
+      await page.waitForSelector('#logEvents .event-call')
+      await noViews()
+      const count = reads.length
+      assert.match(await page.innerText('.log-counts'), /601 轮/)
+      assert.equal(await page.locator('.event-round').count(), 601)
+      assert.equal(await page.locator('.event-call').count(), 105)
+      assert.equal(await page.locator('.record-source').count(), 3)
+      assert.match(await page.innerText('.record-source.creator'), /最初的会话/)
+      assert.equal(await page.locator('.record-source demo').count(), 0)
+      assert.equal(await page.locator('.event-call').filter({ hasText: '同一位复核人' }).count(), 100)
+      const order = await page
+        .locator('.event-answer,.event-call')
+        .evaluateAll((els) => els.slice(0, 8).map((el) => el.dataset.key))
+      assert.deepEqual(order, [
+        'call:0',
+        'call:1',
+        'call:2',
+        'call:3',
+        'answer:3',
+        'answer:1',
+        'answer:2',
+        'answer:0'
+      ])
+      assert.match(await page.innerText('[data-key="call:1"]'), /并发处理/)
+      assert.match(await page.innerText('[data-key="call:1"]'), /同秒发出/)
+      assert.doesNotMatch(await page.innerText('[data-key="call:2"]'), /并发处理/)
+      assert.match(await page.innerText('[data-key="call:2"]'), /请求重叠/)
+      await click('logEvent:call:1', '#logEvents')
+      assert.match(await page.innerText('#inspector'), /处理时段重叠/)
+      assert.match(await page.innerText('#inspector'), /同一秒/)
+      assert.match(await page.innerText('#inspector'), /00:00:27/)
+      assert.equal(await page.locator('.parallel-chart').count(), 2)
+      assert.equal(reads.length, count)
+      await layout()
+      await shot('sessions')
+      await checkContrast(page, theme, '.log-top, .log-rail, #inspector, .event-call[aria-current=true]')
+      await page.click('#inspector .call-steps summary')
+      assert.match(await page.innerText('#inspector'), /Lint 校验/)
+      await click('logLetter:1:prompt', '#logEvents')
+      await page.waitForSelector('#body')
+      assert.match(await page.innerText('#body'), /prompt2/)
+      await click('compareLog:0:1', '#reader')
+      await page.waitForSelector('#diff pre')
+      assert.match(await page.innerText('#diff'), /prompt1/)
+      await click('logLetter:1:reply', '#reader')
+      await page.waitForSelector('#body')
+      assert.match(await page.innerText('#body'), /answer2/)
+      await click('close')
+      assert.deepEqual(reads.slice(count), ['prompt2', 'prompt1', 'answer2'])
+      await click('logLocate:answer:1', '#inspector')
+      assert.equal(await page.getAttribute('.located', 'data-key'), 'answer:1')
+      await click('logEvent:answer:1', '#logEvents')
+      await click('logLocate:call:1', '#inspector')
+      assert.equal(await page.getAttribute('.located', 'data-key'), 'call:1')
+      await click('logEvent:call:0', '#logEvents')
+      await click('logEvent:round:0:10', '#inspector')
+      assert.match(await page.innerText('#inspector'), /#9001 · #9002/)
+      assert.match(await page.innerText('#inspector'), /本轮调用/)
+      assert.equal(await page.locator('#inspector .log-link').count(), 1)
+      await click('logEvent:call:0', '#inspector')
+      assert.equal(await page.getAttribute('.event-call[aria-current=true]', 'data-key'), 'call:0')
+      await click('logEvent:round:0:10', '#inspector')
+      await Promise.all([
+        page.waitForResponse(
+          (r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON().name === 'attendance.jump'
+        ),
+        click('logJump:0', '#inspector')
+      ])
+      assert.equal(jumps.at(-1).chatId, 'original-chat')
+      await click('logEvent:made', '#inspector')
+      await click('logRelated', '#inspector')
+      assert.equal(await page.locator('.event-call').count(), 2)
+      assert.match(await page.innerText('[data-key="call:1"]'), /关联 #9001/)
+      await click('logLetter:0:prompt', '#logEvents')
+      await page.waitForSelector('#body')
+      await click('logLetter:1:prompt', '#reader')
+      await page.waitForSelector('#body')
+      assert.match(await page.innerText('#body'), /prompt2/)
+      assert.equal(await page.locator('#reader [data-action="logLetter:2:prompt"]').count(), 0)
+      await click('close')
+      assert.deepEqual(reads.slice(-2), ['prompt1', 'prompt2'])
+      assert.equal(await page.getAttribute('.event-call[aria-current=true]', 'data-key'), 'call:1')
+      await page.selectOption('#logMode', 'parallel')
+      assert.equal(await page.locator('.event-call').count(), 3)
+      await page.selectOption('#logMode', 'calls')
+      assert.equal(await page.locator('.event-call').count(), 105)
+      assert.equal(await page.locator('.event-round').count(), 0)
+      await click('filters')
+      await page.selectOption('#logSession', '1')
+      assert.equal(await page.locator('.event-call').count(), 1)
+      await page.keyboard.press('Escape')
+      await click('logLocate:made')
+      assert.equal(await page.locator('.event-round').count(), 601)
+      assert.equal(await page.getAttribute('.located', 'data-key'), 'made')
+      await click('logLocate:end')
+      assert.ok(
+        await page
+          .locator('#logEvents')
+          .evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight < 2)
+      )
+      await click('logLocate:start')
+      assert.equal(await page.locator('#logEvents').evaluate((el) => el.scrollTop), 0)
+      await click('logEvent:call:1', '#logEvents')
+      for (const locale of ['en', 'zh-Hant', 'zh-Hans']) {
+        server.setAppearance(theme, locale)
+        await page.waitForFunction((lang) => document.documentElement.lang === lang, locale)
+        for (const w of [280, 390, 680, 882, 1150, 1920]) {
+          await page.setViewportSize({ width: w, height: 820 })
+          await layout()
+        }
+      }
+      console.log(
+        'PASS complete chat, repeated calls, chronological replies, overlap, prompt comparison, timeline navigation',
+        theme
+      )
       assert.deepEqual(errors, [])
       await page.close()
       console.log(

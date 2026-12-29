@@ -4,6 +4,7 @@ import {
   workflowKind,
   workflowOrigin,
   workflowColumns,
+  callTiming,
   subjective,
   simulate,
   validChecks,
@@ -12,6 +13,8 @@ import {
   previousRound,
   newerWorkflowTarget,
   type Graph,
+  type SessionCall,
+  type SessionHistory,
   type SharedCall,
   type TraceEntry,
   type TraceStep,
@@ -388,6 +391,11 @@ document.addEventListener('pointerdown', (event) => {
 
 function reset() {
   closeReader()
+  logFocus = ''
+  logFilter = { ...logDefault }
+  logLocate = ''
+  world.classList.remove('log-world')
+  view.classList.remove('log-open')
   historyMode = false
   turnLinks = []
   choosing = false
@@ -427,7 +435,13 @@ function showItemContext(g: Graph) {
   if (!activity || g.nodes.length !== 1 || g.edges.length) return
   const item = g.nodes[0]
   if (item.role !== 'item') return
-  const add = (context: NonNullable<NodeData['context']>, owner: string, bot = '', sid = '') => {
+  const add = (
+    context: NonNullable<NodeData['context']>,
+    owner: string,
+    bot = '',
+    sid = '',
+    contextCall?: number
+  ) => {
     const creator = context === 'creator'
     const id = '@' + context + '-' + g.nodes.length
     g.nodes.push({
@@ -435,6 +449,7 @@ function showItemContext(g: Graph) {
       kind: 'chat',
       role: creator ? 'chat' : 'peer',
       context,
+      contextCall,
       owner,
       bot,
       sid,
@@ -462,11 +477,10 @@ function showItemContext(g: Graph) {
   const creator =
     activity.previous?.sid || (g.turns?.some((turn) => turn.events.includes('made')) && item.sid)
   if (creator) add('creator', item.owner, item.bot, creator)
-  const peers = new Map(activity.calls.map((c) => [c.peer, c.name]))
-  for (const [peer, name] of peers) add('partner', name, 'local/' + peer)
+  for (const [index, c] of activity.calls.entries()) add('partner', c.name, 'local/' + c.peer, '', index)
   if (activity.related.length) add('related', '')
 }
-type ReturnItem = { id: string; number: number; peer?: string; related?: boolean }
+type ReturnItem = { id: string; number: number; ref?: string; related?: boolean }
 let returnItem: ReturnItem | undefined
 async function load(id: string, parent?: ReturnItem, ref?: string) {
   const ticket = ++generation
@@ -482,7 +496,7 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
     const g: Graph = await new Response(stream).json()
     if (ticket !== generation) return
     g.origin ??= workflowOrigin(g, [g.line])
-    showItemContext(g)
+    if (!g.log) showItemContext(g)
     returnItem = parent
     graph = g
     if (layoutId !== id) {
@@ -491,11 +505,24 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
       layoutId = id
     }
     const linked = ref && g.edges.find((e) => e.ref === ref)
+    if (g.log) {
+      times = callTiming(g.log.calls)
+      const hit =
+        linked &&
+        g.log.calls.findIndex(
+          (c) => c.traceIndex != null && g.trace?.entries[c.traceIndex]?.edge === linked.id
+        )
+      if (typeof hit === 'number' && hit >= 0) logFocus = 'call:' + hit
+      const first = g.log.calls.findIndex((c) => c.traceIndex != null)
+      logLocate =
+        logFocus || (g.log.sessions.some((s) => s.creator) ? 'made' : first >= 0 ? 'call:' + first : '')
+    }
     const previous =
       restore &&
       g.nodes.find(
         (n) =>
-          (restore.related && n.context === 'related') || (n.context === 'partner' && n.bot === restore.peer)
+          (restore.related && n.context === 'related') ||
+          (n.contextCall != null && !!restore.ref && g.activity?.calls[n.contextCall]?.ref === restore.ref)
       )
     current = linked ? linked.to : previous?.id || id
     selectedTurn = -1
@@ -568,7 +595,7 @@ function toolbar() {
   $('actions').innerHTML =
     `<button id="filterToggle" data-action="filters" aria-controls="filtersPanel" aria-expanded="${!filtersPanel.hidden}">
       <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-        <path d="M1 3h14M3 8h10M6 13h4"/></svg>${t('wfFilters')}${count ? '<b>' + count + '</b>' : ''}</button>` +
+        <path d="M1 3h14M3 8h10M6 13h4"/></svg>${t('wfFilters')}${logOpen() ? logCount() : count ? '<b>' + count + '</b>' : ''}</button>` +
     btn('reload', '↻', `title="${t('wfReload')}" aria-label="${t('wfReload')}"`) +
     `<button id="inspectorToggle" data-action="inspector" title="${label}" aria-label="${label}"
       aria-expanded="${inspectorOpen}" aria-controls="drawer"><svg width="18" height="18" viewBox="0 0 20 20"
@@ -586,6 +613,40 @@ function toolbar() {
       .filter(([id]) => id)
       .map(([id, title]) => option(id, title, value === id))
       .join('')
+  if (logOpen()) {
+    const { sessions, calls } = g.log!
+    $('filterToggle').hidden = false
+    $('filters').innerHTML =
+      sel(
+        'logSession',
+        'wfSession',
+        options(
+          sessions.map((s, i) => [String(i), s.title || short(s.sid)]),
+          logFilter.chat
+        )
+      ) +
+      sel(
+        'logFrom',
+        'wfRecordFrom',
+        options(
+          calls.map((c) => [callFrom(c), callFrom(c)]),
+          logFilter.from
+        )
+      ) +
+      sel(
+        'logTo',
+        'wfRecordTo',
+        options(
+          calls.map((c) => [callTo(c), callTo(c)]),
+          logFilter.to
+        )
+      ) +
+      btn('clearFilters', t('wfClear')) +
+      (g.gaps.length ? '<small class="amber">' + t('wfLogGap') + '</small>' : '')
+    $('tools').replaceChildren()
+    $('legend').replaceChildren()
+    return
+  }
   const lineIds = new Set([
     g.origin || g.line,
     g.line,
@@ -646,6 +707,13 @@ function toolbar() {
 }
 $('filters').onchange = (event) => {
   const s = event.target as HTMLSelectElement
+  if (logOpen()) {
+    const field = s.id === 'logSession' ? 'chat' : s.id === 'logFrom' ? 'from' : 'to'
+    logFilter[field] = s.value
+    redrawLog()
+    $(s.id).focus()
+    return
+  }
   filter = { ...filter, [s.id]: s.value }
   toolbar()
   draw()
@@ -694,6 +762,7 @@ function center(limit = 1) {
   paint()
 }
 function fit(initial = false) {
+  if (logOpen()) return
   if (resizeTurns()) draw()
   const area = canvasArea()
   zoom = Math.max(0.015, Math.min(1, (area.width - 16) / width, area.height / height))
@@ -717,7 +786,7 @@ let drag: { x: number; y: number } | undefined,
 view.addEventListener(
   'wheel',
   (e) => {
-    if (!graph) return
+    if (!graph || logOpen()) return
     if ((e.target as Element).closest('.node-preview, #tools')) return
     e.preventDefault()
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
@@ -766,6 +835,7 @@ view.onpointerdown = (e) => {
   suppressClick = false
   if (
     !graph ||
+    logOpen() ||
     !e.isPrimary ||
     e.button !== 0 ||
     el.closest('button,select,#tools,.edge,.cable,.cable-hit,.node-preview')
@@ -1035,7 +1105,7 @@ function nodePreview(n: NodeData) {
 function contextName(n: NodeData) {
   return n.context === 'related' ? t('wfAlsoUpdated') : n.context === 'creator' ? t('wfCreator') : owner(n)
 }
-const callsFor = (n: NodeData) => graph!.activity!.calls.filter((c) => 'local/' + c.peer === n.bot)
+const callsFor = (n: NodeData) => (n.contextCall == null ? [] : [graph!.activity!.calls[n.contextCall]])
 function callRoute(c: SharedCall) {
   const name = owner(node(graph!.selected))
   return c.incoming ? c.name + ' → ' + name : name + ' → ' + c.name
@@ -1051,12 +1121,12 @@ function contextCard(n: NodeData, inputs: string[], outputs: string[]) {
     ? t('wfCreator')
     : n.context === 'related'
       ? ui.t('wfItemsTotal', { count: related.length })
-      : ui.t('wfTimes', { count: calls.length })
+      : callNo(n.contextCall!)
   const line = (value: string) => '<span class="cut" title="' + esc(value) + '">' + esc(value) + '</span>'
   let content = ''
   if (creator) {
     content =
-      line(ui.t('wfCreatedItem', { number: node(g.selected).number })) +
+      line(ui.t('wfCreatedItem', { number: String(node(g.selected).number) })) +
       '<small>' +
       stamp(n.start) +
       ' · ' +
@@ -1065,8 +1135,13 @@ function contextCard(n: NodeData, inputs: string[], outputs: string[]) {
   } else if (n.context === 'related') {
     content = line(related.map((item) => '#' + item.number).join('  '))
   } else {
-    const routes = [...new Set(calls.map((c) => callRoute(c) + ' · ' + t(edgeLabels[c.kind])))]
-    content = routes.map(line).join('')
+    const [call] = calls
+    content =
+      line(callRoute(call) + ' · ' + t(edgeLabels[call.kind])) +
+      '<small>' +
+      roundNumber(call.round) +
+      (call.at ? ' · ' + stamp(call.at) : '') +
+      '</small>'
   }
   return `<div tabindex="0" role="button" aria-pressed="${active}" data-action="node:${esc(n.id)}"
     class="node context ${creator ? 'chat origin' : 'peer'} ${active ? 'selected' : ''}">
@@ -1337,10 +1412,458 @@ function scrollToRound() {
   if (entry) entry.parentElement!.scrollTop = entry.offsetTop - entry.parentElement!.clientHeight / 2
 }
 
+// Keep the complete session in the document. A large chat scrolls at normal
+// type size, instead of scaling hundreds of calls down to a single screen.
+const logDefault = { chat: '', from: '', to: '', show: '' }
+let logFilter = { ...logDefault },
+  logFocus = '',
+  logLocate = ''
+let times: ReturnType<typeof callTiming> = []
+const logOpen = () => !!graph?.log && !historyMode
+const logCount = () => {
+  const count = Object.values(logFilter).filter(Boolean).length
+  return count ? '<b>' + count + '</b>' : ''
+}
+const logSessionLabel = (s: SessionHistory) =>
+  t(s.creator ? 'wfCreator' : s.current ? 'wfChatNow' : 'wfChatElse')
+const callFrom = (c: TraceEntry) =>
+  c.parentWorker ? t('wfWorker') + ' ' + c.parentWorker : c.from || t('wfUnknown')
+const callTo = (c: TraceEntry) => (c.worker ? t('wfWorker') + ' ' + c.worker : c.to || t('wfUnknown'))
+const callNo = (i: number) => ui.t('wfCallNo', { number: i + 1 })
+const textCut = (value: string) => '<span class="cut" title="' + esc(value) + '">' + esc(value) + '</span>'
+const clockAt = (at: number) =>
+  '<time title="' + esc(stamp(at)) + '">' + (at ? ui.clock(at) : t('wfUnknown')) + '</time>'
+const isRelated = (c: SessionCall) => c.scope === 'item' || c.scope === 'turn' || c.scope === 'shared'
+function attribution(c: SessionCall) {
+  if (c.scope === 'chat' && !node(graph!.selected).uid) return ''
+  if (c.scope === 'item' || (c.scope === 'other' && c.item))
+    return pill(ui.t('wfItemCalls', { number: String(c.item!) }), c.scope === 'item' ? 'blue' : 'dim')
+  return pill(
+    t(
+      c.scope === 'shared'
+        ? 'wfMulti'
+        : c.scope === 'turn'
+          ? 'wfSameTurn'
+          : c.scope === 'other'
+            ? 'wfOtherItem'
+            : c.scope === 'chain'
+              ? 'wfChainCall'
+              : 'wfThisSession'
+    ),
+    c.scope === 'shared' ? 'amber' : c.scope === 'turn' ? 'blue' : 'dim'
+  )
+}
+function logTiming(i: number) {
+  const m = times[i]
+  return (
+    (m.parallel.length
+      ? pill(t('wfConcurrent'), 'green')
+      : m.nested.length
+        ? pill(t('wfNestedTime'), 'indigo')
+        : m.pending.length
+          ? pill(t('wfOverlapping'), 'indigo')
+          : '') + (m.ties.length ? pill(t('wfSameSecond'), 'amber') : '')
+  )
+}
+function logButtons(i: number) {
+  const c = graph!.log!.calls[i]
+  return (
+    (c.prompt ? btn('logLetter:' + i + ':prompt', t('wfCallPrompt'), 'class="log-prompt"') : '') +
+    (c.reply ? btn('logLetter:' + i + ':reply', t('wfCallReply')) : '')
+  )
+}
+function callSession(c: SessionCall) {
+  const log = graph!.log!
+  if (!c.sessions.length) return ''
+  const location = c.sourceTurn || c.targetTurn
+  const s = log.sessions[location?.[0] ?? c.sessions[0]]
+  return logSessionLabel(s) + (location ? ' · ' + sessionTurnName(location) : '')
+}
+function sessionTurnName([i, j]: [number, number]) {
+  const rounds = graph!.log!.sessions[i].rounds
+  return rounds[j].missing
+    ? t('wfNoRound')
+    : roundNumber(rounds.slice(0, j + 1).filter((r) => !r.missing).length)
+}
+function turnLinksFor(c: SessionCall) {
+  const actions = (
+    [
+      ['wfSourceTurn', c.sourceTurn],
+      ['wfTargetTurn', c.targetTurn]
+    ] as const
+  )
+    .map(([key, loc]) => {
+      if (!loc) return ''
+      const [i, j] = loc
+      const s = graph!.log!.sessions[i],
+        turn = s.rounds[j]
+      return btn(
+        'logEvent:round:' + i + ':' + j,
+        [t(key), logSessionLabel(s), sessionTurnName(loc), turn.items.map((n) => '#' + n).join(' ')]
+          .filter(Boolean)
+          .join(' · '),
+        'class="log-turn"'
+      )
+    })
+    .join('')
+  return actions ? '<div class="log-turns">' + actions + '</div>' : ''
+}
+// Only the receiver's processing interval belongs on this scale.
+// Request latency can also include a queue, transport and a later reply.
+function parallelChart(i: number, group: number[]) {
+  const { calls } = graph!.log!
+  const order = [i, ...group].sort((a, b) => calls[a].processing![0].start - calls[b].processing![0].start)
+  const start = calls[order[0]].processing![0].start
+  const end = Math.max(...order.flatMap((j) => calls[j].processing!.map((span) => span.end)))
+  const pos = (at: number) => (100 * (at - start)) / (end - start)
+  const focus = calls[i].processing!
+  return `<div class="parallel-chart" aria-label="${t('wfParallelWindows')}" title="${t('wfTimingHint')}">
+    <div class="parallel-caption"><small>${ui.clock(start)}</small><small>${ui.clock(end)}</small></div>
+    ${order
+      .map((j) => {
+        const target = calls[j].processing!
+        const overlap = target.reduce(
+          (total, span) =>
+            total +
+            focus.reduce(
+              (sum, a) => sum + Math.max(0, Math.min(a.end, span.end) - Math.max(a.start, span.start)),
+              0
+            ),
+          0
+        )
+        const duration = overlap < 1000 ? t('wfLessSecond') : ui.duration(overlap)
+        const title = callNo(j) + ' · ' + callTo(calls[j]) + ' · ' + target.map(windowText).join(' / ')
+        return `<button class="parallel-line" data-action="logEvent:call:${j}" aria-current="${j === i}" title="${esc(title)}">
+        ${textCut(callNo(j) + ' · ' + callTo(calls[j]))}
+        <span class="parallel-track">${target.map((span) => `<i style="left:${pos(span.start)}%;width:${pos(span.end) - pos(span.start)}%"></i>`).join('')}</span>
+        <small>${duration}</small></button>`
+      })
+      .join('')}</div>`
+}
+
+function logEventCall(c: SessionCall, i: number, reply = false) {
+  const key = (reply ? 'answer:' : 'call:') + i
+  const label = reply
+    ? ui.t(c.endSource === 'outcome' || c.endSource === 'closed' ? 'wfEventResult' : 'wfResponseTo', {
+        number: i + 1
+      })
+    : callNo(i)
+  const tone = reply ? 'amber' : tones[c.kind as Edge['kind']] || 'blue'
+  const kind = t(reply ? 'wfReply' : edgeLabels[c.kind as Edge['kind']] || 'wfMessage')
+  const from = reply ? callTo(c) : callFrom(c),
+    to = reply ? callFrom(c) : callTo(c)
+  const at = reply ? c.end! : c.at
+  const focus = 'logEvent:' + key
+  const related = isRelated(c)
+  const metadata = (c.traceIndex != null ? graph!.trace?.entries[c.traceIndex]?.subject : '') || ''
+  const context = callSession(c)
+  if (reply)
+    return `<button class="event-line event-answer" data-key="${key}" data-action="${focus}">
+    ${clockAt(at)}<span class="log-marker amber"></span><span class="cut">${label} · ${esc(from)} → ${esc(to)}</span>
+    <small>${c.reply ? t('wfLogDetails') + ' ›' : t('wfAnswerMissing')}</small></button>`
+  return `<div class="event-line event-call ${related ? 'relevant' : ''}" data-key="${key}" aria-current="${key === logFocus}">
+    ${clockAt(at)}<span class="log-marker ${tone}"></span>
+    <div class="log-card">
+      <button type="button" class="log-route" data-action="${focus}" aria-label="${esc([label, from, kind, to].join(' · '))}">
+        <span class="log-index">${label}</span>
+        <span class="log-path">${textCut(from)}<span class="log-wire ${tone}"><span>${kind}</span></span>${textCut(to)}</span>
+        ${context ? '<small class="log-session">' + esc(context) + '</small>' : ''}
+      </button>
+      ${metadata ? '<span class="log-subject cut">' + esc(metadata) + '</span>' : ''}
+      <div class="log-footer">
+        <button class="log-badges" data-action="logEvent:${key}" title="${t('wfLogDetails')}">
+          ${attribution(c)}${logTiming(i)}${c.parentCall != null ? '<small>↳ ' + callNo(c.parentCall) + '</small>' : ''}
+          ${at && c.end && c.end - at >= 1000 ? '<small>' + ui.t('wfElapsed', { time: ui.duration(c.end - at) }) + '</small>' : ''}
+        </button>
+        <span class="log-actions">${logButtons(i)}</span>
+      </div>
+    </div>
+  </div>`
+}
+function logRail() {
+  const g = graph!,
+    { sessions, origin } = g.log!,
+    item = node(g.selected)
+  const upstream = origin
+    ? `<section class="record-source upstream"><div class="row">${pill(t('wfRoleChat'), 'violet')}</div>
+    <strong>${esc(origin.owner)}</strong>${textCut(origin.title || short(origin.sid))}
+    ${btn('logJump:upstream', t('wfJump') + ' ↗')}</section>`
+    : ''
+  const sources = sessions
+    .map((s, i) => {
+      const count = s.rounds.filter((r) => !r.missing).length
+      const calls = g.log!.calls.filter((c) => c.sessions.includes(i)).length
+      return `<section class="record-source ${s.creator ? 'creator' : ''}">
+      <div class="row">${pill(logSessionLabel(s), s.creator ? 'blue' : 'indigo')}<small>${esc(short(s.sid))}</small></div>
+      <strong>${esc(s.owner)}</strong>
+      <span class="record-title" title="${esc(s.title)}">${esc(s.title || short(s.sid))}</span>
+      <div class="record-meta">${ui.t('wfAlongsideCount', { count })} · ${ui.t('wfRecordCalls', { count: calls })}</div>
+      <div class="row">${btn('logJump:' + i, t('wfJump') + ' ↗')}${btn('logLocate:chat:' + i, '↓', 'aria-label="' + t('wfLogJump') + '" title="' + t('wfLogJump') + '"')}</div>
+    </section>`
+    })
+    .join('')
+  return `<div class="log-rail">${upstream}${sources}
+    ${item.uid && !sessions.some((s) => s.creator) ? '<small>' + t('wfCreatorUnknown') + '</small>' : ''}
+    ${item.uid ? '<small>' + t('wfLogNote') + '</small>' : ''}
+    ${g.gaps.length ? '<small class="amber">' + t('wfLogGap') + '</small>' : ''}</div>`
+}
+type LogEvent = { at: number; key: string; render: () => string }
+function logEvents() {
+  const g = graph!,
+    { sessions, calls } = g.log!,
+    item = node(g.selected)
+  const events: LogEvent[] = []
+  const visible = (i: number) => !logFilter.chat || String(i) === logFilter.chat
+  const onlyCalls = !!(logFilter.from || logFilter.to || logFilter.show)
+  if (!onlyCalls)
+    for (const [i, s] of sessions.entries()) {
+      if (!visible(i)) continue
+      const chat = 'chat:' + i
+      events.push({
+        at: s.start || s.rounds[0]?.start || 0,
+        key: chat,
+        render: () =>
+          `<button class="event-line event-chat" data-key="${chat}" data-action="logJump:${i}">
+        ${clockAt(s.start)}<span class="log-marker indigo"></span>
+        ${textCut(logSessionLabel(s) + ' · ' + (s.title || s.owner))}<span>${t('wfJump')} ↗</span></button>`
+      })
+      if (s.creator && item.uid)
+        events.push({
+          at: item.start,
+          key: 'made',
+          render: () => `<button class="event-line event-made" data-key="made" data-action="logEvent:made">
+      ${clockAt(item.start)}<span class="log-marker blue"></span>${textCut(ui.t('wfCreatedItem', { number: String(item.number) }) + ' · ' + item.title)}
+      <span>${t('wfViewItem')} ›</span></button>`
+        })
+      let seq = 0
+      for (const [r, turn] of s.rounds.entries()) {
+        const key = 'round:' + i + ':' + r
+        const label = turn.missing ? t('wfOrphanNote') : roundNumber(++seq)
+        events.push({
+          at: turn.start,
+          key,
+          render: () => {
+            const actions = [
+              sessions.length > 1 ? logSessionLabel(s) : '',
+              label,
+              turn.received ? ui.t('wfRoundInbox', { count: turn.received }) : '',
+              turn.items.map((n) => '#' + n).join(' '),
+              turn.events.map((k) => t(turnEvents[k])).join(' · ')
+            ].filter(Boolean)
+            return `<button class="event-line event-round ${turn.items.includes(item.number) ? 'relevant' : ''}" data-key="${key}" aria-current="${key === logFocus}" data-action="logEvent:${key}">
+          ${clockAt(turn.start)}<span class="log-marker"></span>${textCut(actions.join(' · '))}
+          <small>${turn.end > turn.start && turn.start ? (turn.end - turn.start < 1000 ? t('wfLessSecond') : ui.duration(turn.end - turn.start)) : turn.state !== 'unknown' ? state({ status: turn.state }) : ''}</small></button>`
+          }
+        })
+      }
+    }
+  for (const [i, c] of calls.entries()) {
+    if (logFilter.chat && !c.sessions.includes(Number(logFilter.chat))) continue
+    if ((logFilter.from && logFilter.from !== callFrom(c)) || (logFilter.to && logFilter.to !== callTo(c)))
+      continue
+    if (
+      (logFilter.show === 'item' && !isRelated(c)) ||
+      (logFilter.show === 'parallel' && !times[i].parallel.length)
+    )
+      continue
+    events.push({ at: c.at, key: 'call:' + i, render: () => logEventCall(c, i) })
+    if (c.end && (c.reply || c.outcome === 'answered') && !onlyCalls)
+      events.push({ at: c.end, key: 'answer:' + i, render: () => logEventCall(c, i, true) })
+  }
+  return events.sort((a, b) => (a.at || Infinity) - (b.at || Infinity))
+}
+function logFind(key: string) {
+  return world.querySelector<HTMLElement>('[data-key="' + CSS.escape(key) + '"]')
+}
+function locateEvent(key: string) {
+  const list = $('logEvents')
+  if (!list) return
+  if (key === 'start' || key === 'end') {
+    list.scrollTop = key === 'start' ? 0 : list.scrollHeight
+    return
+  }
+  const row = logFind(key)
+  if (row) list.scrollTop = Math.max(0, row.offsetTop - Math.min(120, list.clientHeight * 0.27))
+}
+function drawLog() {
+  const log = graph!.log!,
+    item = node(graph!.selected)
+  const scroll = $('logEvents')?.scrollTop || 0
+  const rail = world.querySelector('.log-rail')?.scrollTop || 0
+  const rounds = log.sessions.reduce((n, s) => n + s.rounds.filter((r) => !r.missing).length, 0)
+  const choices: [string, Key][] = [
+    ['', 'wfRecordAll'],
+    ['calls', 'wfCallsOnly']
+  ]
+  if (item.uid) choices.push(['item', 'wfRelevant'])
+  choices.push(['parallel', 'wfConcurrentOnly'])
+  const events = logEvents()
+  const rows: string[] = []
+  let date = ''
+  for (const event of events) {
+    const day = event.at ? ui.date(event.at) : t('wfTimeMissing')
+    if (day !== date) {
+      date = day
+      rows.push('<div class="log-day">' + esc(day) + '</div>')
+    }
+    rows.push(event.render())
+  }
+  world.style.transform = 'none'
+  view.style.removeProperty('background-position')
+  view.style.removeProperty('--cell')
+  const back = returnItem ? btn('returnItem', '‹ ' + ui.t('wfBackToItem', { number: returnItem.number })) : ''
+  const related = log.calls.filter(isRelated).length
+  const hasMade = log.sessions.some((s) => s.creator)
+  world.innerHTML = `<div class="log-top">
+    <div class="log-counts">${back}<strong>${t('wfRecord')}</strong>
+      <span>${ui.t('wfAlongsideCount', { count: rounds })}</span><span title="${t('wfCallInfo')}">${ui.t('wfRecordCalls', { count: log.calls.length })}</span>
+      <small>${t('wfLogZone')}</small></div>
+    <div class="log-navigation">
+      <select id="logMode" aria-label="${t('wfRecordScope')}">${choices.map(([id, key]) => option(id, t(key) + (id === 'item' ? ' · ' + related : id === 'parallel' ? ' · ' + times.filter((m) => m.parallel.length).length : ''), logFilter.show === id)).join('')}</select>
+      ${btn('logLocate:start', t('wfAtStart'))}
+      ${hasMade ? btn('logLocate:made', t('wfLocateMade'), 'class="locate-made"') : ''}
+      ${btn('logLocate:end', t('wfAtEnd'))}
+    </div></div>
+    <div class="log-layout">${logRail()}<section id="logEvents" tabindex="0" aria-label="${t('wfRecord')}">
+    ${rows.join('') || '<div class="log-no-events">' + p(t('wfNoEvents')) + btn('clearFilters', t('wfClear')) + '</div>'}</section></div>`
+  world.querySelector('.log-rail')!.scrollTop = rail
+  $('logMode').onchange = (e) => {
+    logFilter.show = (e.target as HTMLSelectElement).value
+    redrawLog()
+    $('logMode').focus({ preventScroll: true })
+  }
+  if (logLocate) locateEvent(logLocate)
+  else $('logEvents').scrollTop = scroll
+  logLocate = ''
+}
+function redrawLog(reset = false) {
+  const key = logFocus || $('logEvents')?.querySelector<HTMLElement>('[aria-current=true]')?.dataset.key
+  if (reset) logFilter = { ...logDefault }
+  logLocate = key || 'start'
+  toolbar()
+  drawLog()
+}
+function logCallLink(j: number, extra = '') {
+  const other = graph!.log!.calls[j]
+  return `<button class="log-link" data-action="logEvent:call:${j}">
+    <span>${callNo(j)}</span>${textCut(callFrom(other) + ' → ' + callTo(other))}<small>${extra || stamp(other.at)}</small></button>`
+}
+function inspectLog(close: string) {
+  const [type, index, n] = logFocus.split(':')
+  const g = graph!,
+    log = g.log!,
+    item = node(g.selected),
+    i = Number(index)
+  if (type === 'round') {
+    const s = log.sessions[i],
+      r = s.rounds[Number(n)]
+    const matches = (location?: [number, number]) => location?.[0] === i && location[1] === Number(n)
+    const linked = log.calls.flatMap((c, j) =>
+      matches(c.sourceTurn) || matches(c.targetTurn) ? [logCallLink(j)] : []
+    )
+    $('tabs').innerHTML = '<strong>' + t('wfTurn') + '</strong>' + close
+    inspector.innerHTML =
+      '<div class="row">' +
+      pill(logSessionLabel(s), 'blue') +
+      state({ status: r.state }) +
+      '</div>' +
+      '<h2>' +
+      sessionTurnName([i, Number(n)]) +
+      ' · ' +
+      esc(s.title || s.owner) +
+      '</h2>' +
+      dl(
+        [
+          ['wfOwner', s.owner],
+          ['wfWhen', windowText(r)],
+          ['wfChatId', s.sid]
+        ],
+        true
+      ) +
+      '<div class="row">' +
+      btn('logJump:' + i, t('wfJump') + ' ↗') +
+      btn('logEvent:made', item.uid ? t('wfViewItem') : t('wfDetail')) +
+      '</div>' +
+      (r.received ? p(ui.t('wfRoundInbox', { count: r.received })) : '') +
+      (r.items.length ? p(r.items.map((id) => '#' + id).join(' · ')) : '') +
+      (r.events.length
+        ? section('wfTurnActions', p(r.events.map((e) => t(turnEvents[e])).join(' · ')))
+        : '') +
+      (r.shared ? p(t('wfSharedTurn')) : '') +
+      (r.missing ? p(t('wfOrphanNote')) : '') +
+      (linked.length ? section('wfRoundCalls', linked.join('')) : '')
+  } else {
+    const c = log.calls[i],
+      timing = times[i]
+    const trace = c.traceIndex != null ? g.trace?.entries[c.traceIndex] : undefined
+    const overlap = (j: number) => {
+      const other = log.calls[j]
+      const a = { start: c.at, end: c.end! }
+      const b = { start: other.at, end: other.end! }
+      const time = Math.min(a.end, b.end) - Math.max(a.start, b.start)
+      return logCallLink(j, time < 1000 ? t('wfLessSecond') : ui.duration(time))
+    }
+    const peers = timing.pending.filter((j) => !timing.parallel.includes(j) && !timing.nested.includes(j))
+    const kids = log.calls.flatMap((v, j) => (v.parentCall === i ? [logCallLink(j)] : []))
+    const endpoint = (side: 'source' | 'target') => {
+      const sid = side === 'source' ? c.sourceSid : c.targetSid
+      const bot = side === 'source' ? c.sourceBot : c.targetBot
+      if (!sid || !bot) return ''
+      return btn(
+        'logPeer:' + i + ':' + side,
+        (side === 'source' ? callFrom(c) : callTo(c)) + ' ↗',
+        'title="' + t('wfJump') + '"'
+      )
+    }
+    $('tabs').innerHTML = '<strong>' + t('wfLogDetails') + ' · ' + callNo(i) + '</strong>' + close
+    inspector.innerHTML = `<div class="row">${attribution(c)}${logTiming(i)}${state({ status: c.outcome || 'unknown' })}</div>
+      <h2>${esc(callFrom(c))} → ${esc(callTo(c))}</h2>
+      <div class="row log-details-actions">${logButtons(i)}${btn('logLocate:call:' + i, t('wfLocateCall'))}
+      ${c.end && (c.reply || c.outcome === 'answered') ? btn('logLocate:answer:' + i, t('wfLocateReply')) : ''}</div>
+      ${trace?.subject ? p(trace.subject) : ''}${turnLinksFor(c)}
+      ${dl([
+        ['wfType', t(edgeLabels[c.kind as Edge['kind']] || 'wfMessage')],
+        ['wfRequestAt', stamp(c.at)],
+        ['wfReceivedAt', c.processing ? c.processing.map(windowText).join(' · ') : t('wfUnknownTiming')],
+        [
+          c.endSource === 'outcome'
+            ? 'wfResultAt'
+            : c.endSource === 'reply'
+              ? 'wfReplyAt'
+              : c.endSource === 'delivery'
+                ? 'wfArrivalAt'
+                : 'wfClosedAt',
+          stamp(c.end || 0)
+        ]
+      ])}
+      <div class="row log-endpoints">${endpoint('source')}${endpoint('target')}
+        ${btn('logEvent:made', item.uid ? t('wfViewItem') + ' #' + item.number : t('wfDetail'))}</div>
+      ${c.scope === 'shared' ? p(t('wfSharedNote')) : c.scope === 'chat' && item.uid ? p(t('wfSessionCallHint')) : ''}
+      ${c.batched ? p(t('wfBatchTiming')) : ''}
+      ${c.parentCall != null ? section('wfFromCall', logCallLink(c.parentCall)) : ''}
+      ${kids.length ? section('wfNextCall', kids.join('')) : ''}
+      ${
+        timing.parallel.length
+          ? section('wfConcurrent', p(t('wfParallelInfo')) + parallelChart(i, timing.parallel))
+          : c.processing && !timing.nested.length
+            ? p(t('wfNoOverlap'))
+            : ''
+      }
+      ${timing.nested.length ? section('wfNestedTime', p(t('wfNestedHint')) + parallelChart(i, timing.nested)) : ''}
+      ${peers.length ? section('wfOverlapping', p(t('wfPendingInfo')) + peers.map(overlap).join('')) : ''}
+      ${timing.ties.length ? section('wfSameSecond', p(t('wfTieNote')) + timing.ties.map((j) => logCallLink(j)).join('')) : ''}
+      ${trace ? callSteps(trace) : ''}`
+  }
+  inspector.scrollTop = 0
+}
+
 function draw() {
   if (!graph) return
   positions.clear()
   cables = []
+  view.classList.toggle('log-open', logOpen())
+  world.classList.toggle('log-world', logOpen())
+  if (logOpen()) return drawLog()
   if (historyMode) return drawTurns(graph.turns!)
   const nodes = subset(graph),
     ids = new Set(nodes.map((n) => n.id))
@@ -1641,6 +2164,33 @@ function relatedItems() {
 function activityDetails() {
   const g = graph!,
     a = g.activity
+  if (logOpen()) {
+    const { sessions, calls } = g.log!
+    const creator = sessions.findIndex((s) => s.creator)
+    const session = creator >= 0 ? sessions[creator] : undefined
+    const missing = sessions.reduce((n, s) => n + s.rounds.filter((r) => r.missing).length, 0)
+    return (
+      '<div class="activity-details">' +
+      (session
+        ? section(
+            'wfCreator',
+            p(session.owner + ' · ' + (session.title || short(session.sid))) +
+              btn('logJump:' + creator, t('wfOpenCreator') + ' ↗')
+          )
+        : p(t('wfCreatorUnknown'))) +
+      section(
+        'wfRecord',
+        '<div class="row">' +
+          btn('logRelated', t('wfRelevant') + ' · ' + calls.filter(isRelated).length) +
+          btn('logAll', t('wfRecordAll')) +
+          '</div>'
+      ) +
+      p(t('wfLogNote')) +
+      (missing ? p(ui.t('wfPartialHistory', { count: missing })) : '') +
+      (g.gaps.length ? p(t('wfLogGap')) : '') +
+      '</div>'
+    )
+  }
   const noCalls = !g.edges.some((e) => e.kind !== 'shared' && e.kind !== 'created')
   const note = noCalls ? '<p class="dim">' + t('wfNoCollaboration') + '</p>' : ''
   const session = a?.previous
@@ -1721,7 +2271,11 @@ function details(n: NodeData) {
     '<div class="node-info">' +
     dl([['wfOwner', name], ...times]) +
     '<div class="row">' +
-    jumpBtn(n) +
+    (logOpen() &&
+    n.id === graph!.selected &&
+    graph!.log!.sessions.some((s) => s.current && s.sid === n.sid && !s.creator)
+      ? btn('jump:' + n.id, t('wfOpenCurrent') + ' ↗')
+      : jumpBtn(n)) +
     (!historyMode && n.id === graph!.selected && graph!.turns?.length
       ? btn('history', ui.t('wfItemLog', { count: graph!.turns.length }))
       : '') +
@@ -1795,6 +2349,7 @@ function inspect() {
   const n = node()
   const selected = edge()
   const close = btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
+  if (logOpen() && logFocus && tab === 'detail') return inspectLog(close)
   if (selectedTurn >= 0 && historyMode) return inspectTurn(graph.turns!, close)
   if (n.context) return inspectContext(n, close)
   if (selected && tab === 'detail') {
@@ -2050,24 +2605,55 @@ function readerSearch(result: Letter) {
     '</nav>'
   )
 }
-async function readTrace(index: number, side: 'prompt' | 'reply') {
-  const entries = graph?.trace?.entries
+// Stay in the user's current filter when stepping through calls. Load only
+// the chosen side, and only after a click on a specific numbered button.
+function adjacentLetters(index: number, side: 'prompt' | 'reply') {
+  const visible = Array.from(world.querySelectorAll<HTMLElement>('.event-call'), (el) =>
+    Number(el.dataset.key?.split(':')[1])
+  ).filter((i) => graph!.log!.calls[i]?.[side])
+  const at = visible.indexOf(index)
+  if (at < 0) return ''
+  const before = visible[at - 1],
+    after = visible[at + 1]
+  const choice = (i: number, prev: boolean) =>
+    btn(
+      'logLetter:' + i + ':' + side,
+      prev ? '‹ ' + callNo(i) : callNo(i) + ' ›',
+      'title="' + t(side === 'prompt' ? 'wfCallPrompt' : 'wfCallReply') + '"'
+    )
+  return (before != null ? choice(before, true) : '') + (after != null ? choice(after, false) : '')
+}
+async function readTrace(index: number, side: 'prompt' | 'reply', session = false) {
+  const entries = session ? graph?.log?.calls : graph?.trace?.entries
   const e = entries?.[index]
   const id = e?.[side]
   if (!e || !id || !entries) return
+  if (session && logOpen() && logFocus !== 'call:' + index) {
+    const key = 'call:' + index
+    const selected = logFind(key)
+    if (selected) {
+      if (!reader.hidden) locateEvent(key)
+      world.querySelector('[data-key][aria-current=true]')?.setAttribute('aria-current', 'false')
+      selected.setAttribute('aria-current', 'true')
+      logFocus = key
+      if (tab === 'detail' && inspectorOpen) inspect()
+    }
+  }
   const ticket = ++readerTicket
   active = undefined
   letter = undefined
   reader.hidden = false
   reader.innerHTML =
     '<nav>' + t('wfLoading') + btn('close', '×', 'class="push" aria-label="' + t('wfClose') + '"') + '</nav>'
-  const result = await orca.plugin.request('attendance.workflowMessage', { id }).catch(() => ({
-    state: 'unavailable' as const,
-    body: '',
-    attachments: [],
-    redacted: 0,
-    origin: undefined
-  }))
+  const result = await orca.plugin
+    .request('attendance.workflowMessage', { id, ...(session && { scope: 'session' as const }) })
+    .catch(() => ({
+      state: 'unavailable' as const,
+      body: '',
+      attachments: [],
+      redacted: 0,
+      origin: undefined
+    }))
   if (ticket !== readerTicket) return
   letter = result
   const prompt = side === 'prompt'
@@ -2086,21 +2672,26 @@ async function readTrace(index: number, side: 'prompt' | 'reply') {
   const from = e.parentWorker ? workerLabel(e.parentWorker) : e.from || workerLabel()
   const to = e.to || workerLabel(e.worker)
   const titleRoute = prompt ? from + ' → ' + to : to + ' → ' + from
+  const prefix = (session ? 'logLetter:' : 'letter:') + index
+  const adjacent = session ? adjacentLetters(index, side) : ''
   const nav =
     (e.prompt
       ? btn(
-          'letter:' + index + ':prompt',
+          prefix + ':prompt',
           t(e.kind === 'reply' ? 'wfReply' : 'wfCallPrompt'),
           `aria-pressed="${prompt}"`
         )
       : '') +
-    (e.reply ? btn('letter:' + index + ':reply', t('wfReply'), `aria-pressed="${!prompt}"`) : '') +
-    (prior >= 0 ? btn('compareTrace:' + prior + ':' + index, t('wfTraceCompare')) : '')
+    (e.reply ? btn(prefix + ':reply', t('wfReply'), `aria-pressed="${!prompt}"`) : '') +
+    (prior >= 0
+      ? btn((session ? 'compareLog:' : 'compareTrace:') + prior + ':' + index, t('wfTraceCompare'))
+      : '')
   reader.innerHTML =
     readerTools(result, title) +
-    ((e.prompt && e.reply) || prior >= 0 ? '<nav>' + nav + '</nav>' : '') +
+    ((e.prompt && e.reply) || prior >= 0 || adjacent ? '<nav>' + nav + adjacent + '</nav>' : '') +
     readerSearch(result) +
     '<article><h2>' +
+    (session ? callNo(index) + ' · ' : '') +
     esc(titleRoute) +
     '</h2>' +
     dl([
@@ -2217,9 +2808,12 @@ async function compare(before: Mail) {
   if (!before || !active) return
   return compareText(before.id, before.id + ' → ' + active.id)
 }
-async function compareText(id: string, caption: string) {
+async function compareText(id: string, caption: string, session = false) {
   const ticket = readerTicket
-  const prev = await orca.plugin.request('attendance.workflowMessage', { id })
+  const prev = await orca.plugin.request('attendance.workflowMessage', {
+    id,
+    ...(session && { scope: 'session' as const })
+  })
   if (ticket !== readerTicket) return
   const el = $('diff')
   el.innerHTML =
@@ -2278,11 +2872,68 @@ async function action(value: string) {
     return load(id)
   }
   if (name === 'choose') return id ? load(target.choices[Number(id)].id) : choose()
-  if (name === 'letter') return readTrace(Number(args[0]), args[1] === 'reply' ? 'reply' : 'prompt')
-  if (name === 'compareTrace') {
-    const [before, after] = args.map((n) => graph!.trace!.entries[Number(n)])
+  if (name === 'logJump' || name === 'logPeer') {
+    const log = graph!.log!
+    const c = log.calls[Number(args[0])]
+    const target =
+      name === 'logPeer'
+        ? args[1] === 'source'
+          ? { sid: c.sourceSid, bot: c.sourceBot }
+          : { sid: c.targetSid, bot: c.targetBot }
+        : id === 'upstream'
+          ? log.origin
+          : log.sessions[Number(id)]
+    if (target?.bot && target.sid) {
+      const response = await orca.plugin.request('attendance.jump', {
+        kind: 'chat',
+        botId: target.bot,
+        chatId: target.sid
+      })
+      if (!response.ok) notify()
+    }
+    return
+  }
+  if (name === 'logAll' || name === 'logRelated') {
+    logFilter = { ...logDefault, show: name === 'logRelated' ? 'item' : '' }
+    redrawLog()
+    if (innerWidth < 1100 && inspectorOpen) await action('inspector')
+    return
+  }
+  if (name === 'logLocate') {
+    const isEvent = !['start', 'end'].includes(id)
+    if (isEvent && (!logFind(id) || logCount())) redrawLog(true)
+    if (innerWidth < 1100 && inspectorOpen) await action('inspector')
+    locateEvent(id)
+    world.querySelector('.located')?.classList.remove('located')
+    if (isEvent) logFind(id)?.classList.add('located')
+    return
+  }
+  if (name === 'logEvent') {
+    const fromInspector = inspector.contains(document.activeElement)
+    logFocus = id === 'made' ? '' : id
+    tab = 'detail'
+    selectedEdge = ''
+    current = graph!.selected
+    if (!inspectorOpen) await action('inspector')
+    if (fromInspector && logFocus) {
+      if (!logFind(id)) redrawLog(true)
+      locateEvent(id)
+    }
+    world.querySelector('.located')?.classList.remove('located')
+    world.querySelector('[data-key][aria-current=true]')?.setAttribute('aria-current', 'false')
+    logFind(id)?.setAttribute('aria-current', 'true')
+    inspect()
+    return
+  }
+  if (name === 'letter' || name === 'logLetter')
+    return readTrace(Number(args[0]), args[1] === 'reply' ? 'reply' : 'prompt', name === 'logLetter')
+  if (name === 'compareTrace' || name === 'compareLog') {
+    const session = name === 'compareLog'
+    const [before, after] = args.map((n) =>
+      session ? graph!.log!.calls[Number(n)] : graph!.trace!.entries[Number(n)]
+    )
     if (before.prompt && before.route && before.route === after.route)
-      return compareText(before.prompt, stamp(before.at) + ' → ' + stamp(after.at))
+      return compareText(before.prompt, stamp(before.at) + ' → ' + stamp(after.at), session)
     return
   }
   if (name === 'history' || name === 'backToCanvas' || name === 'earlier' || name === 'later') {
@@ -2306,7 +2957,7 @@ async function action(value: string) {
   }
   if (name === 'filters') {
     showFilters(filtersPanel.hidden)
-    if (!filtersPanel.hidden) $('line').focus()
+    if (!filtersPanel.hidden) $(logOpen() ? 'logSession' : 'line').focus()
     return
   }
   if (name === 'inspector') {
@@ -2319,6 +2970,7 @@ async function action(value: string) {
     return
   }
   if (name === 'clearFilters') {
+    if (logOpen()) return redrawLog(true)
     filter = { ...emptyFilters }
     toolbar()
     draw()
@@ -2337,7 +2989,7 @@ async function action(value: string) {
       id: g.selected,
       number: node(g.selected).number,
       related: node().context === 'related',
-      peer: node().context === 'partner' ? node().bot : undefined
+      ref: node().contextCall != null ? g.activity?.calls[node().contextCall!]?.ref : undefined
     }
     if (name === 'sharedCall') {
       const call = g.activity!.calls[Number(id)]

@@ -7,6 +7,7 @@ import {
   type Candidate,
   type Graph,
   type Letter,
+  type SessionCall,
   type TraceEntry,
   type TraceStep
 } from './workflow-model.ts'
@@ -44,6 +45,7 @@ type Request = {
   req: string
   at: number
   endedAt: number
+  recordedAt?: number
   outcome: string
   depth?: number
 }
@@ -126,7 +128,7 @@ async function readDeliveries(query: Env['query'], agent: string, sids: string[]
   const args = subjects ? [JSON.stringify([...subjects]), JSON.stringify(sids)] : [JSON.stringify(sids)]
   return sids.length ? query<Delivery>(agent, deliverySql(false, !!subjects), args) : []
 }
-async function delivered(env: Env, d: Delivery): Promise<Letter> {
+async function delivered(env: Pick<Env, 'query' | 'agent'>, d: Delivery): Promise<Letter> {
   const rows = await env.query<Delivery & { content: string }>(env.agent, deliverySql(true), [
     JSON.stringify([d.sid]),
     d.epoch,
@@ -484,6 +486,8 @@ export async function attachExecution(g: Graph, env: Env) {
   const local = new Map(env.bots.filter((b) => b.host === 'local').map((b) => [b.id, b]))
   const sources = new Map<string, Reader>()
   const entries: TraceEntry[] = []
+  const indexed = new Map<string, TraceEntry>()
+  traceByRequest.set(g, indexed)
   let gaps = false
   const missing = () => {
     gaps = true
@@ -568,7 +572,7 @@ export async function attachExecution(g: Graph, env: Env) {
       returnEdge,
       route: routes.get(route),
       at: r.at || incoming?.at || 0,
-      end: result?.at || returned?.at || r.endedAt || undefined,
+      end: returned?.at || r.recordedAt || result?.at || r.endedAt || undefined,
       subject,
       group: groups.get(group),
       depth: r.depth,
@@ -580,6 +584,7 @@ export async function attachExecution(g: Graph, env: Env) {
       prompt: incoming || saved || r.req ? reader(() => readMessage(saved?.id, incoming, r.req)) : undefined,
       reply: result || returned ? reader(() => readMessage(returned?.id, result)) : undefined
     })
+    indexed.set(r.id, entries.at(-1)!)
   }
   const connected = new Set(g.edges.flatMap((edge) => [edge.from, edge.to]))
   g.nodes = g.nodes.filter((n) => n.id === g.selected || n.role !== 'peer' || connected.has(n.id))
@@ -628,6 +633,7 @@ export async function attachExecution(g: Graph, env: Env) {
       steps
     })
     for (const e of [edge, reply]) if (e) consumed.add(e.id)
+    indexed.set(w.id, entries.at(-1)!)
   }
   for (const e of originalEdges) {
     if (consumed.has(e.id) || consumed.has(e.mail || '') || (!e.mail && workerNumber.has(e.id))) continue
@@ -657,6 +663,7 @@ export async function attachExecution(g: Graph, env: Env) {
           : undefined,
       reply: reply ? reader(() => readMessage(reply.id)) : undefined
     })
+    indexed.set(e.id, entries.at(-1)!)
   }
   for (const [i, t] of bindings.entries()) {
     if (t.shared || consumedTurns.has(key(t))) continue
@@ -685,4 +692,416 @@ export async function attachExecution(g: Graph, env: Env) {
   g.trace = { entries, gaps: gaps || !!g.gaps.length, reported }
   readers.set(g, sources)
   return g
+}
+
+// Item traces and session context have separate, short-lived read handles.
+// The browser never specifies a database message ID or a session to search.
+const traceByRequest = new WeakMap<Graph, Map<string, TraceEntry>>()
+const sessionSources = new WeakMap<Graph, Map<string, Reader>>()
+export const sessionReaders = (g: Graph) => sessionSources.get(g)
+type SessionEnv = Pick<Env, 'query' | 'agent' | 'orch' | 'message' | 'requests'> & {
+  local: Map<string, Bot>
+  timelines: { input: string; key: string; received: string[]; items: string[] }[][]
+  items: Candidate[]
+  base: Candidate
+  dispatches: {
+    id: string
+    task_id: string
+    status: string
+    start: number
+    end: number
+    creator_dispatch_id: string
+    creator_orca_session_id: string
+    assignee_orca_session_id: string
+    for_message_id: string
+    retry_of_dispatch_id: string
+    follow_up_of_dispatch_id: string
+    origin_ref: string
+  }[]
+  hasMail: boolean
+  localMail: (id: string) => string
+}
+
+type Arrival = SessionTurn & { mid: string; sender: string; count: number; at: number; end: number }
+type SessionReply = { id: string; request: string; at: number }
+type RecordSource = { call: SessionCall; parent?: string }
+
+// Read only addressing metadata to establish processing windows. A batch
+// cannot attribute its turn's time to one request. No input/output is read.
+async function arrivals(env: SessionEnv, requests: Request[], spaces: Map<string, string>) {
+  const targetWorkspaces = new Set(requests.map((r) => env.local.get(r.receiver)?.workspace))
+  const sids = [...spaces].filter(([, workspace]) => targetWorkspaces.has(workspace)).map(([sid]) => sid)
+  if (!sids.length || !requests.length) return []
+  return env.query<Arrival>(
+    env.agent,
+    `SELECT t.session_id sid, t.epoch, t.item_id tid,
+    m.value->>'$.messageId' mid, m.value->>'$.from' sender,
+    json_array_length(u.payload_json,'$.body.from.orchestration.messages') count,
+    t.payload_json->>'$.body.startedAt' at, t.payload_json->>'$.body.completedAt' end
+    FROM journal_items t JOIN journal_items u
+      ON u.session_id=t.session_id AND u.epoch=t.epoch AND u.item_id=t.payload_json->>'$.body.userItemId'
+    JOIN json_each(u.payload_json,'$.body.from.orchestration.messages') m
+    WHERE t.session_id IN (SELECT value FROM json_each(?)) AND t.kind='turn' AND t.hidden=0
+      AND u.kind='message' AND u.hidden=0 AND coalesce(m.value->>'$.ownerSourced',0)=0
+      AND m.value->>'$.messageId' IN (SELECT value FROM json_each(?))`,
+    [JSON.stringify(sids), JSON.stringify(requests.map((r) => r.id))]
+  )
+}
+
+// Only a deliberate click can ask for a Bot-to-Bot letter. Re-use the
+// existing verified envelope reader if the mailbox has since been pruned.
+async function sessionLetter(
+  env: SessionEnv,
+  r: Request,
+  source: string,
+  destination: string,
+  reply: boolean,
+  saved?: string
+): Promise<Letter> {
+  let partial: Letter | undefined
+  if (saved && mid(saved)) {
+    const result = await env.message(saved).catch(() => letter())
+    if (result.state === 'complete') return { ...result, origin: 'mail' }
+    if (result.body) partial = { ...result, origin: 'mail' }
+  }
+  const sid = reply ? source : destination
+  const remote = reply ? destination : source
+  if (sid && remote) {
+    const candidates = await readDeliveries(env.query, env.agent, [sid]).catch(() => [])
+    const d = only(
+      candidates.filter(
+        (d) => sessionId(d.sender) === remote && (reply ? d.req === r.id : d.isRequest && d.mid === r.id)
+      )
+    )
+    if (d) {
+      const copy = await delivered(env, d).catch(() => letter())
+      if (copy.body) return copy
+    }
+  }
+  if (partial) return partial
+  if (!reply && r.req) {
+    // The catalog only retains a short preview. Read the entire saved
+    // request on demand, without relabelling a summary as the original.
+    const [row] = await env
+      .query<{ summary: string }>(
+        env.orch,
+        `SELECT b.record->>'$.request' summary FROM bot_requests b
+       WHERE b.message_id=? AND b.from_bot_id=? AND b.to_bot_id=? AND ${env.localMail('b.message_id')}`,
+        [r.id, r.sender, r.receiver]
+      )
+      .catch(() => [])
+    return { ...letter({ body: row?.summary || r.req, payload: '{"summaryOnly":true}' }), origin: 'request' }
+  }
+  return letter()
+}
+
+export async function attachSessionCalls(g: Graph, env: SessionEnv) {
+  const { sessions } = g.log!
+  const { query, local, base } = env
+  const sources = new Map<string, Reader>()
+  sessionSources.set(g, sources)
+  const read = (fn: Reader) => {
+    const handle = 'call_' + randomUUID()
+    sources.set(handle, fn)
+    return handle
+  }
+  const incomplete = () => {
+    if (!g.gaps.includes('session')) g.gaps.push('session')
+    return []
+  }
+  const requests = env.requests.filter((r) => mid(r.id) && local.has(r.sender) && local.has(r.receiver))
+  const spaces = new Map(
+    (
+      await query<{ sid: string; workspace: string }>(
+        env.agent,
+        `SELECT session_id sid,record_json->>'$.location.workspaceId' workspace FROM agent_session_records
+     WHERE record_json->>'$.location.workspaceId' IN (SELECT value FROM json_each(?))
+       AND coalesce(record_json->>'$.location.executionHostId',record_json->>'$.hostId','local')='local'`,
+        [JSON.stringify(distinct([...local.values()].map((b) => b.workspace)))]
+      ).catch(incomplete)
+    ).map((s) => [s.sid, s.workspace])
+  )
+  const owns = (bot: string, sid: string) =>
+    !!sid && spaces.get(sid) === local.get(bot)?.workspace && spaces.has(sid)
+  const [deliveredTo, replies] = await Promise.all([
+    arrivals(env, requests, spaces).catch(incomplete),
+    env.hasMail && requests.length
+      ? query<SessionReply>(
+          env.orch,
+          `SELECT m.id, m.reply_to request, unixepoch(m.created_at)*1000 at FROM messages m
+       JOIN bot_requests b ON b.message_id=m.reply_to
+       WHERE m.type='status' AND ${env.localMail('m.id')} AND ${env.localMail('b.message_id')}
+       ORDER BY m.created_at,m.sequence`
+        ).catch(incomplete)
+      : []
+  ])
+  const received = new Map<string, Arrival[]>()
+  for (const d of deliveredTo) {
+    if (!received.has(d.mid)) received.set(d.mid, [])
+    received.get(d.mid)!.push(d)
+  }
+  const replyByRequest = new Map<string, SessionReply | undefined>()
+  for (const m of replies) replyByRequest.set(m.request, replyByRequest.has(m.request) ? undefined : m)
+  const records = new Map<string, RecordSource>()
+  const trace = traceByRequest.get(g)
+  const traceIndex = (id: string) => {
+    const entry = trace?.get(id)
+    return entry ? g.trace!.entries.indexOf(entry) : undefined
+  }
+  const items = new Map(env.items.filter((n) => n.role === 'item').map((n) => [n.id, n.number]))
+  const sessionIndex = new Map(sessions.map((s, i) => [s.sid, i]))
+  type Location = [number, number]
+  const incoming = new Map<string, Location | undefined>()
+  const outgoing = new Map<string, Location | undefined>()
+  const bind = (map: Map<string, Location | undefined>, key: string, location: Location) =>
+    map.set(key, map.has(key) ? undefined : location)
+  for (const [i, turns] of env.timelines.entries()) {
+    for (const [j, t] of turns.entries()) {
+      for (const input of distinct([t.input, t.key])) bind(outgoing, sessions[i].sid + ':' + input, [i, j])
+      for (const mail of t.received) bind(incoming, mail, [i, j])
+    }
+  }
+  const scope = (uid?: string, ids?: string[]): Pick<SessionCall, 'scope' | 'item'> => {
+    if (uid) return { scope: uid === base.uid ? 'item' : 'other', item: items.get(uid) }
+    if (base.uid && ids?.includes(base.uid))
+      return { scope: ids.length === 1 ? 'turn' : 'shared', item: base.number }
+    if (ids?.length === 1) return { scope: 'other', item: items.get(ids[0]) }
+    return { scope: 'chat' }
+  }
+  const routes = new Map<string, number>()
+  const known = new Map(requests.map((r) => [r.id, r]))
+  const resolved = requests.map((r) => {
+    const start = !r.parentRequest && (r.depth ?? 1) <= 1 ? sessionId(r.root || '').split(':')[0] : ''
+    const arrival = only(
+      (received.get(r.id) || []).filter(
+        (d) =>
+          owns(r.receiver, d.sid) &&
+          (!r.dstSid || d.sid === r.dstSid) &&
+          (!d.sender || owns(r.sender, sessionId(d.sender))) &&
+          (!d.sender || !(r.srcSid || start) || sessionId(d.sender) === (r.srcSid || start))
+      )
+    )
+    const a = r.srcSid || sessionId(arrival?.sender || '') || start
+    const b = r.dstSid || arrival?.sid || ''
+    const source = owns(r.sender, a) ? a : ''
+    const destination = owns(r.receiver, b) ? b : ''
+    const ids = distinct([source, destination]).flatMap((s) => sessionIndex.get(s) ?? [])
+    const parent = known.get(r.parentRequest || '')
+    const parentId =
+      parent &&
+      parent.root &&
+      parent.root === r.root &&
+      parent.receiver === r.sender &&
+      parent.id !== r.id &&
+      (!parent.dstSid || !source || parent.dstSid === source) &&
+      (parent.depth == null || r.depth == null || parent.depth < r.depth)
+        ? parent.id
+        : undefined
+    return { r, arrival, source, destination, ids, parentId, start }
+  })
+  // Traverse confirmed parent references, never neighbouring timestamps.
+  const included = new Set(
+    resolved.filter(({ ids, r }) => ids.length || trace?.has(r.id)).map(({ r }) => r.id)
+  )
+  const children = new Map<string, string[]>()
+  const parents = new Map<string, string>()
+  for (const { r, parentId } of resolved)
+    if (parentId) {
+      parents.set(r.id, parentId)
+      if (!children.has(parentId)) children.set(parentId, [])
+      children.get(parentId)!.push(r.id)
+    }
+  for (const id of included) for (const child of children.get(id) || []) included.add(child)
+  for (const id of included) if (parents.has(id)) included.add(parents.get(id)!)
+  for (const { r, arrival, source, destination, ids, parentId, start } of resolved) {
+    if (!included.has(r.id)) continue
+    const sourceTurn = start && source === start ? outgoing.get(sessionId(r.root)) : undefined
+    const got = incoming.get(r.id)
+    const targetTurn = got && sessions[got[0]].sid === destination ? got : undefined
+    const loc = sourceTurn || targetTurn
+    const related = loc ? env.timelines[loc[0]][loc[1]].items : undefined
+    const index = traceIndex(r.id)
+    const entry = index != null ? g.trace!.entries[index] : undefined
+    const reply = replyByRequest.get(r.id)
+    const route = JSON.stringify([r.sender, source, r.receiver, destination])
+    if (!routes.has(route)) routes.set(route, routes.size + 1)
+    const timing =
+      arrival && arrival.count === 1 && arrival.at > 0 && arrival.end > arrival.at
+        ? { start: arrival.at, end: arrival.end }
+        : undefined
+    const end = reply?.at || r.recordedAt || entry?.end || r.endedAt || 0
+    const association = scope(r.item, related)
+    if (association.scope === 'chat' && !ids.length) association.scope = 'chain'
+    const saved = r.outcome === 'answered' || !!reply || !!entry?.reply
+    records.set(r.id, {
+      parent: parentId,
+      call: {
+        kind: r.purpose,
+        from: local.get(r.sender)!.name,
+        to: local.get(r.receiver)!.name,
+        sourceSid: source,
+        targetSid: destination,
+        sourceBot: 'local/' + r.sender,
+        targetBot: 'local/' + r.receiver,
+        sourceTurn,
+        targetTurn,
+        at: r.at || arrival?.at || 0,
+        end: end && end >= r.at ? end : undefined,
+        endSource: reply?.at
+          ? 'reply'
+          : r.recordedAt
+            ? 'outcome'
+            : entry?.end
+              ? 'delivery'
+              : r.endedAt
+                ? 'closed'
+                : undefined,
+        processing: timing ? [timing] : undefined,
+        batched: !!arrival && arrival.count > 1,
+        scope: association.scope,
+        item: association.item,
+        sessions: ids,
+        traceIndex: index,
+        route: routes.get(route),
+        steps: [],
+        outcome: saved ? 'answered' : r.outcome,
+        prompt: read(() => sessionLetter(env, r, source, destination, false, r.id)),
+        reply: saved ? read(() => sessionLetter(env, r, source, destination, true, reply?.id)) : undefined
+      }
+    })
+  }
+  const workers = env.dispatches.filter(
+    (w) => sessionIndex.has(w.creator_orca_session_id) || records.has(w.for_message_id) || trace?.has(w.id)
+  )
+  const workerIds = new Set(workers.map((w) => w.id))
+  for (const w of workers)
+    for (const child of env.dispatches) {
+      if (child.creator_dispatch_id !== w.id || workerIds.has(child.id)) continue
+      workers.push(child)
+      workerIds.add(child.id)
+    }
+  workers.sort((a, b) => a.start - b.start)
+  // A reopened worker can have several separate receiving turns. Only
+  // attribute turns that start inside one unambiguous local dispatch.
+  const workerSessions = distinct(workers.map((w) => w.assignee_orca_session_id))
+  const turns = workerSessions.length
+    ? await query<{ sid: string; start: number; end: number }>(
+        env.agent,
+        `SELECT t.session_id sid,t.payload_json->>'$.body.startedAt' start,
+    t.payload_json->>'$.body.completedAt' end FROM journal_items t
+    JOIN agent_session_records a ON t.session_id=a.session_id
+    WHERE t.session_id IN (SELECT value FROM json_each(?)) AND t.kind='turn' AND t.hidden=0
+      AND coalesce(a.record_json->>'$.location.executionHostId',a.record_json->>'$.hostId','local')='local'
+    ORDER BY start`,
+        [JSON.stringify(workerSessions)]
+      ).catch(incomplete)
+    : []
+  const work = new Map<string, { start: number; end: number }[]>()
+  for (const { sid, start, end } of turns) {
+    if (!(start > 0 && end > start)) continue
+    const assignment = only(
+      env.dispatches.filter(
+        (d) =>
+          d.assignee_orca_session_id === sid &&
+          d.start > 0 &&
+          d.start <= start &&
+          (!d.end || start < d.end + 1000)
+      )
+    )
+    if (!assignment) continue
+    const spans = work.get(assignment.id) || []
+    if (!spans.some((s) => s.start === start && s.end === end)) spans.push({ start, end })
+    work.set(assignment.id, spans)
+  }
+  const task = (field: 'spec' | 'result', id: string) =>
+    read(async () => {
+      const [row] = await query<{ value: string }>(env.orch, `SELECT ${field} value FROM tasks WHERE id=?`, [
+        id
+      ])
+      return { ...letter({ body: row?.value, delivered: 'yes' }), origin: 'task' }
+    })
+  for (const [i, w] of workers.entries()) {
+    const session = sessionIndex.get(w.creator_orca_session_id)
+    const index = traceIndex(w.id)
+    const entry = index != null ? g.trace!.entries[index] : undefined
+    const parentWorker = workers.findIndex((x) => x.id === w.creator_dispatch_id)
+    const uid = w.origin_ref?.startsWith('bot-item:') ? w.origin_ref.slice(9) : ''
+    records.set(w.id, {
+      parent:
+        w.creator_dispatch_id || w.for_message_id || w.retry_of_dispatch_id || w.follow_up_of_dispatch_id,
+      call: {
+        ...scope(uid),
+        kind: w.retry_of_dispatch_id ? 'rework' : 'dispatch',
+        at: w.start,
+        end: w.end || undefined,
+        endSource: w.end ? 'closed' : undefined,
+        worker: i + 1,
+        parentWorker: parentWorker >= 0 ? parentWorker + 1 : undefined,
+        from:
+          (session != null && sessions[session].owner) ||
+          entry?.from ||
+          records.get(w.for_message_id)?.call.to ||
+          '',
+        to: '',
+        sourceSid: w.creator_orca_session_id,
+        targetSid: w.assignee_orca_session_id,
+        sessions: session == null ? [] : [session],
+        traceIndex: index,
+        outcome: w.status,
+        steps: [],
+        processing: work.get(w.id),
+        prompt: w.task_id ? task('spec', w.task_id) : undefined,
+        reply: w.task_id && w.end ? task('result', w.task_id) : undefined
+      }
+    })
+  }
+  // Preserve standalone mail that has no bot_requests or dispatch row.
+  for (const [id, e] of trace || []) {
+    if (records.has(id) || e.kind === 'reply') continue
+    const link = g.edges.find((edge) => edge.id === e.edge)
+    const mail = link?.mail && g.messages.find((m) => m.id === link.mail)
+    if (mail && mail.dispatch && workerIds.has(mail.dispatch)) continue
+    records.set(id, {
+      call: {
+        kind: e.kind,
+        from: e.from,
+        to: e.to,
+        at: e.at,
+        end: e.end,
+        endSource: e.end ? 'reply' : undefined,
+        traceIndex: traceIndex(id),
+        sessions: [],
+        scope: e.association === 'shared' ? 'shared' : 'chain',
+        steps: []
+      }
+    })
+  }
+  const ordered = [...records.values()].sort((a, b) => (a.call.at || Infinity) - (b.call.at || Infinity))
+  const numbering = new Map(ordered.map((v, i) => [v, i]))
+  for (const row of ordered) {
+    const parent = row.parent && records.get(row.parent)
+    if (parent && parent !== row) row.call.parentCall = numbering.get(parent)
+    const c = row.call
+    const entry = c.traceIndex != null ? g.trace!.entries[c.traceIndex] : undefined
+    for (const field of ['prompt', 'reply'] as const) {
+      const id = entry?.[field]
+      const primary = id && traceReaders(g)?.get(id)
+      if (!primary) continue
+      const key = c[field]
+      const fallback = key && sources.get(key)
+      if (key) sources.delete(key)
+      c[field] = read(async () => {
+        const first = await primary()
+        if (first.state === 'complete' || !fallback) return first
+        const extra = await fallback()
+        if (extra.state === 'complete' || !first.body) return extra
+        // The item reader can return the 400-character catalog preview.
+        // Prefer the full retained summary when both sources are summaries.
+        return first.state === 'summary' && extra.state === 'summary' && extra.body.length > first.body.length
+          ? extra
+          : first
+      })
+    }
+    g.log!.calls.push(row.call)
+  }
 }

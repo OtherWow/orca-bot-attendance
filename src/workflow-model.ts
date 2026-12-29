@@ -150,6 +150,7 @@ export type Evidence = {
 }
 export type NodeData = Candidate & {
   context?: 'creator' | 'partner' | 'related'
+  contextCall?: number
   request: string
   input: string
   output: string
@@ -244,6 +245,103 @@ export type ExecutionTrace = {
   gaps: boolean
   reported: number
 }
+// Session history is independent of item membership. Keep each request and
+// its receiving turn intact, including repeated calls to the same Bot.
+export type SessionRound = ItemTurn & {
+  items: number[]
+  received: number
+  missing?: boolean
+}
+export type SessionHistory = {
+  sid: string
+  bot: string
+  owner: string
+  title: string
+  start: number
+  creator: boolean
+  current: boolean
+  rounds: SessionRound[]
+}
+export type SessionCall = TraceEntry & {
+  scope: 'item' | 'turn' | 'shared' | 'chat' | 'other' | 'chain'
+  item?: number
+  sessions: number[]
+  parentCall?: number
+  processing?: { start: number; end: number }[]
+  endSource?: 'reply' | 'delivery' | 'outcome' | 'closed'
+  batched?: boolean
+  sourceSid?: string
+  targetSid?: string
+  sourceBot?: string
+  targetBot?: string
+  sourceTurn?: [number, number]
+  targetTurn?: [number, number]
+  // A direct trace has its own scoped prompt and step list.
+  traceIndex?: number
+}
+export type SessionLog = {
+  sessions: SessionHistory[]
+  calls: SessionCall[]
+  origin?: { sid: string; bot: string; owner: string; title: string }
+}
+// Endpoints are half-open. A tie or one missing endpoint is not evidence
+// that two Bots ran concurrently. Compare pairs, never transitive groups.
+export function callTiming(calls: SessionCall[]) {
+  const times = calls.map(() => ({
+    parallel: [] as number[],
+    nested: [] as number[],
+    pending: [] as number[],
+    ties: [] as number[]
+  }))
+  const ancestors = calls.map((call) => {
+    const seen = new Set<number>()
+    for (let id = call.parentCall; id != null && !seen.has(id); id = calls[id]?.parentCall) seen.add(id)
+    return seen
+  })
+  const scan = (kind: 'parallel' | 'pending', windows: { i: number; start: number; end: number }[]) => {
+    const active = new Map<number, number>()
+    const order = windows.sort((a, b) => a.start - b.start)
+    for (const { i, start, end } of order) {
+      if (!(start > 0 && end > start)) continue
+      for (const [j, until] of active) {
+        if (until <= start) active.delete(j)
+        else if (i !== j) {
+          const a = calls[i],
+            b = calls[j]
+          const nested =
+            kind === 'parallel' &&
+            (ancestors[i].has(j) || ancestors[j].has(i) || (!!a.targetSid && a.targetSid === b.targetSid))
+          const bucket = nested ? 'nested' : kind
+          if (times[i][bucket].includes(j)) continue
+          times[i][bucket].push(j)
+          times[j][bucket].push(i)
+        }
+      }
+      active.set(i, Math.max(active.get(i) || 0, end))
+    }
+  }
+  const simultaneous = new Map<number, number[]>()
+  for (const [i, call] of calls.entries()) {
+    if (!call.at) continue
+    const at = call.at
+    const earlier = simultaneous.get(at) || []
+    for (const j of earlier) {
+      times[j].ties.push(i)
+      times[i].ties.push(j)
+    }
+    earlier.push(i)
+    simultaneous.set(at, earlier)
+  }
+  scan(
+    'parallel',
+    calls.flatMap((c, i) => (c.processing || []).map((span) => ({ i, ...span })))
+  )
+  scan(
+    'pending',
+    calls.map((c, i) => ({ i, start: c.at, end: c.end || 0 }))
+  )
+  return times
+}
 export type Graph = {
   selected: string
   // A chat can precede the first item. Keep the item-based draft scope (line) separate.
@@ -252,6 +350,7 @@ export type Graph = {
   turns?: ItemTurn[]
   activity?: ItemActivity
   trace?: ExecutionTrace
+  log?: SessionLog
   edges: Edge[]
   messages: Mail[]
   line: string

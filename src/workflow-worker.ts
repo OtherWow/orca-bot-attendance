@@ -19,7 +19,7 @@ import {
   type Letter,
   type Version
 } from './workflow-model.ts'
-import { traceReaders } from './workflow-trace.ts'
+import { sessionReaders, traceReaders } from './workflow-trace.ts'
 
 type DraftRequest = { scope: 'task' | 'line'; id: string; checks?: Check[]; base?: number }
 type Appearance = { theme?: 'light' | 'dark'; locale?: string }
@@ -42,7 +42,7 @@ declare module 'orca' {
     'attendance.workflowTarget': { output: Selection }
     'attendance.workflowCatalog': { output: WorkflowCatalog }
     'attendance.workflowGraph': { input: { id: string }; output: string }
-    'attendance.workflowMessage': { input: { id: string }; output: Letter }
+    'attendance.workflowMessage': { input: { id: string; scope?: 'session' }; output: Letter }
     'attendance.workflowDraft': { input: DraftRequest; output: Version[] }
   }
   interface PluginPanelEvents {
@@ -66,6 +66,7 @@ export function workflowHandlers(
     scopes = new Set<string>()
   let graphSeq = 0
   let prompts: ReturnType<typeof traceReaders>
+  let sessionPrompts: ReturnType<typeof sessionReaders>
   let catalogIds = new Set<string>()
   let links = new Set<string>()
   let lastGraph = ''
@@ -103,6 +104,7 @@ export function workflowHandlers(
     graphSeq++
     allowed.clear()
     prompts = undefined
+    sessionPrompts = undefined
     scopes.clear()
     links.clear()
     lastGraph = ''
@@ -164,9 +166,11 @@ export function workflowHandlers(
     const ticket = ++graphSeq
     allowed.clear()
     prompts = undefined
+    sessionPrompts = undefined
     const graph = await data.graph(id)
     if (ticket === graphSeq) {
       prompts = traceReaders(graph)
+      sessionPrompts = sessionReaders(graph)
       allowed = new Set(graph.messages.map((m) => m.id))
       scopes = new Set(graph.nodes.filter((n) => n.uid).map((n) => n.id))
       // Related workflows may be outside the catalog page. A link only lets
@@ -185,12 +189,12 @@ export function workflowHandlers(
       'base64'
     )
   }
-  const message = async ({ id }: { id: string }) => {
+  const message = async ({ id, scope }: { id: string; scope?: 'session' }) => {
     const ticket = graphSeq
-    const read = prompts?.get(id)
+    const read = scope === 'session' ? sessionPrompts?.get(id) : prompts?.get(id)
     const result = read
       ? await read().catch(() => letter())
-      : allowed.has(id)
+      : !scope && allowed.has(id)
         ? await data.message(id)
         : letter()
     return ticket === graphSeq ? result : letter()
@@ -242,6 +246,7 @@ export function workflowHandlers(
     graphSeq++
     allowed.clear()
     prompts = undefined
+    sessionPrompts = undefined
     links.clear()
     server.dispose()
     handlers.forEach((h) => h.dispose())
