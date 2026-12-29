@@ -1,6 +1,6 @@
 import { checkProbe } from './probe.mjs'
 import { checkRolling } from './three-hours.mjs'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { join } from 'node:path'
 import { orcaDataDir, resolvePluginKey } from '../src/entry.ts'
 import { inflateRawSync, deflateRawSync } from 'node:zlib'
@@ -8,27 +8,33 @@ import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { stripTypeScriptTypes } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { syncLocal, syncPeers } from '../src/native.ts'
-import { collect, localReader } from '../src/source.ts'
+import { avatarChunk, collect, localReader } from '../src/source.ts'
 import { empty } from '../src/model.ts'
 import assert from 'node:assert/strict'
 
 const book = empty()
+let roster = []
 if (process.argv.includes('--stored')) {
   const key = await resolvePluginKey()
   const file = join(orcaDataDir(), 'plugins-data', key, 'storage.json')
   const store = JSON.parse(await readFile(file, 'utf8'))
   Object.assign(book, JSON.parse(inflateRawSync(Buffer.from(store['attendance.v1'], 'base64'))))
-  if (process.argv.includes('--preview')) syncLocal(book, await localReader()(), Date.now())
+  if (process.argv.includes('--preview')) {
+    const data = await localReader()()
+    roster = data.roster ?? []
+    syncLocal(book, data, Date.now())
+  }
 } else {
   const data = await collect(),
     now = Date.now()
+  roster = data.roster ?? []
   syncLocal(book, data, now)
   syncPeers(book, data.page, now)
 }
 console.log({
   bots: book.bots.length,
   history: book.history.length,
-  groups: book.groups.map((g) => [g.name, g.members.length]),
+  groups: book.groups.length,
   warnings: book.warnings
 })
 const browser = await chromium.launch({
@@ -40,6 +46,15 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 752 }, hasTouch: true })
   page.setDefaultTimeout(3500)
   const errors = []
+  const loaded = new Set()
+  await page.exposeFunction('readAvatar', ({ botId, avatar, index }) => {
+    const bot = roster.find((r) => 'local/' + r.id === botId && r.avatar === avatar)
+    if (!bot) return null
+    return avatarChunk(bot, index).then((chunk) => {
+      if (chunk && !chunk.more) loaded.add(botId)
+      return chunk
+    })
+  })
   page.on('pageerror', (e) => errors.push(e.message))
   await page.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
@@ -59,6 +74,7 @@ try {
         plugin: {
           on() {},
           request: async (name, opts) => {
+            if (name === 'attendance.avatar') return window.readAvatar(opts)
             if (name === 'attendance.jump') return { ok: true }
             if (name === 'attendance.release') {
               window.releaseCalls.push(opts.action)
@@ -103,6 +119,16 @@ try {
   const rows = page.locator('button.member')
   await rows.first().waitFor()
   assert.equal(await rows.count(), book.bots.length)
+  assert.equal(await rows.locator('.avatar').count(), book.bots.length)
+  if (roster.length) {
+    const expected = roster.filter((r) => /^(upload|mascot):/.test(r.avatar ?? '')).length
+    await page.waitForFunction((count) => document.querySelectorAll('button.member .avatar').length >= count &&
+      [...document.querySelectorAll('button.member .avatar')].filter(
+        (el) => getComputedStyle(el, '::after').backgroundImage.startsWith('url(')
+      ).length === count, expected, { timeout: 15000 })
+    assert.equal(loaded.size, expected)
+    console.log('Browser rendered', expected, 'local image avatars')
+  }
   await shot('wide')
   await page.setViewportSize({ width: 820, height: 870 })
   await page.click('#filter')
@@ -112,10 +138,10 @@ try {
     select.add(option)
     return option
   })
-  const header = await page.locator('header').boundingBox()
+  const filters = await page.locator('#filters').boundingBox()
   await page.screenshot({
     path: '.dev/filters-layout-dark.png',
-    clip: { x: 0, y: 0, width: 820, height: Math.ceil(header.y + header.height) }
+    clip: { x: 0, y: 0, width: 820, height: Math.ceil(filters.y + filters.height) }
   })
   await longGroup.evaluate((option) => option.remove())
   await page.click('#filter')
@@ -128,7 +154,7 @@ try {
       return gap === 9 || gap === 16
     })
     const bad = await page.evaluate(() =>
-      ['header', '.actions', '#overviewBoard', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
+      ['#tools', '.tools-right', '#viewSwitch', '#overviewBoard', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
         const el = document.querySelector(s)
         if (!el) throw new Error('Missing layout element ' + s)
         return el.scrollWidth > el.clientWidth + 1
@@ -172,7 +198,7 @@ try {
   )
   const vertical = await page.locator('#viewport').evaluate((el) => el.scrollHeight - el.clientHeight)
   assert.equal(vertical, 0)
-  await page.click('#refresh')
+  await refreshPanel(page)
   assert.equal(await page.evaluate(() => window.refreshCalls), 1)
   await page.click('#zoom')
   const before = await rows.first().boundingBox()

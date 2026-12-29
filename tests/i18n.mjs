@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { empty } from '../src/model.ts'
 import { syncLocal } from '../src/native.ts'
 import { dictionaries } from '../src/i18n.ts'
@@ -128,6 +128,10 @@ async function createView(initial = {}) {
               if (initial.shared) return (state.response = window.workerSnapshot(opts))
               return state.payload ?? payload
             }
+            if (name === 'attendance.workflowOpen') {
+              state.workflowCalls = (state.workflowCalls ?? 0) + 1
+              return true
+            }
             if (name === 'attendance.jump') {
               state.jump = opts
               return { ok: false, reason: state.jumpFailure ?? 'permission' }
@@ -175,16 +179,20 @@ try {
     assert.equal(await view.evaluate(() => !!window.mock.editorAttached), editor)
     for (const [locale, dict] of Object.entries(dictionaries)) {
       await change(locale, 'dark', view)
-      for (const width of [320, 600, 885, 886, 1120, 1280]) {
+      for (const width of [280, 320, 390, 600, 825, 1280]) {
         await view.setViewportSize({ width, height: 740 })
         const id = [editor ? 'attendance-board' : 'bot-attendance', locale, width].join(' ')
         const result = await view.locator('#workflowCurrent').evaluate((button) => {
           const rect = button.getBoundingClientRect()
-          const visible = [...button.querySelectorAll('span')].filter((el) => el.getClientRects().length)
-          const elements = [button.querySelector('svg'), ...visible, button, button.parentElement,
-            document.querySelector('header'), document.documentElement]
+          const topology = button.previousElementSibling
+          const prev = topology.getBoundingClientRect()
+          const elements = [topology, button, button.parentElement, document.querySelector('.tools-right'),
+            document.querySelector('#tools'), document.documentElement]
           return {
-            text: visible.map((s) => s.innerText),
+            text: button.innerText,
+            nextToTopology: topology.dataset.switchView === 'topology' && prev.right <= rect.x &&
+              Math.abs(prev.y - rect.y) < 1,
+            launcher: !button.hasAttribute('aria-pressed'),
             title: button.title,
             accessible: button.getAttribute('aria-label'),
             hit: button.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)),
@@ -195,7 +203,9 @@ try {
           }
         })
         assert.deepEqual(result, {
-          text: [width <= 885 ? dict.wfCurrentShort : dict.wfCurrent],
+          text: dict.wfCurrentShort,
+          nextToTopology: true,
+          launcher: true,
           title: dict.wfCurrent,
           accessible: dict.wfCurrent,
           hit: true,
@@ -203,6 +213,14 @@ try {
         }, id)
       }
     }
+    await view.click('#viewSwitch [data-switch-view="topology"]')
+    await view.locator('#workflowCurrent').press('Enter')
+    assert.equal(await view.evaluate(() => window.mock.workflowCalls), 1)
+    assert.equal(await view.getAttribute('#viewSwitch [aria-pressed="true"]', 'data-switch-view'), 'topology')
+    await view.click('#toggleTimelineBar')
+    await view.click('#workflowCurrent')
+    assert.equal(await view.evaluate(() => window.mock.workflowCalls), 2)
+    assert.ok(await view.isHidden('#topoView'))
     await view.close()
   }
   console.log('PASS workflow action in both views, 3 locales × 6 widths each')
@@ -228,6 +246,10 @@ try {
   await page.locator('button.member').first().waitFor()
   assert.equal(await page.title(), 'Bot dashboard')
   assert.equal(await text('#updated'), '14:00:00')
+  assert.ok(await page.isHidden('#refresh'))
+  assert.ok(await page.isHidden('.fresh'))
+  assert.equal(await page.locator('header, #heading, #day, #topoSummary, #topoDirBtn').count(), 0)
+  assert.equal(await page.locator('main > #overviewBoard:first-child').count(), 1)
   assert.equal(await page.locator('#notice').count(), 0)
   assert.equal(await text('#active'), '1 active · 2 parallel')
   assert.equal(await page.locator('#board #tools .filter-group #filter').count(), 1)
@@ -240,23 +262,32 @@ try {
       assert.equal(await page.getAttribute('#viewSwitch', 'aria-label'), dict.viewSwitchAria)
       assert.deepEqual(await page.locator('#viewSwitch button').allTextContents(), [
         dict.viewGantt,
-        dict.viewTopology
+        dict.viewTopology,
+        dict.wfCurrentShort
       ])
       await page.click('#viewSwitch [data-switch-view="topology"]')
-      assert.equal(await text('#topoDirBtn'), '⇄ ' + dict.topoDirLR)
-      assert.equal(await page.getAttribute('#topoDirBtn', 'title'), dict.topoDirHint)
-      await page.click('#topoDirBtn')
-      assert.equal(await text('#topoDirBtn'), '⇅ ' + dict.topoDirTB)
+      assert.equal(await page.getAttribute('.topo-key', 'aria-label'), dict.topoLegend)
+      assert.deepEqual(await page.locator('.topo-key > span').allTextContents(), [
+        dict.topoWorker, dict.topoChatTag, dict.topoPaused, dict.topoItem
+      ])
+      assert.deepEqual(await page.locator('.topo-key > span').evaluateAll((els) => els.map((el) => el.title)),
+        [dict.topoWorkerHint, dict.topoChatHint, dict.topoPausedHint, dict.topoOwnsHint])
       await page.selectOption('#sort', 'name')
       for (const width of [280, 390, 600, 650, 720, 860, 1440]) {
         await page.setViewportSize({ width, height: 820 })
-        await page.evaluate(
-          () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-        )
+        await page.waitForFunction((target) => {
+          const view = document.getElementById('topoView')
+          const stage = view.querySelector('.topo-stage')
+          const horizontal = view.clientWidth >= 524
+          return innerWidth === target && stage?.dataset.direction === (horizontal ? 'LR' : 'TB') &&
+            stage.offsetWidth === (horizontal ? 524 : Math.max(244, Math.min(520, view.clientWidth - 24)))
+        }, width)
         await check(locale + ' ' + theme + ' topology ' + width, [
           'html',
           '#tools',
-          '.topo-bar-meta',
+          '.topo-key',
+          '.topo-key > span',
+          '#workflowCurrent',
           '.tools-right',
           '#viewSwitch',
           '#filter',
@@ -265,15 +296,24 @@ try {
           '.topo-node',
           'footer'
         ])
+        const toggle = await page.locator('#toggleTimelineBar').boundingBox()
+        const workflow = await page.locator('#workflowCurrent').boundingBox()
+        assert.ok(Math.abs(workflow.y + workflow.height / 2 - toggle.y - toggle.height / 2) <= 1,
+          locale + ' ' + width + ' controls wrapped with a filter')
         if (width >= 600) {
-          const dir = await page.locator('#topoDirBtn').boundingBox()
-          const toggle = await page.locator('#toggleTimelineBar').boundingBox()
-          assert.ok(Math.abs(dir.y - toggle.y) <= 3, locale + ' ' + width + ' topology row wrapped')
+          const legend = await page.locator('.topo-key').boundingBox()
+          assert.ok(Math.abs(legend.y + legend.height / 2 - toggle.y - toggle.height / 2) <= 1, locale + ' ' + width + ' topology row wrapped')
         }
       }
-      await page.selectOption('#sort', 'state')
-      await page.click('#topoDirBtn')
       await page.click('#viewSwitch [data-switch-view="gantt"]')
+      for (const width of [1021, 1081, 1181]) {
+        await page.setViewportSize({ width, height: 820 })
+        const legend = await page.locator('.legend').boundingBox()
+        const workflow = await page.locator('#workflowCurrent').boundingBox()
+        assert.ok(Math.abs(legend.y + legend.height / 2 - workflow.y - workflow.height / 2) <= 1,
+          locale + ' ' + width + ' Gantt controls wrapped with a filter')
+      }
+      await page.selectOption('#sort', 'state')
       assert.equal(await page.getAttribute('html', 'lang'), locale)
       assert.equal(await page.getAttribute('#search', 'placeholder'), dict.search)
       assert.equal(await page.getAttribute('#chart', 'aria-label'), dict.chart)
@@ -297,7 +337,7 @@ try {
         const id = locale + ' ' + theme + ' ' + width
         await check(id, [
           'html',
-          'header',
+          '.fresh',
           '#overviewBoard',
           '#filters',
           '.switches',
@@ -401,7 +441,7 @@ try {
   await page.setViewportSize({ width: 1440, height: 820 })
   for (const [locale, dict] of Object.entries(dictionaries)) {
     await change(locale)
-    await check('editor ' + locale, ['html', 'header', '#tools', '#viewport', 'footer'])
+    await check('editor ' + locale, ['html', '#overviewBoard', '#tools', '#viewport', 'footer'])
     assert.equal(await text('#refresh'), dict.refresh)
     assert.equal(await page.getAttribute('#incomplete', 'title'), dict.incompleteHint)
     assert.match(await page.getAttribute('.ny-target', 'aria-label'), /13:00:00 → 14:00:00/)
@@ -475,9 +515,7 @@ async function loadSnapshot(page, next) {
     },
     deflateRawSync(JSON.stringify(next)).toString('base64')
   )
-  await page.focus('#refresh')
-  await page.keyboard.press('Enter')
-  await page.locator('#refresh:enabled').waitFor()
+  await refreshPanel(page)
 }
 
 async function checkRetention(page, change) {
@@ -506,7 +544,7 @@ async function checkRetention(page, change) {
     page.evaluate(() => {
       const rect = (s) => document.querySelector(s).getBoundingClientRect()
       return {
-        space: rect('#overviewBoard').top - rect('header').bottom,
+        space: rect('#board').top - rect('#overviewBoard').bottom,
         gap: parseFloat(getComputedStyle(document.querySelector('main')).rowGap)
       }
     })
@@ -523,7 +561,7 @@ async function checkRetention(page, change) {
       assert.equal(space, gap)
       if (locale === 'zh-Hans')
         await page.screenshot({ path: pathFor('zh-CN', 'dark', 1280, warned ? '1800-warning' : '1800') })
-      console.log('PASS', locale, '1800 records, warning', warned, 'header to overview', space)
+      console.log('PASS', locale, '1800 records, warning', warned, 'overview to board', space)
     }
   }
 }

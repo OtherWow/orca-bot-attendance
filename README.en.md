@@ -6,7 +6,11 @@ See when bots worked, what they are doing and how much time they have logged tod
 
 ## What’s new in v1.6.3
 
-Use **Gantt | Topology** in the board toolbar to switch between today’s work history and a live view of bots with activity or open tasks. Each bot has its own swimlane. Follow **Bot → Live chats & workers → Tracked items** to see what each bot is doing. Several chats or workers can point to the same item. Items without a clear match appear separately and connect directly to the bot. Timers update every second. Choose **Horizontal** for a wide window or **Vertical** for a narrow sidebar.
+Use **Gantt** and **Topology** to switch between today’s work history and a live view of bots with activity or open tasks. **Workflow** opens the current chat’s canvas separately and keeps your selected view. Each bot has its own swimlane. Follow **Bot → Live chats & workers → Tracked items** to see what each bot is doing. Several chats or workers can point to the same item. Items without a clear match appear separately and connect directly to the bot. Timers update every second. The layout automatically stacks the cards when the columns no longer fit.
+
+Solid green lines lead to running workers. Dashed blue lines lead to active chats, including group chats. Moving dots show activity. When a worker or chat is waiting or blocked, its line turns amber and keeps its solid or dashed pattern. Gray arrows point to tracked items. Hover over a legend entry for details.
+
+The board refreshes automatically. Open **Customize** to check local and paired host sync times or refresh manually. Gantt, Overview, Topology and member details show local Orca avatars, including uploads, built-in mascots and emoji. Paired bots and bots without a usable avatar display the default icon.
 
 Hover over a node or focus it with Tab to highlight its upstream and downstream connections. Click a bot to see its last 30 days of work. Click a local task, worker or chat to jump to its window. For a worker running in a project worktree, the plugin first tries to focus the session in that worktree.
 
@@ -90,6 +94,8 @@ The status bar follows the saved host selection. Search, folder, group and statu
 | `storage:own` | Saves work records, filters, ignored items and display preferences in local plugin storage. |
 | `workspace:write` | The plugin calls `workspace.open` or `terminal.focus` to switch local windows only when you choose Go to or Open window, select a local task, worker or chat in Topology, or select a local activity on a member profile. If the full list of live sessions has no matching direct chat, the plugin may use the local chat ID to open or focus its tab and fall back to the bot’s home workspace if needed. |
 
+The plugin reads avatar information on demand from the local roster, the bot’s `avatar.png` and Orca’s built-in assets. Avatars stay in memory. The plugin never downloads external pictures or saves avatars or their file paths in work history.
+
 Each entry in `orca-plugin.json`’s `capabilities` array accepts only `kind`. Orca rejects additional fields, so the table explains their uses.
 
 - Read-only local database queries retrieve the bot roster, model, reasoning effort, paused state, groups, turn boundaries, blocked state, `needs_you` timestamps and titles (up to 120 characters), task and worker titles and `conversationName` (up to 80 characters each), view timestamps and task ownership metadata. Titles and conversation names are displayed only in local memory. They are never written to plugin storage, logged or uploaded. Topology and member profiles do not read item descriptions, comments or conversation bodies. Paired status uses saved Orca connections and CLI tools. Subprocesses inherit a minimal environment. The plugin trusts the running Orca host’s path and checks installation metadata (`app-update.yml` on Windows or `CFBundleIdentifier` on macOS) without verifying its signature. Only paths specified via `ORCA_APP` or found through automatic discovery require signature verification.
@@ -103,7 +109,7 @@ Edit or add a [local dictionary](src/locales.ts) against the English keys. Prese
 
 ## Local workflows
 
-Open a workflow from a local segment card (Alt+↓) or the header. Orca’s official `orca.shell.openExternal` API opens the canvas in your default browser without new permissions. If the browser is unavailable, Orca opens its built-in editor. Cancelling the prompt stops the request. The Command Palette still opens the editor, where you can select **Open in browser ↗**.
+Open a workflow from a local segment card (Alt+↓) or **Workflow** next to **Topology**. Orca’s official `orca.shell.openExternal` API opens the canvas in your default browser without new permissions. If the browser is unavailable, Orca opens its built-in editor. Cancelling the prompt stops the request. The Command Palette still opens the editor, where you can select **Open in browser ↗**.
 
 In **Bots & workflows**, numbered entries are items. **Chats** lists conversations with handoffs, questions or worker assignments. After 24 hours, unanswered requests without an explicit waiting flag leave the **Active** list but remain in the history.
 

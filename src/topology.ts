@@ -190,19 +190,30 @@ export function buildGlobalTopology(rows: Row[], book: Book, groupFilter: string
   return { lanes: live.map((entry) => entry.lane), tasks, execs }
 }
 
-export function layoutGlobalTopology(
-  graph: ReturnType<typeof buildGlobalTopology>,
-  direction: 'LR' | 'TB',
-  containerWidth: number
-) {
-  const vertical = direction === 'TB'
+type GlobalTopology = ReturnType<typeof buildGlobalTopology>
+
+function topologyColumns(graph: GlobalTopology) {
   const three = graph.tasks > 0 && graph.execs > 0
   const widths = three ? [164, 232, 224] : [172, 276]
   const gap = three ? 44 : 52
   const pad = three ? 14 : 12
-  const width = vertical
-    ? Math.max(244, Math.min(520, containerWidth - 24))
-    : widths.reduce((a, b) => a + b, 2 * pad + gap * (widths.length - 1))
+  const width = widths.reduce((a, b) => a + b, 2 * pad + gap * (widths.length - 1))
+  return { widths, gap, pad, width }
+}
+
+// Use the actual card widths, so a two-column graph can stay horizontal in a smaller panel.
+export function topologyDirection(graph: GlobalTopology, containerWidth: number) {
+  return containerWidth >= topologyColumns(graph).width ? 'LR' : 'TB'
+}
+
+export function layoutGlobalTopology(
+  graph: GlobalTopology,
+  direction: 'LR' | 'TB',
+  containerWidth: number
+) {
+  const vertical = direction === 'TB'
+  const { widths, gap, pad, width: horizontalWidth } = topologyColumns(graph)
+  const width = vertical ? Math.max(244, Math.min(520, containerWidth - 24)) : horizontalWidth
   const columns = [pad, pad + widths[0] + gap, pad + widths[0] + widths[1] + gap * 2]
   const headers: Header[] = []
   const nodes: Placed[] = []

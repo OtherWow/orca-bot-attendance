@@ -8,6 +8,10 @@ export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
 export const UNREAD_WINDOW = 7 * 86400_000
+export const AVATAR_CHUNK = 576 * 1024
+export const isAvatarEmoji = (value: string) =>
+  value.length <= 32 &&
+  /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\uFE0F?\u20E3)[\p{Extended_Pictographic}\p{Emoji_Component}]*$/u.test(value)
 export const WORKFLOW_LABEL_BATCH = 16
 export type Bot = {
   id: string
@@ -21,6 +25,8 @@ export type Bot = {
   effort?: string
   paused?: boolean
   specialty?: string
+  // A revisioned local reference or emoji. Image bytes never enter the book.
+  avatar?: string
 }
 export type BotFolder = {
   id: string

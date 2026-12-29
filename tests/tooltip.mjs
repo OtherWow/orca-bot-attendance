@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { dictionaries } from '../src/i18n.ts'
 import { empty, peerWorkerKey } from '../src/model.ts'
@@ -378,7 +378,7 @@ try {
     await page.evaluate((value) => {
       window.snapshot = value
     }, pack(active))
-    await page.click('#refresh')
+    await refreshPanel(page)
     await target('live').waitFor()
     assert.equal(await member.getAttribute('title'), null)
     assert.ok((await member.getAttribute('aria-label')).includes(profile.name))
@@ -467,7 +467,7 @@ try {
     await page.evaluate((value) => {
       window.snapshot = value
     }, pack(book))
-    await page.click('#refresh')
+    await refreshPanel(page)
     await target('middle').waitFor()
   }
   async function checkTopology(width, light) {
@@ -482,8 +482,7 @@ try {
       await page.evaluate((value) => {
         window.snapshot = value
       }, pack(snapshot))
-      await page.click('#refresh')
-      await page.locator('#refresh:enabled').waitFor()
+      await refreshPanel(page)
     }
     await load(peerLive)
     await member.hover()
@@ -492,7 +491,7 @@ try {
     assert.equal(await card.locator('.profile-live-row[data-jump-kind], .live-name input').count(), 0)
     await page.mouse.move(1, 1)
     await mode('topology').click()
-    if (width < 673) await page.click('#topoDirBtn')
+    assert.equal(await stage.getAttribute('data-direction'), width < 673 ? 'TB' : 'LR')
     const peerNodes = stage.locator('.topo-node.topo-worker')
     assert.deepEqual(await peerNodes.locator('.topo-name').allTextContents(), peerTitles)
     assert.equal(await stage.locator('.topo-edge-group.topo-executes').count(), 3)
@@ -506,7 +505,6 @@ try {
         animations: 'disabled'
       })
     }
-    if (width < 673) await page.click('#topoDirBtn')
     await mode('gantt').click()
     await load(live)
     await member.hover()
@@ -563,9 +561,31 @@ try {
       await stage.locator(`.topo-chat[data-from$="-bot"][data-to="${chatId}"] .topo-pulse`).count(),
       1
     )
+    // Wide layouts route spare items around the live cards.
+    await page.setViewportSize({ width: 825, height: 880 })
+    await page.waitForSelector('.topo-stage[data-direction="LR"]')
     assert.doesNotMatch(await link.locator('path').getAttribute('d'), / L /)
     assert.equal(await stage.locator('.topo-chat[data-from$="-bot"] path[d*=" L "]').count(), 0)
     assert.equal(await stage.locator('.topo-owns[data-from$="-bot"] path[d*=" L "]').count(), 2)
+    // Compare rendered SVG strokes for all five cases in both themes.
+    const samples = await page.evaluate(() => {
+      const style = (el) => {
+        const { stroke, strokeDasharray } = getComputedStyle(el)
+        return [stroke, strokeDasharray]
+      }
+      return ['.topo-executes:not(.paused)', '.topo-chat:not(.paused)', '.topo-executes.paused',
+        '.topo-chat.paused', '.topo-owns'].map((kind) => ({
+        sample: style(document.querySelector('.topo-key path' + kind)),
+        edges: [...document.querySelectorAll('.topo-edge-group' + kind + ' path')].map(style)
+      }))
+    })
+    assert.equal(new Set(samples.map((s) => s.sample.join('|'))).size, 5)
+    for (const { sample, edges } of samples) {
+      assert.ok(edges.length)
+      for (const edge of edges) assert.deepEqual(edge, sample)
+    }
+    assert.equal(await stage.locator('.topo-owns path:not([marker-end])').count(), 0)
+    assert.equal(await stage.locator('.topo-edge-group:not(.topo-owns) path[marker-end]').count(), 0)
     const amber = await stage
       .locator('.topo-executes.paused path')
       .evaluate((p) => getComputedStyle(p).stroke)
@@ -584,7 +604,8 @@ try {
       })
     }
     for (const dir of ['LR', 'TB']) {
-      if (dir === 'TB') await page.click('#topoDirBtn')
+      const size = dir === 'TB' ? Math.min(width, 673) : Math.max(width, 825)
+      await page.setViewportSize({ width: size, height: 880 })
       await page.waitForSelector('.topo-stage[data-direction="' + dir + '"]')
       for (const locale of width === 1080 || width === 280 ? ['en', 'zh-Hant', 'zh-Hans'] : ['zh-Hans']) {
         await page.evaluate((locale) => {
@@ -634,7 +655,7 @@ try {
       )
     }
     if (width !== 1080) {
-      await page.click('#topoDirBtn')
+      await page.setViewportSize({ width, height: 740 })
       await mode('gantt').click()
       return
     }
@@ -642,13 +663,17 @@ try {
       await page.evaluate(() =>
         ['panel.viewMode', 'panel.topoDir'].map((k) => JSON.parse(localStorage.getItem(k)))
       ),
-      ['topology', 'TB']
+      ['topology', null]
     )
+    // Old direction choices must not lock the new layout on a small screen.
+    await page.evaluate(() => localStorage.setItem('panel.topoDir', JSON.stringify('LR')))
     await page.reload()
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
     await load(globalLive)
     await page.waitForSelector('.topo-stage[data-direction="TB"]')
-    await page.click('#topoDirBtn')
+    await page.evaluate(() => localStorage.removeItem('panel.topoDir'))
+    await page.setViewportSize({ width: 1080, height: 890 })
+    await page.waitForSelector('.topo-stage[data-direction="LR"]')
     await page.click('#toggleTimelineBar')
     assert.ok(await view.isHidden())
     assert.ok(await page.isVisible('#timelineSummary'))
@@ -657,7 +682,7 @@ try {
     await page.click('#filter')
     await page.click('#toggleTimelineBar')
     await stage.waitFor()
-    await page.setViewportSize({ width: 860, height: 890 })
+    await page.setViewportSize({ width: 825, height: 880 })
     await page.mouse.move(1, 1)
     await page.screenshot({
       path: '.dev/v2-topology-' + (light ? 'light' : 'dark') + '.png',
@@ -880,7 +905,7 @@ try {
       assert.ok(await tip.isHidden())
 
       await page.evaluate((value) => (window.snapshot = value), pack(example))
-      await page.click('#refresh')
+      await refreshPanel(page)
       await target('lost').waitFor()
       await hover('lost')
       assert.equal(await tip.locator('.tip-host').innerText(), 'Orchid')
@@ -923,7 +948,7 @@ try {
       await checkTip()
 
       await page.evaluate((value) => (window.snapshot = value), pack(book))
-      await page.click('#refresh')
+      await refreshPanel(page)
       await target('split').first().waitFor()
       await page.click('#filter')
       await page.click('#merge')
@@ -945,7 +970,7 @@ try {
       await page.clock.setFixedTime(new Date(tomorrow))
       await page.evaluate((value) => (window.snapshot = value), pack(cross))
       await page.click('[data-range="6"]')
-      await page.click('#refresh')
+      await refreshPanel(page)
       await target('night').waitFor()
       await hover('night')
       assert.deepEqual(await ranges(), ['12/16 23:45:00 – 00:20:00'])

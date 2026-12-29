@@ -28,3 +28,12 @@ export function findChrome(env = process.env, platform = process.platform) {
   }
   throw new Error('Google Chrome not found. Set CHROME_PATH to the Chrome executable.')
 }
+
+// Follow the same path a user takes. Leave Customize as we found it.
+export async function refreshPanel(page) {
+  const open = await page.isVisible('#filters')
+  if (!open) await page.click('#filter')
+  await page.click('#filters #refresh')
+  await page.locator('#refresh:enabled').waitFor()
+  if (!open) await page.click('#filter')
+}

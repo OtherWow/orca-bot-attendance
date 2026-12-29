@@ -20,6 +20,7 @@ import {
   type Pulse,
   assemble,
   applyDirectory,
+  avatarChunk,
   botDirectory,
   localReader,
   journalFile,
@@ -38,6 +39,10 @@ declare module 'orca' {
       output: string
     }
     'attendance.read': { output: Book }
+    'attendance.avatar': {
+      input: { botId: string; avatar: string; index: number }
+      output: Awaited<ReturnType<typeof avatarChunk>>
+    }
     'attendance.refresh': { output: Book }
     'attendance.release': { input: { action: 'check' | 'install' | 'status' }; output: UpdateState }
     'attendance.jump': {
@@ -67,12 +72,14 @@ function panelFilters(raw: JsonValue) {
   }
 }
 export const persistable = (b: Book): Book => {
+  const stripAvatars = b.bots.some((bot) => bot.avatar !== undefined)
   const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
   const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
-  if (!stripNeeds && !stripReplies && !b.activeItems && !b.sessionMeta && !b.peerWorkerTitles) return b
+  if (!stripAvatars && !stripNeeds && !stripReplies && !b.activeItems && !b.sessionMeta && !b.peerWorkerTitles) return b
   const { activeItems: _items, sessionMeta: _meta, peerWorkerTitles: _peerTitles, ...ledger } = b
   return {
     ...ledger,
+    ...(stripAvatars ? { bots: b.bots.map(({ avatar: _avatar, ...rest }) => rest) } : {}),
     ...(stripNeeds ? { needsYou: b.needsYou!.map(({ title: _title, ...rest }) => rest) } : {}),
     ...(stripReplies ? { unreadReplies: b.unreadReplies!.map(({ title: _title, ...rest }) => rest) } : {})
   }
@@ -88,6 +95,7 @@ export function restore(value: unknown): Book {
     throw new Error('format')
   b.warnings = b.warnings.filter(isCurrentWarning)
   delete b.liveOnly
+  for (const bot of b.bots) delete bot.avatar
   delete b.activeItems
   delete b.sessionMeta
   delete b.peerWorkerTitles
@@ -177,6 +185,7 @@ export function start(
     lastBar = '',
     timer: ReturnType<typeof setInterval> | undefined
   let refreshing: Promise<void> | undefined
+  let roster: Inputs['roster'] = null
   let persisted = 0
   let lastState = ''
   let announced = 0
@@ -201,7 +210,7 @@ export function start(
       book.sessions
         .filter((s) => s.state !== 'done')
         .map((s) => [s.sid, s.at, s.state, s.worker, s.lost, s.gaps?.length, s.retries]),
-      book.bots.map((b) => [b.id, b.botId, b.name, b.ok, b.model, b.effort, b.paused, b.specialty]),
+      book.bots.map((b) => [b.id, b.botId, b.name, b.ok, b.model, b.effort, b.paused, b.specialty, b.avatar]),
       book.groups,
       book.folders,
       book.hostNames,
@@ -356,6 +365,7 @@ export function start(
         run(async () => {
           if (stopped) return
           const now = clock()
+          roster = data.roster
           if (peerRead) {
             syncLocal(book, { ...data, directory: data.directory ?? directory }, now)
             await publish()
@@ -657,6 +667,12 @@ export function start(
   }
   const updates = typeof release === 'function' ? release({ onChange }) : release
   const releases = orca.panels.handle('attendance.release', ({ action }) => updates.request(action))
+  const avatars = orca.panels.handle('attendance.avatar', async (request) => {
+    await ready
+    const bot = roster?.find((r) => 'local/' + r.id === request?.botId)
+    if (!bot || !bot.avatar || bot.avatar !== request.avatar || stopped) return null
+    return avatarChunk(bot, request.index)
+  })
   // Serialize a complete snapshot before crossing the JSON-only bridge:
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {
@@ -1149,6 +1165,7 @@ export function start(
     clearTimeout(peerEventTimer)
     command.dispose()
     releases.dispose()
+    avatars.dispose()
     packed.dispose()
     handle.dispose()
     manual.dispose()

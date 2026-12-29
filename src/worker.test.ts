@@ -2,6 +2,7 @@ import { createI18n } from './i18n.ts'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import {
   activeNeeds,
+  AVATAR_CHUNK,
   apply,
   botFolderKey,
   botFoldersFor,
@@ -1673,16 +1674,20 @@ async function loadProfileModules(home: string, dataDir: string) {
   ])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
+  const prevProfile = process.env.USERPROFILE
   const prevData = process.env.ORCA_USER_DATA_PATH
   try {
     process.env.HOME = home
+    process.env.USERPROFILE = home
     process.env.ORCA_USER_DATA_PATH = dataDir
     const source: typeof import('./source.ts') = await import(pathToFileURL(join(home, 'source.ts')).href)
     const worker: typeof import('./worker.ts') = await import(pathToFileURL(join(home, 'worker.ts')).href)
-    return { source, worker }
+    return { source, worker, home }
   } finally {
     if (prevHome === undefined) delete process.env.HOME
     else process.env.HOME = prevHome
+    if (prevProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = prevProfile
     if (prevData === undefined) delete process.env.ORCA_USER_DATA_PATH
     else process.env.ORCA_USER_DATA_PATH = prevData
   }
@@ -3337,6 +3342,105 @@ test('roster reads only local launch settings and normalizes pause flags in an i
       model: 'm'.repeat(80),
       effort: 'e'.repeat(32)
     })
+  })
+})
+
+test('avatar references follow the active roster, never persist and cannot select arbitrary files', async () => {
+  await withProfile(async (db, file, { source, worker }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const base = { hostId: 'local', folderWorkspaceId: solo, name: 'Sample', agent: 'dsh' }
+    const uploaded = { ...base, id: 'b', folder: 'bot-1', avatar: 'upload:a1b2', avatarRevision: 1 }
+    put.run('bots', JSON.stringify([
+      { ...base, id: 'b', avatar: '🦊' }, { ...base, id: 'c', avatar: 'mascot:D1' },
+      { ...base, id: 'd', avatar: '👩‍💻' }, { ...base, id: 'e', avatar: 'https://example.invalid/p.png' },
+      { ...base, id: 'f', avatar: '<img onerror=alert(1)>' }, { ...uploaded, id: 'g', folder: '../etc' },
+      { ...base, id: 'h', avatar: 'mascot:../../secret' }, { ...uploaded, id: 'i', folder: 'CON' }
+    ]))
+    put.run('botsNewerAgents', JSON.stringify([uploaded]))
+    const rows = await source.roster()
+    assert.deepEqual(rows.map((r) => r.avatar), [
+      'upload:a1b2:1', 'mascot:D1', '👩‍💻', undefined, undefined, undefined, undefined, undefined
+    ])
+    const book = empty()
+    syncLocal(book, { ...input(), roster: rows }, t)
+    assert.equal(book.bots[0].avatar, 'upload:a1b2:1')
+    assert.equal(JSON.stringify(book).includes('bot-1'), false)
+    assert.ok(!JSON.stringify(worker.persistable(book)).includes('avatar'))
+    const { deflateRawSync } = await import('node:zlib')
+    assert.equal(worker.restore(deflateRawSync(JSON.stringify(book)).toString('base64')).bots[0].avatar, undefined)
+    const homes = path.dirname(file)
+    const folder = join(homes, 'bot-1')
+    await mkdir(folder)
+    const png = Buffer.alloc(AVATAR_CHUNK + 24)
+    png.write('89504e470d0a1a0a0000000d49484452', 'hex')
+    png.writeUInt32BE(512, 16)
+    png.writeUInt32BE(512, 20)
+    png.fill(42, AVATAR_CHUNK)
+    const image = join(folder, 'avatar.png')
+    await writeFile(image, png)
+    const first = await source.avatarChunk(rows[0], 0, homes)
+    const last = await source.avatarChunk(rows[0], 1, homes)
+    assert.equal(first?.more, true)
+    assert.equal(last?.more, false)
+    assert.ok(Buffer.byteLength(JSON.stringify(first)) < 1024 * 1024)
+    assert.ok(Buffer.from(first!.data + last!.data, 'base64').equals(png))
+    for (const index of [-1, 0.5, 2, 4, NaN]) assert.equal(await source.avatarChunk(rows[0], index, homes), null)
+    for (const bad of ['..', '..\\etc', 'C:\\temp', '/tmp', '.', 'NUL', 'a:stream', 'x\0x'])
+      assert.equal(await source.avatarChunk({ ...rows[0], avatarFolder: bad }, 0, homes), null)
+    await writeFile(join(homes, 'D1-Test.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>')
+    assert.ok((await source.avatarChunk(rows[1], 0, homes, homes))?.data)
+    assert.equal(await source.avatarChunk(rows[2], 0, homes, homes), null)
+    await writeFile(image, 'not a PNG')
+    assert.equal(await source.avatarChunk(rows[0], 0, homes), null)
+    await writeFile(image, Buffer.alloc(2 * 1024 * 1024 + 1))
+    assert.equal(await source.avatarChunk(rows[0], 0, homes), null)
+    await rm(image)
+    if (process.platform !== 'win32') {
+      await writeFile(join(homes, 'sample.png'), png)
+      fs.symlinkSync(join(homes, 'sample.png'), image)
+      assert.equal(await source.avatarChunk(rows[0], 0, homes), null)
+    }
+    const read = source.localReader()
+    assert.equal((await read(true)).roster?.[0].avatar, 'upload:a1b2:1')
+    put.run('botsNewerAgents', JSON.stringify([{ ...uploaded, avatarRevision: 2 }]))
+    assert.equal((await read(false, true)).roster?.[0].avatar, 'upload:a1b2:2')
+    put.run('botsNewerAgents', JSON.stringify([{ ...uploaded, avatar: null }]))
+    assert.equal((await read(false, true)).roster?.[0].avatar, undefined)
+  })
+})
+
+test('avatar bridge requires a current local bot and revision and ignores panel-supplied folders', async () => {
+  await withProfile(async (db, _file, { source, worker, home }) => {
+    const put = db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('bots', ?)")
+    const item = { id: 'b', folder: 'example', hostId: 'local', folderWorkspaceId: solo, avatar: 'upload:v1' }
+    put.run(JSON.stringify([item]))
+    const folder = join(home, '.orca', 'bots', 'example')
+    await mkdir(folder, { recursive: true })
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvZAAAAAElFTkSuQmCC', 'base64')
+    await writeFile(join(folder, 'avatar.png'), png)
+    let stop!: () => Promise<void>
+    const host = mockHost()
+    const mounted = await mountWorker({
+      default(orca) {
+        stop = worker.start(orca, async () => ({ ...input(), roster: await source.roster() }), () => t, 0)
+      },
+      deactivate: () => stop()
+    }, { host })
+    try {
+      const query = { botId: 'local/b', avatar: 'upload:v1', index: 0, folder: '../ignored' }
+      const reply = await mounted.request('attendance.avatar', query)
+      assert.equal(reply?.data, png.toString('base64'))
+      assert.equal(await mounted.request('attendance.avatar', { ...query, botId: 'peer/b' }), null)
+      assert.equal(await mounted.request('attendance.avatar', { ...query, avatar: 'upload:v2' }), null)
+      const before = mounted.posts.length
+      put.run(JSON.stringify([{ ...item, avatar: '🌱' }]))
+      await mounted.request('attendance.refresh')
+      assert.ok(mounted.posts.length > before)
+      assert.equal(await mounted.request('attendance.avatar', query), null)
+      assert.equal(restore(host.data().storage['attendance.v1']).bots[0].avatar, undefined)
+    } finally {
+      await mounted.deactivate()
+    }
   })
 })
 

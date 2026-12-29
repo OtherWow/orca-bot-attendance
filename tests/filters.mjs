@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
 
@@ -188,7 +188,7 @@ try {
     assert.equal(await page.isVisible('#clearFilters'), selected)
   }
   async function checkTeam() {
-    await page.getByText('配对组 · 今日工作时段', { exact: true }).waitFor()
+    await page.locator('#board[aria-label="配对组 · 今日工作时段"]').waitFor()
     await check(team)
     assert.deepEqual(await rows.evaluateAll((els) => els.map((e) => e.dataset.bot)), [peer[1].id, peer[0].id])
     assert.deepEqual(await saved(), team)
@@ -310,19 +310,21 @@ try {
     await page.evaluate((value) => {
       window.mock.payload = value
     }, payload)
-    await page.click('#refresh')
-    await page.locator('#refresh:enabled').waitFor()
+    await refreshPanel(page)
   }
-  async function checkHeader(expectedLate) {
+  async function checkSync(expectedLate) {
     assert.equal(await page.locator('#notice').count(), 0)
+    const wasOpen = await page.isVisible('#filters')
+    if (!wasOpen) await page.click('#filter')
     const late = await page.locator('#localSync:visible, #peerSync:visible').evaluateAll((stamps) =>
       Object.fromEntries(stamps.map((el) => [el.id, el.classList.contains('late')]))
     )
     assert.deepEqual(late, expectedLate)
+    if (!wasOpen) await page.click('#filter')
     const { space, gap } = await page.evaluate(() => {
       const rect = (s) => document.querySelector(s).getBoundingClientRect()
       return {
-        space: rect('#overviewBoard').top - rect('header').bottom,
+        space: rect('#board').top - rect('#overviewBoard').bottom,
         gap: parseFloat(getComputedStyle(document.querySelector('main')).rowGap)
       }
     })
@@ -386,12 +388,12 @@ try {
     await select('first')
     await check({ ...defaults, folder: 'first' })
     assert.deepEqual(await ids(), [local.id, member.id])
-    assert.equal(await page.innerText('#heading'), first.name + ' · 今日工作时段')
+    assert.equal(await page.getAttribute('#board', 'aria-label'), first.name + ' · 今日工作时段')
     assert.ok(await page.isVisible('#needsPill'))
     assert.ok(await page.isVisible('#unreadPill'))
     await page.selectOption('#group', review.id)
     assert.deepEqual(await ids(), [member.id])
-    assert.equal(await page.innerText('#heading'), 'Review · 今日工作时段')
+    assert.equal(await page.getAttribute('#board', 'aria-label'), 'Review · 今日工作时段')
     await page.selectOption('#group', '')
     await page.selectOption('#host', 'local')
     assert.equal(await page.textContent('#folder option[value="second"]'), 'Atlas · 1 个 Bot')
@@ -404,7 +406,7 @@ try {
     await page.selectOption('#host', '')
     await select('__ungrouped__')
     assert.deepEqual(await ids(), [outside.id])
-    assert.equal(await page.innerText('#heading'), '未分组 · 今日工作时段')
+    assert.equal(await page.getAttribute('#board', 'aria-label'), '未分组 · 今日工作时段')
     await select('blank')
     assert.deepEqual(await ids(), [])
     assert.ok(await page.isVisible('#empty'))
@@ -543,12 +545,12 @@ try {
   await checkFolders()
   const healthy = pack({ ...book, warnings: [], localWarnings: [], remoteWarnings: [] })
   await refreshSnapshot(healthy)
-  await checkHeader({ localSync: false, peerSync: false })
+  await checkSync({ localSync: false, peerSync: false })
   const lastGoodRows = await rows.evaluateAll((els) => els.map((el) => el.dataset.bot))
   const oversized = pack({ ...pending, padding: '大'.repeat(700_000) })
   assert.ok(oversized.length < 10_000)
   await refreshSnapshot(oversized)
-  await checkHeader({ localSync: true, peerSync: true })
+  await checkSync({ localSync: true, peerSync: true })
   assert.equal(await rows.count(), book.bots.length, 'oversized snapshot must preserve the last good view')
   assert.deepEqual(await rows.evaluateAll((els) => els.map((el) => el.dataset.bot)), lastGoodRows)
   assert.deepEqual(errors, [])
@@ -565,7 +567,7 @@ try {
   })
   await page.evaluate((v) => localStorage.setItem('attendance.v1', JSON.stringify(v)), cached)
   await refreshSnapshot(oversized)
-  await checkHeader({ localSync: true, peerSync: true })
+  await checkSync({ localSync: true, peerSync: true })
   assert.equal(await page.textContent('#updated'), '13:59:59', 'offline fallback must load the cached snapshot')
   assert.equal(await rows.count(), book.bots.length)
   await page.evaluate(() => localStorage.removeItem('attendance.v1'))
@@ -580,7 +582,7 @@ try {
   unusual.padding = 'x'.repeat(2_000_000 - Buffer.byteLength(JSON.stringify(unusual)))
   await refreshSnapshot(pack(unusual))
   assert.equal(await rows.count(), 1, 'a snapshot exactly at the byte limit must load')
-  await checkHeader({ localSync: false })
+  await checkSync({ localSync: false })
   assert.equal(await page.innerText('#count'), '1 个 Bot')
   for (const selector of ['button.member', '#incomplete']) {
     await page.click(selector)
@@ -596,14 +598,14 @@ try {
     pack({ ...book, warnings: false })
   ]) {
     await refreshSnapshot(invalid)
-    await checkHeader({ localSync: true })
+    await checkSync({ localSync: true })
     assert.equal(await rows.count(), 1)
     assert.equal(await rows.first().getAttribute('data-bot'), local.id)
   }
   await refreshSnapshot(healthy)
-  await checkHeader({ localSync: false, peerSync: false })
+  await checkSync({ localSync: false, peerSync: false })
   await refreshSnapshot(pack(book))
-  await checkHeader({ localSync: true, peerSync: true })
+  await checkSync({ localSync: true, peerSync: true })
   assert.deepEqual(errors, [])
   assert.equal(await rows.count(), book.bots.length)
   assert.equal(await page.innerText('#count'), book.bots.length + ' 个 Bot')
@@ -868,8 +870,8 @@ try {
         const overflow = await page.evaluate(() =>
           [
             'html',
-            'header',
-            '.actions',
+            '.tools-right',
+            '.fresh',
             '.filter-group',
             '#filters',
             '#reset',
@@ -932,8 +934,8 @@ try {
   await page.click('#filter')
   await page.fill('#search', team.search)
   await page.selectOption('#host', team.host)
-  assert.equal(await page.innerText('#heading'), '配对 · Orchid · 今日工作时段')
-  await checkHeader({ peerSync: true })
+  assert.equal(await page.getAttribute('#board', 'aria-label'), '配对 · Orchid · 今日工作时段')
+  await checkSync({ peerSync: true })
   assert.equal(await page.innerText('#count'), '4 / 5 个 Bot')
   await page.selectOption('#group', team.group)
   await page.selectOption('#state', team.state)
@@ -983,8 +985,7 @@ try {
       })
     }
   })
-  await page.click('#refresh')
-  await page.locator('#refresh:enabled').waitFor()
+  await refreshPanel(page)
   assert.deepEqual(await page.evaluate(() => window.mock.assignments), [])
 
   // Legacy saved state:'waiting' normalizes cleanly back to 'all'.
@@ -1007,8 +1008,8 @@ try {
 
   await page.click('#filter')
   await page.selectOption('#host', 'local')
-  await checkHeader({ localSync: true })
-  assert.equal(await page.innerText('#heading'), '本机 · 今日工作时段')
+  await checkSync({ localSync: true })
+  assert.equal(await page.getAttribute('#board', 'aria-label'), '本机 · 今日工作时段')
   assert.equal(await page.innerText('#count'), '0 / 1 个 Bot')
   assert.equal(await page.innerText('#empty'), '没有符合筛选条件的 Bot')
   const switched = { ...team, host: 'local', group: '' }
@@ -1020,8 +1021,8 @@ try {
   assert.equal(await rows.count(), book.bots.length)
   await page.click('#filter')
   await page.selectOption('#group', 'home')
-  await checkHeader({ localSync: true })
-  assert.equal(await page.innerText('#heading'), '本机组 · 今日工作时段')
+  await checkSync({ localSync: true })
+  assert.equal(await page.getAttribute('#board', 'aria-label'), '本机组 · 今日工作时段')
   assert.equal(await page.innerText('#count'), '1 个 Bot')
   assert.ok(await page.isHidden('#empty'))
   assert.deepEqual(await saved(), { ...defaults, group: 'home' })
@@ -1029,7 +1030,7 @@ try {
   assert.deepEqual(await saved(), { ...defaults, group: 'home', host: 'local' })
 
   await change({ ...team, host: '', group: 'partial' })
-  await checkHeader({ peerSync: true })
+  await checkSync({ peerSync: true })
   assert.equal(await page.innerText('#count'), '名册待核实')
   assert.match(await page.innerText('#empty'), /配对主机没有返回群成员名册。/)
   await page.locator('#empty').getByText('查看该主机全部 Bot').click()
@@ -1272,7 +1273,7 @@ try {
   const beforeDur = await page.locator('#tip .ny-seg-dur').innerText()
   await page.clock.setFixedTime(new Date(now + 2000))
   await page.evaluate(() => document.getElementById('refresh')?.dispatchEvent(new Event('click')))
-  await page.locator('#refresh:enabled').waitFor()
+  await page.locator('#refresh:enabled').waitFor({ state: 'attached' })
   assert.ok(await page.locator('#tip.interactive').isVisible(), 'pinned active .ny-target popover must survive time ticks')
   assert.notEqual(await page.locator('#tip .ny-seg-dur').innerText(), beforeDur)
   await page.clock.setFixedTime(new Date(now))
@@ -1368,7 +1369,7 @@ try {
     for (const width of [280, 320, 390, 673, 1080, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
+        ['html', '.tools-right', '#overviewBoard', '#tools', 'footer'].filter((s) => {
           const el = document.querySelector(s)
           return el.scrollWidth > el.clientWidth + 1
         })
@@ -1384,8 +1385,8 @@ try {
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
   // Header never contains a duplicate .signal pill row; anchored #overviewBoard starts collapsed as slim pill strip
-  assert.equal(await page.locator('header .signal').count(), 0)
-  assert.equal(await page.locator('header #active, header #needsPill, header #unreadPill').count(), 0)
+  assert.equal(await page.locator('header, #heading, #day, #topoSummary, #topoDirBtn').count(), 0)
+  assert.equal(await page.locator('main > #overviewBoard:first-child').count(), 1)
   assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
   assert.ok(await page.isHidden('#ovWorkingList'))
   assert.ok(await page.isHidden('#ovNeedsList'))
@@ -1720,7 +1721,7 @@ try {
         assert.ok(boxes[0].top < boxes[1].top && boxes[1].top < boxes[2].top)
       }
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '#overviewBoard', 'footer', ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)].filter((s) => {
+        ['html', '.tools-right', '#overviewBoard', 'footer', ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)].filter((s) => {
           const el = document.querySelector(s)
           return el && el.scrollWidth > el.clientWidth + 1
         })
@@ -1790,7 +1791,7 @@ try {
       ])
       assert.ok(Math.abs(r1 - r2) <= 1, 'collapsed toggle buttons misaligned at ' + width + 'px: ' + r1 + ' vs ' + r2)
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
+        ['html', '.tools-right', '#overviewBoard', '#tools', 'footer'].filter((s) => {
           const el = document.querySelector(s)
           return el && el.scrollWidth > el.clientWidth + 1
         })
@@ -2046,7 +2047,7 @@ try {
   await page.waitForTimeout(1250)
   assert.ok(await page.isVisible('#tip.interactive.pinned'), 'pinned 0-count unread popover must stay open across refresh & tick')
   assert.match(await page.locator('#tip').innerText(), /暂无已答复待看会话/)
-  await page.click('#heading')
+  await page.click('#active')
   assert.ok(await page.isHidden('#tip'))
   await page.clock.setFixedTime(new Date(now))
   console.log('PASS regression 4: pinned 0-count empty popovers stay open across refresh & live ticks and dismiss cleanly')
@@ -2328,12 +2329,12 @@ try {
     assert.equal(await page.locator('#unreadPill').evaluate((el) => el.tabIndex), -1)
     assert.equal(await page.getAttribute('#needsPill', 'aria-disabled'), 'true')
     assert.equal(await page.getAttribute('#unreadPill', 'aria-disabled'), 'true')
-    await page.focus('#refresh')
-    await page.keyboard.press('Tab')
+    await page.focus('#toggleOverviewBar')
+    await page.keyboard.press('Shift+Tab')
     const nextTabId = await page.evaluate(() => document.activeElement?.id || document.activeElement?.className || '')
     assert.ok(
       nextTabId !== 'needsPill' && nextTabId !== 'unreadPill',
-      locale + ' Tab from #refresh must skip non-interactive expanded pills, landed on: ' + nextTabId
+      locale + ' Shift+Tab from the overview toggle must skip non-interactive expanded pills, landed on: ' + nextTabId
     )
     // Collapse timeline -> verify expandTimeline aria-label
     await page.click('#toggleTimelineBar')
@@ -2355,7 +2356,7 @@ try {
       const checkAlign = await page.evaluate(() => {
         const overflow = [
           'html',
-          'header',
+          '.tools-right',
           '#overviewBoard',
           '#tools',
           '.range',
@@ -2458,7 +2459,7 @@ try {
     )
   }
   async function tabTo(id, panel = page) {
-    if (id === 'toggleOverviewBar') await panel.focus('#refresh')
+    if (id === 'toggleOverviewBar') await panel.focus('#unreadPill')
     for (let i = 0; i < 100; i++) {
       await page.keyboard.press('Tab')
       if (await panel.evaluate(() => document.activeElement.id) === id) return
@@ -2621,8 +2622,11 @@ try {
               assert.deepEqual(await overviewToggle.boundingBox(), top)
             }
           } else {
-            await page.focus('#refresh')
-            for (const id of ['needsPill', 'unreadPill', 'toggleOverviewBar']) {
+            await page.focus('#toggleOverviewBar')
+            await page.keyboard.press('Shift+Tab')
+            await page.keyboard.press('Shift+Tab')
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'needsPill', scenario)
+            for (const id of ['unreadPill', 'toggleOverviewBar']) {
               await page.keyboard.press('Tab')
               assert.equal(await page.evaluate(() => document.activeElement.id), id, scenario)
             }
@@ -2710,7 +2714,8 @@ try {
   for (const input of ['pointer', 'move', 'scroll']) {
     const timeline = input === 'scroll'
     const id = timeline ? 'toggleTimelineBar' : 'toggleOverviewBar'
-    await page.setViewportSize({ width: 390, height: timeline ? 370 : 600 })
+    // The overview now starts at the top. Keep the timeline toggle below the fold for the scroll case.
+    await page.setViewportSize({ width: 390, height: timeline ? 300 : 600 })
     await preparePreference('en', timeline, timeline, true)
     if (input === 'pointer') {
       await overviewToggle.hover()

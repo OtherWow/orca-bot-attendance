@@ -270,7 +270,7 @@ export function syncLocal(b: Book, data: Inputs, now: number) {
   const names = new Set(sample.bots.map((v) => v.id))
   b.bots = [
     ...sample.bots.map((v) => ({ ...v, ok: true })),
-    ...b.bots.filter((v) => !names.has(v.id)).map((v) => (v.host === 'local' ? { ...v, ok: false } : v))
+    ...b.bots.filter((v) => !names.has(v.id)).map((v) => (v.host === 'local' ? { ...v, ok: false, avatar: undefined } : v))
   ]
   if (data.members) b.groups = [...sample.groups, ...b.groups.filter((g) => g.host !== 'local')]
   const links = new Map((data.members ?? []).map((m) => [m.sid, m]))
