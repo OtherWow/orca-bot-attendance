@@ -12,7 +12,7 @@ Hover over a node or focus it with Tab to highlight its upstream and downstream 
 
 **Overview** now groups **Active**, **Needs you** and **Unread** in one card. The status badges and **Expand** or **Collapse** button stay at the top. **Customize** moved to the board toolbar and stays available when the chart is collapsed. In Gantt, hover over a bot’s name or focus it with Tab to see up to three compact rows of live activity. Click a local activity to jump to its window.
 
-The plugin keeps the task titles, session names and links it reads for these views in memory only. It never writes them to `storage.json`. Topology and member profiles require no additional permissions. Local workflows use `workspace:read` to identify the current chat.
+Topology and member profiles show task titles for workers linked to a bot on a paired host. If the host provides no title, the label is **Worker**. The plugin keeps these titles, session names and links in memory only. It never writes them to `storage.json`. Topology and member profiles require no additional permissions. Local workflows use `workspace:read` to identify the current chat.
 
 ## Interface language
 

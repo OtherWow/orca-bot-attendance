@@ -3512,6 +3512,7 @@ async function sync(manual = false, open = false) {
       const saved = await unpack(await orca.storage.get('attendance.v1'))
       delete saved.activeItems
       delete saved.sessionMeta
+      delete saved.peerWorkerTitles
       if (n === revision && saved.at >= book.at) book = saved
     } catch {
       /* preserve last good view */

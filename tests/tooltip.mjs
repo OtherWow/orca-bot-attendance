@@ -5,7 +5,7 @@ import { deflateRawSync } from 'node:zlib'
 import { findChrome } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { dictionaries } from '../src/i18n.ts'
-import { empty } from '../src/model.ts'
+import { empty, peerWorkerKey } from '../src/model.ts'
 
 // Use the real timeline projection and hit tests with isolated Beijing-time records.
 const at = (time) => (typeof time === 'number' ? time : Date.parse('2026-12-16T' + time + '+08:00'))
@@ -125,6 +125,24 @@ const live = {
   }
 }
 const peer = { ...book.bots[0], host: 'peer', id: 'peer/echo', name: 'Echo' }
+const peerTitles = [
+  '校对发布说明',
+  '检查 <input> 和按钮的键盘顺序',
+  '复核窄面板中的状态标签、长任务名、主机标识与一小时以上的运行计时'
+]
+const peerRuns = peerTitles.map((_, i) => ({
+  ...branch('worker-' + i, i ? 401 : 3660),
+  bot: peer.id,
+  worker: true
+}))
+const peerLive = {
+  ...empty(),
+  at: now,
+  bots: [peer],
+  hostNames: { peer: 'Windows' },
+  sessions: peerRuns,
+  peerWorkerTitles: Object.fromEntries(peerRuns.map((s, i) => [peerWorkerKey(s), peerTitles[i]]))
+}
 const local = { ...book.bots[0], id: 'local/iris', name: 'Iris' }
 const globalLive = {
   ...live,
@@ -467,6 +485,29 @@ try {
       await page.click('#refresh')
       await page.locator('#refresh:enabled').waitFor()
     }
+    await load(peerLive)
+    await member.hover()
+    await card.locator('.profile-live-list').waitFor()
+    assert.deepEqual(await card.locator('.live-name').allTextContents(), peerTitles)
+    assert.equal(await card.locator('.profile-live-row[data-jump-kind], .live-name input').count(), 0)
+    await page.mouse.move(1, 1)
+    await mode('topology').click()
+    if (width < 673) await page.click('#topoDirBtn')
+    const peerNodes = stage.locator('.topo-node.topo-worker')
+    assert.deepEqual(await peerNodes.locator('.topo-name').allTextContents(), peerTitles)
+    assert.equal(await stage.locator('.topo-edge-group.topo-executes').count(), 3)
+    assert.equal(await stage.locator('.topo-chat, .topo-name input, [data-jump-kind]').count(), 0)
+    assert.equal(await peerNodes.getByText('子任务 · 运行中', { exact: true }).count(), 3)
+    assert.equal(await peerNodes.last().getAttribute('title'), peerTitles[2] + ' · 运行中')
+    await checkTip(view)
+    if (width === 280 || width === 1080) {
+      await page.screenshot({
+        path: '.dev/peer-titles-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
+      })
+    }
+    if (width < 673) await page.click('#topoDirBtn')
+    await mode('gantt').click()
     await load(live)
     await member.hover()
     await card.locator('.profile-live-list').waitFor()

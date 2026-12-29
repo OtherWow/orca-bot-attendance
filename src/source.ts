@@ -9,6 +9,7 @@ import {
   RETENTION,
   UNREAD_WINDOW,
   isFolderColor,
+  peerWorkerKey,
   validTime,
   type Bot,
   type BotFolder,
@@ -221,7 +222,14 @@ export type LocalTurn = {
   last: string
   at: number
 }
-type Agent = Point & { childWorking?: boolean; parent?: string; sid: string; pane: string; agent: string }
+type Agent = Point & {
+  childWorking?: boolean
+  parent?: string
+  taskTitle?: string
+  sid: string
+  pane: string
+  agent: string
+}
 type Workspace = { host: string; id: string; home: boolean; bot: string; group: string; agents: Agent[] }
 export type PeerEnv = { id: string; name: string }
 export type Page = {
@@ -331,7 +339,7 @@ export function applyDirectory(bots: Bot[], names: Page['hostNames'], entries?: 
   }
 }
 
-function projectAgents(rawAgents: unknown): Agent[] {
+function projectAgents(rawAgents: unknown, ownerChat: string, outside: boolean): Agent[] {
   if (!Array.isArray(rawAgents)) return []
   const result: Agent[] = []
   for (const item of rawAgents) {
@@ -348,12 +356,22 @@ function projectAgents(rawAgents: unknown): Agent[] {
       continue
     const main = asObj(a.mainAgent)
     const children = Array.isArray(a.children) ? a.children : []
+    const state = (main?.state ?? a.state) as Point['state']
+    // Bot-owned project worktrees bypass attachWorkers. Verify both ends of the
+    // parent link before treating a structured chat as a dispatched task.
+    const parent = ownerChat && sessionFromPane(cleanText(a.parentPaneKey))
+    const validPane = sessionFromPane(pane) === sid
+    const linked = validPane && parent && parent !== sid && parent === ownerChat
+    const live = state === 'working' || state === 'waiting' || state === 'blocked'
+    const taskTitle = live && (linked || (outside && validPane)) ? shortTitle(a.taskTitle) : ''
     result.push({
       sid,
       pane,
+      ...(linked ? { parent } : {}),
+      ...(taskTitle ? { taskTitle } : {}),
       agent: typeof a.agentType === 'string' ? a.agentType : '',
       childWorking: children.some((c) => asObj(c)?.state === 'working'),
-      state: (main?.state ?? a.state) as Point['state'],
+      state,
       at: (main?.stateStartedAt ?? a.stateStartedAt) as number,
       outcome: typeof main?.outcome === 'string' ? main.outcome : ''
     })
@@ -411,7 +429,9 @@ export function projectWorktreePage(raw: unknown): Page {
     const host = typeof w.hostId === 'string' ? w.hostId : ''
     const worktreeId = typeof w.worktreeId === 'string' ? w.worktreeId : ''
     const bot = typeof w.bot === 'string' ? w.bot : ''
-    const agents = projectAgents(w.agents)
+    const home = w.botHome === true
+    const ownerChat = bot && !home && worktreeId ? cleanText(asObj(w.botOwner)?.originChatSessionId) : ''
+    const agents = projectAgents(w.agents, ownerChat, !bot && !!worktreeId)
     if (!bot) {
       for (const agent of agents) {
         outside.push({ ...agent, host, workspace: worktreeId })
@@ -425,7 +445,6 @@ export function projectWorktreePage(raw: unknown): Page {
           : ''
         : ''
     if (bot || group !== '') {
-      const home = w.botHome === true
       rows.push({
         host,
         id: home || group !== '' ? worktreeId : '',
@@ -1565,6 +1584,7 @@ export function attachWorkers(data: Page, host: string, links: Binding[]) {
       at: a.at,
       outcome: a.outcome,
       childWorking: a.childWorking,
+      ...(a.taskTitle ? { taskTitle: a.taskTitle } : {}),
       parent: id
     })
     used.add(a.sid)
@@ -1711,6 +1731,7 @@ export function assemble(input: Inputs, now: number): Sample {
   const bots: Bot[] = [],
     groups: Group[] = []
   const liveOnly: import('./model.ts').Identity[] = []
+  const peerWorkerTitles: Record<string, string> = {}
   const signals: Signal[] = [],
     history: Sample['turns'] = []
   if (!page || !hosts.size) warnings.push('主机状态不可用')
@@ -1820,6 +1841,8 @@ export function assemble(input: Inputs, now: number): Sample {
       if (a.parent) {
         id.sid = a.sid
         Object.assign(id, { worker: true })
+        if (bot.host !== 'local' && a.state !== 'done' && a.taskTitle)
+          peerWorkerTitles[peerWorkerKey(id)] = a.taskTitle
       }
       if (a.childWorking && a.state !== 'working' && covered(bot.host)) liveOnly.push({ ...id, worker: true })
       if (a.state === 'done' && a.outcome === 'unconfirmed') {
@@ -1876,6 +1899,7 @@ export function assemble(input: Inputs, now: number): Sample {
     ...(Array.isArray(input.folders) ? { folders: input.folders } : {}),
     signals,
     liveOnly,
+    ...(Object.keys(peerWorkerTitles).length ? { peerWorkerTitles } : {}),
     turns: history,
     warnings: [...new Set(warnings)],
     complete:

@@ -106,6 +106,7 @@ export type Sample = {
   groups: Group[]
   folders?: BotFolder[]
   liveOnly?: Identity[]
+  peerWorkerTitles?: Record<string, string>
   signals: Signal[]
   turns: Turn[]
   warnings: string[]
@@ -134,6 +135,7 @@ export type Book = {
   unreadReplies?: UnreadReply[]
   activeItems?: BotTask[]
   sessionMeta?: Record<string, SessionMeta>
+  peerWorkerTitles?: Record<string, string>
   at: number
   warnings: string[]
 }
@@ -181,6 +183,8 @@ export function primaryFolderId(book: FolderBook, bot: Bot): string {
   return botFoldersFor(book, bot)[0]?.id ?? ''
 }
 export const same = (a: Identity, b: Identity) => a.bot === b.bot && a.sid === b.sid
+// Peer Bot ids already include the host. Session ids alone can repeat across machines.
+export const peerWorkerKey = (s: Identity) => s.bot + '/' + s.sid
 export const isWait = (s: string) => s === 'waiting' || s === 'blocked'
 export const validTime = (n: number, now: number) => Number.isSafeInteger(n) && n > 0 && n <= now
 export const origin = ({ bot, sid, group, worker }: Identity) => ({
@@ -208,6 +212,8 @@ export function observe(book: Book, p: Signal, now: number) {
     if (old.at === p.at && !repeat && priority[p.state] <= priority[old.state]) return false
     const gap = old.lost || now - old.seen > ttl(book, old.bot)
     if (repeat && (!gap || p.state === 'done')) {
+      // A stored session may predate worker detection. Keep the original timer.
+      if (p.worker) old.worker = true
       old.seen = now
       old.lost = false
       return true

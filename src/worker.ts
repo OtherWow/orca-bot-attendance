@@ -69,8 +69,8 @@ function panelFilters(raw: JsonValue) {
 export const persistable = (b: Book): Book => {
   const stripNeeds = !!b.needsYou?.some((n) => n.title !== undefined)
   const stripReplies = !!b.unreadReplies?.some((r) => r.title !== undefined)
-  if (!stripNeeds && !stripReplies && !b.activeItems && !b.sessionMeta) return b
-  const { activeItems: _items, sessionMeta: _meta, ...ledger } = b
+  if (!stripNeeds && !stripReplies && !b.activeItems && !b.sessionMeta && !b.peerWorkerTitles) return b
+  const { activeItems: _items, sessionMeta: _meta, peerWorkerTitles: _peerTitles, ...ledger } = b
   return {
     ...ledger,
     ...(stripNeeds ? { needsYou: b.needsYou!.map(({ title: _title, ...rest }) => rest) } : {}),
@@ -90,6 +90,7 @@ export function restore(value: unknown): Book {
   delete b.liveOnly
   delete b.activeItems
   delete b.sessionMeta
+  delete b.peerWorkerTitles
   delete b.unreadHistory
   if (b.folders !== undefined && !Array.isArray(b.folders)) delete b.folders
   // Keep a recent observation only when the very first fresh sample proves
@@ -199,13 +200,14 @@ export function start(
       book.pauses?.length,
       book.sessions
         .filter((s) => s.state !== 'done')
-        .map((s) => [s.sid, s.at, s.state, s.lost, s.gaps?.length, s.retries]),
+        .map((s) => [s.sid, s.at, s.state, s.worker, s.lost, s.gaps?.length, s.retries]),
       book.bots.map((b) => [b.id, b.botId, b.name, b.ok, b.model, b.effort, b.paused, b.specialty]),
       book.groups,
       book.folders,
       book.hostNames,
       book.dispatchIssue,
-      book.liveOnly?.map((s) => [s.bot, s.sid]),
+      book.liveOnly?.map((s) => [s.bot, s.sid, s.worker]),
+      Object.entries(book.peerWorkerTitles ?? {}).sort(([a], [b]) => a.localeCompare(b)),
       book.activeItems?.map((i) => [i.uid, i.status, i.dispatches?.length ?? 0, i.title, i.group, i.chatId]),
       Object.entries(book.sessionMeta ?? {})
         .sort(([a], [b]) => a.localeCompare(b))

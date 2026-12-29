@@ -2141,6 +2141,22 @@ test('independent work needs both dispatched identities, host, workspace and val
   }
   assert.equal(attachWorkers(linked('done', t, 'working', t + 5), 'local', [binding]).size, 0)
 })
+test('only a verified independent dispatch contributes a paired worker title', () => {
+  const b = empty()
+  const p = linked('done', t, 'working', t + 5)
+  p.outside![0].taskTitle = 'Verify the release'
+  assert.equal(attachWorkers(p, remoteHost, [{ ...binding, parent: other }]).size, 0)
+  syncPeers(b, p, t + 10)
+  assert.equal(b.peerWorkerTitles, undefined)
+  assert.equal(attachWorkers(p, remoteHost, [binding]).size, 1)
+  syncPeers(b, p, t + 20)
+  const lane = buildBotTopology(row(b, t + 20), b, '', t + 20)!
+  assert.deepEqual(
+    lane.execs.map((e) => [e.kind, e.name]),
+    [['worker', 'Verify the release']]
+  )
+  assert.equal(persistable(b).peerWorkerTitles, undefined)
+})
 test('two parent turns and one overlapping dispatch stay one Bot until final settlement', () => {
   const b = empty()
   local(b, [], t)
@@ -2981,6 +2997,145 @@ test('in-memory CLI projections match closed schemas including Windows group pat
   assert.equal(pulse[0].kind, 'chat')
   assert.equal(pulse[1].sid, uid)
   assert.equal(pulse[1].kind, 'terminal')
+})
+
+function peerWorktreeSample(host: string, titles: string[], parent = solo) {
+  const pane = (id: string) => 'structured-agent-session-' + id + ':11'
+  const agent = (id: string) => ({
+    orcaSessionId: id,
+    paneKey: pane(id),
+    agentType: 'codex',
+    mainAgent: { state: 'working', stateStartedAt: t },
+    prompt: 'excluded prompt',
+    lastAssistantMessage: 'excluded reply',
+    toolInput: 'excluded tool input'
+  })
+  return projectWorktreePage({
+    ok: true,
+    result: {
+      hostScope: { hostIds: [host], omittedHostIds: [] },
+      truncated: false,
+      worktrees: [
+        {
+          hostId: host,
+          worktreeId: 'folder:peer',
+          bot: 'Peer',
+          botHome: true,
+          agents: [{ ...agent(solo), mainAgent: { state: 'done', stateStartedAt: t } }]
+        },
+        ...titles.map((taskTitle, i) => ({
+          hostId: host,
+          worktreeId: 'repo::C:/example/project-' + i,
+          workspaceKind: 'git',
+          bot: 'Peer',
+          botOwner: { originChatSessionId: solo },
+          agents: [
+            {
+              ...agent(testId(i + 7)),
+              parentPaneKey: pane(parent),
+              taskTitle,
+              conversationName: 'excluded chat label',
+              displayName: 'excluded display name'
+            }
+          ]
+        }))
+      ]
+    }
+  })
+}
+
+test('paired Bot worktrees keep three distinct live tasks and their titles across local refreshes', async () => {
+  const titles = ['Review  filters', 'Run\nchecks', 'Verify UI']
+  const page = await collectPage(
+    async () => ({ hosts: ['local'], omitted: [remoteHost], partial: false, rows: [] }),
+    async () => [{ id: solo, name: 'Example Windows' }],
+    async () => peerWorktreeSample('local', titles)
+  )
+  assert.equal(JSON.stringify(page).includes('excluded'), false)
+  const b = empty()
+  const topology = () => {
+    const bot = b.bots.find((x) => x.host === remoteHost)!
+    return buildBotTopology(describe(b, bot, '', b.at), b, '', b.at)!
+  }
+  syncPeers(b, page, t + 400)
+  const first = topology()
+  assert.equal(first.bot.activeCount, 3)
+  assert.deepEqual(
+    first.execs.map((e) => e.name),
+    ['Review filters', 'Run checks', 'Verify UI']
+  )
+  assert.ok(first.execs.every((e) => e.kind === 'worker' && e.since === t && !e.jump))
+  assert.equal(new Set(first.execs.map((e) => e.id)).size, 3)
+  syncLocal(b, dispatchedInput(), t + 500)
+  assert.deepEqual(topology().execs, first.execs)
+  assert.equal(b.sessionMeta![uid].title, 'Private worker')
+  const { deflateRawSync } = await import('node:zlib')
+  for (const saved of [persistable(b), restore(deflateRawSync(JSON.stringify(b)).toString('base64'))]) {
+    assert.equal(JSON.stringify(saved).includes('Review filters'), false)
+  }
+  syncPeers(b, peerWorktreeSample(remoteHost, ['Renamed', '', 'x'.repeat(100)]), t + 600)
+  assert.deepEqual(
+    topology().execs.map((e) => e.name),
+    ['Renamed', 'Worker', 'x'.repeat(80)]
+  )
+  syncPeers(b, null, t + 700)
+  assert.equal(JSON.stringify(b).includes('Renamed'), false)
+})
+
+test('paired titles follow pending workers and disappear on settlement', () => {
+  const b = empty()
+  const p = peerWorktreeSample(remoteHost, ['Verify UI'])
+  syncPeers(b, p, t + 10)
+  const agent = p.rows[1].agents[0]
+  Object.assign(agent, { state: 'waiting', at: t + 20 })
+  syncPeers(b, p, t + 30)
+  const waiting = buildBotTopology(row(b, t + 30), b, '', t + 30)!
+  assert.equal(waiting.execs[0].name, 'Verify UI')
+  assert.equal(waiting.execs[0].status, 'waiting')
+  Object.assign(agent, { state: 'done', at: t + 40 })
+  syncPeers(b, p, t + 50)
+  assert.equal(b.peerWorkerTitles, undefined)
+  assert.equal(buildBotTopology(row(b, t + 50), b, '', t + 50), null)
+  assert.equal(JSON.stringify(b).includes('Verify UI'), false)
+})
+
+test('a title alone or a mismatched parent cannot turn a chat into a worker', () => {
+  const b = empty()
+  const invalid = peerWorktreeSample(remoteHost, ['Wrong owner'], other)
+  syncPeers(b, invalid, t + 10)
+  const first = buildBotTopology(row(b, t + 10), b, '', t + 10)!
+  assert.equal(first.execs[0].kind, 'chat')
+  assert.equal(JSON.stringify(first).includes('Wrong owner'), false)
+  // A pre-upgrade ledger may already contain this exact active session.
+  syncPeers(b, peerWorktreeSample(remoteHost, ['Confirmed task']), t + 20)
+  const fixed = buildBotTopology(row(b, t + 20), b, '', t + 20)!
+  assert.equal(fixed.execs.length, 1)
+  assert.equal(fixed.execs[0].kind, 'worker')
+  assert.equal(fixed.execs[0].name, 'Confirmed task')
+  assert.equal(fixed.execs[0].since, t)
+})
+
+test('peer task names cannot cross hosts even when Bot, workspace and session ids match', () => {
+  const second = 'runtime:' + uid
+  const firstPage = peerWorktreeSample(remoteHost, ['From A'])
+  const secondPage = peerWorktreeSample(second, ['From B'])
+  const b = empty()
+  syncPeers(
+    b,
+    { ...firstPage, hosts: [remoteHost, second], rows: [...firstPage.rows, ...secondPage.rows] },
+    t
+  )
+  const lanes = buildGlobalTopology(
+    b.bots.map((bot) => describe(b, bot, '', t)),
+    b,
+    '',
+    t
+  ).lanes
+  assert.equal(lanes.length, 2)
+  for (const lane of lanes) {
+    assert.equal(lane.execs[0].name, lane.bot.host === remoteHost ? 'From A' : 'From B')
+    assert.equal(lane.execs[0].jump, undefined)
+  }
 })
 
 test('querySqlite executes read-only WAL queries with json_each, ->> and Windows workspace bindings', async () => {

@@ -468,6 +468,8 @@ export function syncPeers(
     data.complete = false
   }
   b.liveOnly = (data.liveOnly ?? []).map((id) => ({ ...id, seen: now }))
+  if (data.peerWorkerTitles) b.peerWorkerTitles = data.peerWorkerTitles
+  else delete b.peerWorkerTitles
   // Keep unpaired sessions at their last observed instant until normal retention expires.
   const retained: Session[] = []
   const sessions: Session[] = []

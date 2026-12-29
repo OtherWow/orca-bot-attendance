@@ -1,5 +1,5 @@
 import { english } from './i18n.ts'
-import type { Book, BotTask, Identity, Row, Session } from './model.ts'
+import { peerWorkerKey, type Book, type BotTask, type Identity, type Row, type Session } from './model.ts'
 
 type Jump = { kind: 'group'; groupId: string } | { kind: 'chat'; botId: string; chatId: string }
 type Root = {
@@ -107,7 +107,7 @@ export function buildBotTopology(
     }
     const group = s.group && s.group !== '?'
     const name = s.worker
-      ? displayName(meta?.title) || ui.t('topoWorker')
+      ? displayName(local ? meta?.title : book.peerWorkerTitles?.[peerWorkerKey(s)]) || ui.t('topoWorker')
       : group
         ? displayName(book.groups.find((g) => g.id === s.group)?.name) || ui.t('topoGroupChat')
         : displayName(meta?.title) || ui.t('topoDirectChat')
