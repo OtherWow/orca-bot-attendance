@@ -6,7 +6,6 @@ import {
   layoutGlobalTopology,
   topologyDirection,
   type BotTopology,
-  type FoldedBot,
   type TopoEdge,
   type TopoNode
 } from './topology.ts'
@@ -1978,13 +1977,22 @@ function renderLiveList(topo: BotTopology, signature: string) {
     : ''
   return `<div class="profile-live-list" data-topo-sig="${esc(signature)}">${rows.join('')}${more}</div>`
 }
-function topoNode(node: TopoNode, style: string, control = '') {
+type PlacedNode = ReturnType<typeof layoutGlobalTopology>['nodes'][number]
+function topoNode(node: PlacedNode, disclosure?: { count: number; open: boolean }) {
+  const style = `left:${node.x}px;top:${node.y}px;width:${node.w}px;height:${node.h}px`
   const root = node.kind === 'bot'
   const task = node.kind === 'task'
   const status = root ? node.state : node.status
   const label = root ? labelText(status) : t(topoStatuses[node.status])
+  const toggle = root && disclosure?.count
+    ? `type="button" data-tabs-for="${esc(node.botId)}" aria-expanded="${disclosure.open}" aria-controls="${node.id}-tabs"`
+    : ''
+  const compact = disclosure && !disclosure.open ? ' topo-compact' : ''
+  const control = disclosure?.count
+    ? `<span class="topo-open-count">${esc(t('topoOpenCount', { count: disclosure.count }))}${icon('down')}</span>`
+    : ''
   const action = root
-    ? ''
+    ? toggle
     : !task && node.reply
       ? `type="button" ${jumpAttrsForReply(node.reply)}`
       : jumpAttrs(node.jump)
@@ -1995,7 +2003,7 @@ function topoNode(node: TopoNode, style: string, control = '') {
   const tabTag = tab ? `<span class="topo-tab">${esc(tabLabel)}</span>` : ''
   const tag = action ? 'button' : 'div'
   // Only lane roots receive keyboard focus. A folded Bot can have its own tab toggle.
-  const attrs = action || (style ? 'tabindex="0"' : '')
+  const attrs = action || (!disclosure ? 'tabindex="0"' : '')
   const botKey = root ? ` data-topo-bot="${esc(node.botId)}"` : ''
   const prefix = root
     ? avatar(book.bots.find((b) => b.id === node.botId))
@@ -2023,7 +2031,7 @@ function topoNode(node: TopoNode, style: string, control = '') {
     ? t(node.jump ? 'topoItemChat' : 'topoMissingChat')
     : !root && node.jump && t('topoJumpHint')
   const title = [node.name, label, pending, tabLabel, hint].filter(Boolean).join(' · ')
-  return `<${tag} ${attrs} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"${botKey}${taskKey}${tabAttrs}
+  return `<${tag} ${attrs} class="topo-node topo-${node.kind}${compact}" data-topo-id="${node.id}"${botKey}${taskKey}${tabAttrs}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
     <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}${control}</span>
@@ -2033,7 +2041,7 @@ function topoEdge(edge: TopoEdge, index: number) {
   const { from, to, d, kind, status, x1, y1 } = edge
   const tone = status === 'idle' || status === 'unknown' ? ' idle'
     : status === 'waiting' || status === 'blocked' ? ' paused' : ''
-  const id = 'topo-path-' + index
+  const id = 'topo-path-' + from + '-' + to
   const marker = kind === 'owns' ? ' marker-end="url(#topo-arrow)"' : ''
   const pulse =
     status === 'working' && kind !== 'owns'
@@ -2043,25 +2051,53 @@ function topoEdge(edge: TopoEdge, index: number) {
     <path id="${id}" d="${d}"${marker}/><circle r="2" cx="${x1}" cy="${y1}"/>${pulse}</g>`
 }
 const expandedTabs = new Set<string>()
-function foldedBots(group: 'idle' | 'unknown', bots: FoldedBot[]) {
-  if (!bots.length) return ''
+function topologySection(
+  graph: ReturnType<typeof buildGlobalTopology>,
+  direction: 'LR' | 'TB',
+  containerWidth: number,
+  group?: 'idle' | 'unknown'
+) {
+  const bots = group ? graph[group] : undefined
+  if (!(bots ?? graph.lanes).length) return ''
+  const { width, height, headers, nodes, edges, dividers } = layoutGlobalTopology(
+    graph, direction, containerWidth, group && { group, expanded: expandedTabs }
+  )
+  const labels = headers.map(
+    ({ tier, x, y, w }) => `<span class="topo-tier" style="left:${x}px;top:${y}px;width:${w}px">${t(topoTiers[tier])}</span>`
+  )
+  // Each lane starts with its Bot. Keep the disclosure and its associated
+  // list adjacent in the keyboard order, including on narrow screens.
+  let cursor = 0
+  const cards = bots
+    ? bots.map((bot) => {
+        const root = nodes[cursor++]
+        const count = bot.openTabs?.length ?? 0
+        const open = !!count && expandedTabs.has(bot.botId)
+        const card = topoNode(root, { count, open })
+        if (!count) return card
+        const chats = open ? nodes.slice(cursor, cursor + count).map((n) => topoNode(n)).join('') : ''
+        if (open) cursor += count
+        return card +
+          `<div id="${root.id}-tabs" class="topo-open-list" role="group" aria-label="${esc(bot.name)}"${open ? '' : ' hidden'}>${chats}</div>`
+      }).join('')
+    : nodes.map((n) => topoNode(n)).join('')
+  const marker = group ? '' : `<defs><marker id="topo-arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0 L5 3 L0 6 Z" stroke="none" fill="currentColor"/></marker></defs>`
+  const canvas = `<div class="topo-canvas${group ? '' : ' topo-stage'}" data-direction="${direction}" style="width:${width}px;height:${height}px">
+    ${labels.join('')}
+    ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
+    <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
+      ${marker}
+      ${edges.map(topoEdge).join('')}
+    </svg>
+    ${cards}
+  </div>`
+  if (!group) return canvas
   const expanded = topoView.querySelector<HTMLDetailsElement>(`details[data-group="${group}"]`)?.open
-  const title = t(group === 'idle' ? 'topoIdleBots' : 'topoUnknownBots', { count: bots.length })
-  const cards = bots.map((bot, i) => {
-    const id = group + '-' + i
-    const tabs = bot.openTabs
-    if (!tabs?.length) return topoNode({ ...bot, id }, '')
-    const open = expandedTabs.has(bot.botId)
-    const count = t('topoOpenCount', { count: tabs.length })
-    const control = `<button type="button" class="topo-open-count" data-tabs-for="${esc(bot.botId)}"
-      aria-label="${esc(bot.name + ' · ' + count)}" aria-controls="${id}-tabs" aria-expanded="${open}">${esc(count)}${icon('down')}</button>`
-    const list = open ? tabs.map((tab) => topoNode({ ...tab, id: id + '-' + tab.id }, '')).join('') : ''
-    return topoNode({ ...bot, id }, '', control) +
-      `<div id="${id}-tabs" class="topo-grid topo-open-list" role="group" aria-label="${esc(bot.name)}"${open ? '' : ' hidden'}>${list}</div>`
-  }).join('')
-  return `<details class="topo-roster" data-group="${group}"${expanded ? ' open' : ''}>
+  const title = t(group === 'idle' ? 'topoIdleBots' : 'topoUnknownBots', { count: graph[group].length })
+  return `<details class="topo-roster" data-group="${group}" style="width:${width}px"${expanded ? ' open' : ''}>
     <summary data-roster="${group}">${icon('down')}${esc(title)}</summary>
-    <div class="topo-grid">${cards}</div>
+    ${canvas}
   </details>`
 }
 function renderTopology(rows: Row[]) {
@@ -2084,28 +2120,12 @@ function renderTopology(rows: Row[]) {
       <span>${t('topoEmptyHint')}</span><button type="button" data-switch-view="gantt">${t('topoSwitchToGantt')}</button></div>`
     return
   }
-  const { width, height, headers, nodes, edges, dividers } = layoutGlobalTopology(
-    graph,
-    direction,
-    containerWidth
-  )
-  const position = (x: number, y: number, w: number) => `left:${x}px;top:${y}px;width:${w}px`
-  const labels = headers.map(
-    ({ tier, x, y, w }) => `<span class="topo-tier" style="${position(x, y, w)}">${t(topoTiers[tier])}</span>`
-  )
   const focusable = 'button, summary, [data-topo-bot][tabindex]'
   const focused = topoView.querySelector<HTMLElement>(`:is(${focusable}):focus`)
-  const stage = graph.lanes.length ? `<div class="topo-stage" data-direction="${direction}" style="width:${width}px;height:${height}px">
-    ${labels.join('')}
-    ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
-    <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
-      <defs><marker id="topo-arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
-        <path d="M0 0 L5 3 L0 6 Z" stroke="none" fill="currentColor"/></marker></defs>
-      ${edges.map(topoEdge).join('')}
-    </svg>
-    ${nodes.map((n) => topoNode(n, position(n.x, n.y, n.w) + ';height:' + n.h + 'px')).join('')}
-  </div>` : ''
-  topoView.innerHTML = stage + foldedBots('unknown', graph.unknown) + foldedBots('idle', graph.idle)
+  topoView.innerHTML =
+    topologySection(graph, direction, containerWidth) +
+    topologySection(graph, direction, containerWidth, 'unknown') +
+    topologySection(graph, direction, containerWidth, 'idle')
   if (focused) {
     // A chat and several item cards can all open the same window.
     const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'topoTask', 'roster', 'tabsFor']
@@ -2888,10 +2908,15 @@ tip.addEventListener('pointerleave', () => {
   if (!pinned && (interactiveMode || hot)) scheduleDismiss()
 })
 function highlightTopology(node: HTMLElement | null) {
-  const stage = topoView.querySelector<HTMLElement>('.topo-stage')
-  if (!stage) return
+  const stage = node?.classList.contains('topo-compact') ? null : node?.closest<HTMLElement>('.topo-canvas')
+  const previous = topoView.querySelector<HTMLElement>('.topo-canvas.has-topo-focus')
+  if (previous && previous !== stage) {
+    previous.classList.remove('has-topo-focus')
+    previous.querySelectorAll('.is-topo-active').forEach((el) => el.classList.remove('is-topo-active'))
+  }
+  if (!stage || !node) return
   const edges = Array.from(stage.querySelectorAll<SVGGElement>('.topo-edge-group'))
-  const id = node && stage.contains(node) ? node.dataset.topoId : undefined
+  const id = node.dataset.topoId
   const active = new Set<string>()
   if (id) {
     // Traverse each direction separately so reaching the Bot never activates siblings.
@@ -3017,8 +3042,19 @@ function handleInteractiveAction(e: MouseEvent) {
   }
   if (el.dataset.tabsFor) {
     const bot = el.dataset.tabsFor
-    if (!expandedTabs.delete(bot)) expandedTabs.add(bot)
+    const opening = !expandedTabs.delete(bot)
+    if (opening) expandedTabs.add(bot)
+    const target = el.getAttribute('aria-controls')
     renderTopology(visibleRows)
+    // Near the bottom, reveal the first connected chat without scrolling
+    // the rest of the panel or moving focus off the disclosure.
+    if (opening && target) {
+      const chat = document.getElementById(target)?.querySelector('.topo-chat')
+      if (chat) {
+        const bottom = chat.getBoundingClientRect().bottom - topoView.getBoundingClientRect().bottom
+        if (bottom > 0) topoView.scrollTop += bottom + 6
+      }
+    }
     return true
   }
   if (el.dataset.openNeedsDrawer) {

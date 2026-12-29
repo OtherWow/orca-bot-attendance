@@ -3721,6 +3721,58 @@ test('switching workspaces keeps all tabs of busy Bots, collapses idle sets and 
   assert.equal(buildGlobalTopology(rows, b, a.group, t).lanes.length, 0)
 })
 
+test('folded Bots line up with live lanes and only draw the requested open chats', () => {
+  const book = empty()
+  syncLocal(book, input(), t)
+  const first = row(book, t)
+  const other = { ...first, bot: { ...first.bot, id: 'local/second' } }
+  const active = { ...first, bot: { ...first.bot, id: 'local/active' } }
+  const many = Array.from({ length: 38 }, (_, i) => ({
+    bot: first.bot.id, sid: 'chat-' + i, homeChat: i === 0
+  }))
+  book.openChats = [
+    ...many,
+    { bot: other.bot.id, sid: 'another', homeChat: true },
+    { bot: active.bot.id, sid: 'selected', homeChat: true, current: true }
+  ]
+  for (const tasks of [false, true]) {
+    book.activeItems = tasks
+      ? [{ bot: active.bot.id, chatId: 'selected', group: '', status: 'needs_you', uid: 'item', number: 1 }]
+      : []
+    const graph = buildGlobalTopology([first, other, active], book, '', t)
+    assert.equal(graph.idle.length, 2)
+    for (const direction of ['LR', 'TB'] as const) {
+      const width = direction === 'LR' ? 800 : 260
+      const live = layoutGlobalTopology(graph, direction, width)
+      const layout = (...ids: string[]) =>
+        layoutGlobalTopology(graph, direction, width, { group: 'idle', expanded: new Set(ids) })
+      const closed = layout()
+      assert.equal(closed.nodes.length, 2)
+      assert.equal(closed.edges.length, 0)
+      const [a, b] = closed.nodes
+      assert.equal(a.x, b.x)
+      assert.ok(b.y > a.y + a.h)
+      const opened = layout(first.bot.id)
+      const [root, ...rest] = opened.nodes
+      assert.equal(opened.width, live.width)
+      assert.equal(root.x, live.nodes[0].x)
+      assert.equal(root.y, a.y)
+      assert.equal(rest.length, 39)
+      assert.equal(opened.edges.length, 38)
+      assert.ok(opened.edges.every((e, i) => e.from === root.id && e.to === rest[i].id &&
+        e.kind === 'chat' && e.status === 'idle'))
+      assert.ok(rest.slice(0, 38).every((n) => n.x === live.nodes[1].x &&
+        n.x + n.w <= opened.width && n.y + n.h <= opened.height))
+      assert.ok(rest.at(-1)!.y >= rest[37].y + rest[37].h)
+      assert.equal(layout(first.bot.id, other.bot.id).edges.length, 39)
+      assert.equal(layout(other.bot.id).edges.length, 1)
+      const all = [...live.nodes, ...opened.nodes]
+      assert.equal(new Set(all.map((n) => n.id)).size, all.length)
+      assert.equal(graph.execs, 0)
+    }
+  }
+})
+
 test('current split workspace tabs override a stale legacy snapshot and follow the selected tab group', async () => {
   await withProfile(async (db, _file, { source }) => {
     db.exec(`

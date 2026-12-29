@@ -293,7 +293,23 @@ export function topologyDirection(graph: GlobalTopology, containerWidth: number)
   return containerWidth >= topologyColumns(graph).width ? 'LR' : 'TB'
 }
 
-export function layoutGlobalTopology(graph: GlobalTopology, direction: 'LR' | 'TB', containerWidth: number) {
+export function layoutGlobalTopology(
+  graph: GlobalTopology,
+  direction: 'LR' | 'TB',
+  containerWidth: number,
+  roster?: { group: 'idle' | 'unknown'; expanded: ReadonlySet<string> }
+) {
+  // Folded sections use the same columns as the live lanes. Expanding a Bot
+  // changes only its visible branches, never the counts or live ordering.
+  const lanes: BotTopology[] = roster
+    ? graph[roster.group].map(({ openTabs, ...bot }) => ({
+        bot,
+        tasks: [],
+        execs: roster.expanded.has(bot.botId) ? openTabs ?? [] : [],
+        overflowTasks: 0,
+        overflowExecs: 0
+      }))
+    : graph.lanes
   const vertical = direction === 'TB'
   const { widths, gap, pad, width: horizontalWidth } = topologyColumns(graph)
   const width = vertical ? Math.max(244, Math.min(520, containerWidth - 24)) : horizontalWidth
@@ -307,14 +323,26 @@ export function layoutGlobalTopology(graph: GlobalTopology, direction: 'LR' | 'T
   const tiers: Tier[] = ['bot', 'exec']
   if (graph.tasks) tiers.push('tasks')
   let height = 0
-  if (!vertical && graph.lanes.length) {
+  if (!roster && !vertical && lanes.length) {
     tiers.forEach((tier, i) => headers.push({ tier, x: columns[i], y: 12, w: widths[i] }))
     height = 36
   }
-  graph.lanes.forEach(({ bot, tasks, execs, overflowTasks, overflowExecs }, index) => {
+  let previousCompact = false
+  lanes.forEach(({ bot, tasks, execs, overflowTasks, overflowExecs }, index) => {
+    const prefix = (roster?.group ?? 'lane') + '-' + index + '-'
+    const compact = !!roster && !execs.length
     if (index) {
-      dividers.push(height + 9)
-      height += 18
+      const spacing = compact && previousCompact ? 4 : 18
+      dividers.push(height + spacing / 2)
+      height += spacing
+    }
+    previousCompact = compact
+    if (compact) {
+      const x = vertical ? 0 : pad
+      const rowHeight = 36
+      nodes.push({ ...bot, id: prefix + bot.id, x, y: height, w: width - 2 * x, h: rowHeight })
+      height += rowHeight
+      return
     }
     // A chat fans out to its items. Each worker converges on at most one
     // of them. Reserve the taller column once, then center the shorter one.
@@ -339,13 +367,12 @@ export function layoutGlobalTopology(graph: GlobalTopology, direction: 'LR' | 'T
     const rows = branches.reduce((n, group) => n + group.size, unlinked.length)
     const railGap = 6
     const gutter = tasks.length ? (tasks.length + 1) * railGap : 0
-    const prefix = 'lane-' + index + '-'
     const place = (node: TopoNode, row: number) => {
       const tier = node.kind === 'bot' ? 'bot' : node.kind === 'task' ? 'tasks' : 'exec'
       const col = tiers.indexOf(tier)
       const x = vertical ? (tier === 'bot' ? 0 : 24) : columns[col]
       const w = vertical ? (tier === 'bot' ? width : width - x - gutter) : widths[col]
-      if (vertical && headers.at(-1)?.tier !== tier) {
+      if (!roster && vertical && headers.at(-1)?.tier !== tier) {
         headers.push({ tier, x, w, y: height + 6 })
         height += 28
       }
@@ -369,6 +396,11 @@ export function layoutGlobalTopology(graph: GlobalTopology, direction: 'LR' | 'T
       let d: string
       if (down) {
         d = `${start} L ${x1} ${y2 - 7} Q ${x1} ${y2} ${x1 + 7} ${y2} L ${x2} ${y2}`
+      } else if (roster && rows > 4 && y2 > y1) {
+        // A single rail stays legible even with dozens of open tabs.
+        const rail = x1 + Math.round(gap / 2)
+        d = `${start} L ${rail - 7} ${y1} Q ${rail} ${y1} ${rail} ${y1 + 7}` +
+          ` L ${rail} ${y2 - 7} Q ${rail} ${y2} ${rail + 7} ${y2} L ${x2} ${y2}`
       } else if (vertical) {
         const rail = x1 + 9 + track * railGap
         d =
@@ -379,7 +411,8 @@ export function layoutGlobalTopology(graph: GlobalTopology, direction: 'LR' | 'T
       }
       edges.push({ from: from.id, to: to.id, kind, status: to.status, x1, y1, d })
     }
-    const root = place(bot, (rows - 1) / 2)
+    // Keep the disclosure in place when a long list opens.
+    const root = place(bot, roster ? 0 : (rows - 1) / 2)
     const placeRun = (run: Exec, row: number) => {
       const node = place(run, row)
       connect(root, node)
