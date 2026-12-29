@@ -7534,6 +7534,8 @@ test('reopenLocalBotChat verifies display-name-only UUID responses against lates
 import {
   associate,
   buildWorkflowCatalog,
+  workflowColumns,
+  workflowOrigin,
   workflowKind,
   lineDiff,
   simulate,
@@ -7787,6 +7789,156 @@ test('workflow chains retain pruned hops, local replies and workers, with item a
       assert.equal(historical.nodes[0].end, Date.parse('2026-01-02'))
       now = Date.parse('2026-01-02T12:00:00Z')
       assert.equal((await data.graph(chain.id)).nodes[0].status, 'working')
+    } finally {
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
+test('workflow columns follow callers through shortcuts, joins, cycles and returned messages', () => {
+  const ids = new Set(['middle', 'last', 'first', 'peer', 'worker'])
+  const edges: Graph['edges'] = [
+    { id: 'shortcut', from: 'first', to: 'last', kind: 'question', at: 2 },
+    { id: 'reply', from: 'middle', to: 'first', kind: 'reply', at: 9 },
+    { id: 'handoff', from: 'first', to: 'middle', kind: 'handoff', at: 1 },
+    { id: 'ask', from: 'middle', to: 'peer', kind: 'question', at: 3 },
+    { id: 'again', from: 'middle', to: 'peer', kind: 'question', at: 4 },
+    { id: 'continue', from: 'peer', to: 'last', kind: 'handoff', at: 5 },
+    { id: 'loop', from: 'last', to: 'first', kind: 'question', at: 6 },
+    { id: 'task', from: 'last', to: 'worker', kind: 'dispatch', at: 7 }
+  ]
+  const graph: Graph = {
+    selected: 'middle',
+    line: 'middle',
+    edges,
+    nodes: [],
+    messages: [],
+    gaps: [],
+    receiptDir: ''
+  }
+  const root = workflowOrigin(graph, ['first'])
+  assert.equal(root, 'first')
+  for (const order of [edges, [...edges].reverse()]) {
+    const levels = workflowColumns(ids, order, root)
+    assert.deepEqual(
+      ['first', 'middle', 'peer', 'last', 'worker'].map((id) => levels.get(id)),
+      [0, 1, 2, 3, 4]
+    )
+    const filtered = workflowColumns(new Set(['middle', 'peer']), order, root)
+    assert.deepEqual(
+      [...filtered],
+      [
+        ['middle', 0],
+        ['peer', 1]
+      ]
+    )
+  }
+})
+
+test('opening a middle item traces its initiating session across pruned handoffs without merging chats', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile
+      .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
+      .run(
+        JSON.stringify(
+          ['a', 'b', 'c'].map((id) => ({ id, name: id, hostId: 'local', folderWorkspaceId: id }))
+        )
+      )
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    try {
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES ('pick',1,'Pick','a','middle',100,0,'working',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data,created_at);`)
+      agent.exec(`CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+        CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES ('start','{"location":{"workspaceId":"folder:a"}}'),
+          ('via','{"location":{"workspaceId":"folder:b"}}'),('middle','{"location":{"workspaceId":"folder:a"}}'),
+          ('end','{"location":{"workspaceId":"folder:c"}}');`)
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        INSERT INTO bot_requests VALUES
+          ('msg_start','start:turn','a','b','handoff',1,'{"item":"upstream","group":{"targetSessionId":"via"}}','2026-01-01',0),
+          ('msg_pick','start:turn','b','a','handoff',2,'{"item":"pick","answersRequest":"msg_start","group":{"sourceSessionId":"via","targetSessionId":"middle"}}','2026-01-02',0),
+          ('msg_end','start:turn','a','c','question',3,'{"answersRequest":"msg_pick","group":{"targetSessionId":"end"}}','2026-01-03',0),
+          ('msg_other','start:turn','a','c','handoff',1,'{"item":"unrelated","group":{"targetSessionId":"unrelated"}}','2026-01-02',0),
+          ('msg_adjacent','start:other','a','c','handoff',1,'{"group":{"targetSessionId":"adjacent"}}','2026-01-01',0);`)
+      const data = workflowData(root)
+      const g = await data.graph('pick')
+      assert.equal(g.selected, 'pick')
+      assert.equal(g.line, 'pick')
+      assert.equal(g.nodes.find((n) => n.id === g.origin)?.role, 'chat')
+      const sid = (id?: string) => g.nodes.find((n) => n.id === id)?.sid
+      assert.equal(sid(g.origin), 'start')
+      assert.equal(sid(g.selected), 'middle')
+      assert.deepEqual(
+        g.edges.map((e) => [sid(e.from), sid(e.to)]),
+        [
+          ['start', 'via'],
+          ['via', 'middle'],
+          ['middle', 'end']
+        ]
+      )
+      const columns = workflowColumns(new Set(g.nodes.map((n) => n.id)), g.edges, g.origin)
+      assert.deepEqual(
+        g.nodes
+          .slice()
+          .sort((a, b) => columns.get(a.id)! - columns.get(b.id)!)
+          .map((n) => n.sid),
+        ['start', 'via', 'middle', 'end']
+      )
+      assert.equal(traceReaders(g)?.size, 0)
+      assert.ok(!/unrelated|adjacent|start:turn/.test(JSON.stringify(g)))
+      orch.exec(`UPDATE bot_requests SET root_key='other:thread' WHERE message_id='msg_start'`)
+      const lost = await data.graph('pick')
+      assert.equal(
+        lost.nodes.some((n) => n.sid === 'start'),
+        false
+      )
+      assert.equal(lost.nodes.find((n) => n.id === lost.origin)?.sid, 'via')
+      // The item was registered in the home chat, but its receiving turn is
+      // in a group chat of the same Bot. Only IDs survive in the envelope.
+      orch.exec(`UPDATE bot_requests SET root_key='start:turn' WHERE message_id='msg_start';
+        UPDATE bot_requests SET record=json_remove(json_set(record,'$.group.targetSessionId','group'), '$.item')
+          WHERE message_id='msg_pick'`)
+      agent.exec(`INSERT INTO agent_session_records VALUES ('group','{"location":{"workspaceId":"folder:a"}}');
+        INSERT INTO journal_items VALUES
+        ('group','i',2,1,'message','',0,'{"body":{"from":{"orchestration":{"messages":[{"messageId":"msg_pick"}]}}}}'),
+        ('group','t',2,2,'turn','',0,'{"body":{"userItemId":"i"}}'),
+        ('group','n',2,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"pick"}]}}');`)
+      const group = await data.graph('pick')
+      assert.equal(group.nodes.find((n) => n.id === group.origin)?.sid, 'start')
+      assert.equal(group.nodes.find((n) => n.id === group.selected)?.sid, 'middle')
+      assert.equal(group.edges.length, 3)
+      assert.equal(group.edges[1].to, 'pick')
+      assert.equal(group.edges[2].from, 'pick')
+      assert.equal(traceReaders(group)?.size, 0)
+      agent.exec(`CREATE TEMP TABLE original_turns AS SELECT * FROM journal_items;
+        CREATE TEMP TABLE original_sessions AS SELECT * FROM agent_session_records`)
+      for (const change of [
+        "UPDATE journal_items SET hidden=1 WHERE item_id='n'",
+        "UPDATE journal_items SET epoch=1 WHERE item_id='t'",
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.entries[1].uid','sibling') WHERE item_id='n'",
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.from.orchestration.messages[1].messageId','msg_else') WHERE item_id='i'",
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.from.orchestration.messages[0].ownerSourced',1) WHERE item_id='i'",
+        "UPDATE agent_session_records SET record_json=json_set(record_json,'$.hostId','paired') WHERE session_id='group'",
+        "UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId','folder:b') WHERE session_id='group'"
+      ]) {
+        agent.exec(change)
+        const unrelated = await data.graph('pick')
+        assert.equal(unrelated.nodes.length, 1)
+        assert.equal(unrelated.edges.length, 0)
+        assert.equal(traceReaders(unrelated)?.size, 0)
+        agent.exec(`DELETE FROM journal_items; INSERT INTO journal_items SELECT * FROM original_turns;
+          DELETE FROM agent_session_records; INSERT INTO agent_session_records SELECT * FROM original_sessions`)
+      }
     } finally {
       bot.close()
       agent.close()

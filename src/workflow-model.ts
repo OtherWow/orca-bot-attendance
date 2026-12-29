@@ -226,6 +226,8 @@ export type ExecutionTrace = {
 }
 export type Graph = {
   selected: string
+  // A chat can precede the first item. Keep the item-based draft scope (line) separate.
+  origin?: string
   nodes: NodeData[]
   turns?: ItemTurn[]
   trace?: ExecutionTrace
@@ -235,6 +237,68 @@ export type Graph = {
   gaps: string[]
   receiptDir: string
 }
+
+// Follow requests into the selection, ignoring replies and unrelated branches.
+// An explicit first request disambiguates a conversation that returns to its sender.
+export function workflowOrigin(g: Graph, starters: string[] = []) {
+  const parents = new Map<string, string[]>()
+  const calls = g.edges
+    .filter((e) => e.kind !== 'reply' && e.from !== e.to)
+    .sort((a, b) => (a.at || Infinity) - (b.at || Infinity))
+  for (const e of calls) {
+    if (!parents.has(e.to)) parents.set(e.to, [])
+    parents.get(e.to)!.push(e.from)
+  }
+  const upstream = new Set([g.selected])
+  for (const id of upstream) for (const parent of parents.get(id) || []) upstream.add(parent)
+  const source = calls.find((e) => upstream.has(e.from) && !parents.has(e.from))
+  return (
+    source?.from ||
+    starters.find((id) => upstream.has(id)) ||
+    calls.find((e) => upstream.has(e.from))?.from ||
+    g.selected
+  )
+}
+
+// Assign a column only after all callers have been placed. A shortcut to a
+// later node must not pull that node in front of its other callers.
+export function workflowColumns(ids: Set<string>, edges: Edge[], origin?: string) {
+  const next = new Map<string, Set<string>>()
+  const pending = new Map(Array.from(ids, (id) => [id, 0]))
+  const columns = new Map<string, number>()
+  const calls = edges
+    .filter((e) => e.kind !== 'reply' && e.from !== e.to && ids.has(e.from) && ids.has(e.to))
+    .sort((a, b) => (a.at || Infinity) - (b.at || Infinity))
+  for (const { from, to } of calls) {
+    if (to === origin || next.get(from)?.has(to)) continue
+    if (!next.has(from)) next.set(from, new Set())
+    next.get(from)!.add(to)
+    pending.set(to, pending.get(to)! + 1)
+  }
+  const queue = [...ids].filter((id) => pending.get(id) === 0)
+  let head = 0
+  while (pending.size) {
+    // A follow-up can revisit a previous session. Continue at the first
+    // reached participant in the cycle and leave the return cable intact.
+    if (head === queue.length) {
+      const entry = calls.find((e) => !pending.has(e.from) && pending.has(e.to))
+      queue.push(entry?.to || calls.find((e) => pending.has(e.from))!.from)
+    }
+    const id = queue[head++]
+    pending.delete(id)
+    const depth = columns.get(id) || 0
+    columns.set(id, depth)
+    for (const to of next.get(id) || []) {
+      if (!pending.has(to)) continue
+      columns.set(to, Math.max(columns.get(to) || 0, depth + 1))
+      const left = pending.get(to)! - 1
+      pending.set(to, left)
+      if (!left) queue.push(to)
+    }
+  }
+  return columns
+}
+
 export type Letter = {
   origin?: 'delivery' | 'mail' | 'request' | 'task'
   body: string

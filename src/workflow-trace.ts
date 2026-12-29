@@ -3,6 +3,7 @@ import type { querySqlite } from './source.ts'
 import { clean, letter, traceReceipt, traceStep } from './workflow-evidence.ts'
 import {
   sessionId,
+  workflowOrigin,
   type Candidate,
   type Graph,
   type Letter,
@@ -11,7 +12,13 @@ import {
 } from './workflow-model.ts'
 
 type SessionTurn = { sid: string; epoch: string; tid: string }
-export type TurnBinding = SessionTurn & { input: string; at: number; end: number; shared: boolean }
+export type TurnBinding = SessionTurn & {
+  input: string
+  received?: string
+  at: number
+  end: number
+  shared: boolean
+}
 type Delivery = SessionTurn & {
   mid: string
   sender: string
@@ -25,6 +32,7 @@ type Delivery = SessionTurn & {
 }
 type Request = {
   id: string
+  parentRequest?: string
   root: string
   sender: string
   receiver: string
@@ -173,6 +181,34 @@ async function toolsFor(env: Env, turns: SessionTurn[], workerSids: string[]) {
   return { byTurn, byWorker }
 }
 
+// An item can live in a Bot's home chat while the Bot handles a handoff in
+// a group chat. Require both a unique item note and one incoming request in
+// the same visible turn. No message text, tool input or note text is needed.
+async function groupReceipts(env: Env, workspace: string, sids: string[]) {
+  if (!sids.length || !workspace || !env.root.uid) return []
+  return env.query<{ sid: string; mid: string }>(
+    env.agent,
+    `WITH assigned AS (
+      SELECT n.session_id sid,n.epoch,n.turn_item_id tid
+      FROM journal_items n JOIN agent_session_records a ON a.session_id=n.session_id
+        JOIN json_each(n.payload_json,'$.body.entries') note
+      WHERE n.session_id IN (SELECT value FROM json_each(?))
+        AND a.record_json->>'$.location.workspaceId'=?
+        AND coalesce(a.record_json->>'$.location.executionHostId',a.record_json->>'$.hostId','local')='local'
+        AND n.kind='bot-item-note' AND n.hidden=0
+      GROUP BY n.session_id,n.epoch,n.turn_item_id
+      HAVING min(note.value->>'$.uid')=? AND max(note.value->>'$.uid')=?
+    )
+    SELECT a.sid,u.payload_json->>'$.body.from.orchestration.messages[0].messageId' mid
+    FROM assigned a JOIN journal_items t ON t.session_id=a.sid AND t.epoch=a.epoch AND t.item_id=a.tid
+      JOIN journal_items u ON u.session_id=a.sid AND u.epoch=a.epoch AND u.item_id=t.payload_json->>'$.body.userItemId'
+    WHERE t.kind='turn' AND t.hidden=0 AND u.kind='message' AND u.hidden=0
+      AND json_array_length(u.payload_json,'$.body.from.orchestration.messages')=1
+      AND coalesce(u.payload_json->>'$.body.from.orchestration.messages[0].ownerSourced',0)=0`,
+    [JSON.stringify(sids), workspace, env.root.uid, env.root.uid]
+  )
+}
+
 async function resolveCalls(
   g: Graph,
   env: Env,
@@ -185,8 +221,19 @@ async function resolveCalls(
   const main = await readDeliveries(query, agent, distinct([root.sid])).catch(missing)
   const bound = new Map(bindings.map((t, i) => [key(t), { t, round: i + 1 }]))
   const byInput = new Set(bindings.filter((t) => !t.shared && t.input).map((t) => t.sid + ':' + t.input))
+  // A retained request ID can identify the chat even when the delivered
+  // message no longer has readable content offsets. Exclude batched turns.
+  const byReceipt = new Map(bindings.filter((t) => !t.shared && t.received).map((t) => [t.received, t.sid]))
   const requests = env.requests.filter((r) => local.has(r.sender) && local.has(r.receiver) && mid(r.id))
   const known = new Map(requests.map((r) => [r.id, r]))
+  const groupSids = distinct(
+    requests.filter((r) => r.receiver === botId && r.dstSid !== root.sid).map((r) => r.dstSid)
+  )
+  const group = await groupReceipts(env, local.get(botId)?.workspace || '', groupSids).catch(missing)
+  for (const { sid, mid } of group) {
+    const r = known.get(mid)
+    if (r?.receiver === botId && r.dstSid === sid) byReceipt.set(mid, sid)
+  }
   const linked = new Map<string, { round: number; shared: boolean }>()
   const foreign = new Set<string>()
   // The reply and the request have different message IDs. Use requestId in
@@ -211,12 +258,22 @@ async function resolveCalls(
   const existing = new Set(originalEdges.map((e) => e.mail || e.id))
   const direct = new Set<string>()
   const roots = new Set<string>()
+  const received = new Set<string>()
+  const dispatchedFor = new Set(g.nodes.filter((n) => n.dispatch).map((n) => env.workerMail.get(n.id)))
   for (const r of requests) {
     const link = linked.get(r.id)
     if (foreign.has(r.id)) continue
     if (r.item && root.uid && r.item !== root.uid && !existing.has(r.id)) continue
     if (
+      root.uid &&
+      r.receiver === botId &&
+      (r.item === root.uid || (byReceipt.has(r.id) && (!r.dstSid || r.dstSid === byReceipt.get(r.id))))
+    )
+      received.add(r.id)
+    if (
       existing.has(r.id) ||
+      dispatchedFor.has(r.id) ||
+      received.has(r.id) ||
       (r.item && r.item === root.uid) ||
       (r.root && r.root === root.rootKey) ||
       ((!r.item || r.item === root.uid) &&
@@ -226,8 +283,24 @@ async function resolveCalls(
       if (r.root) roots.add(r.root)
     }
   }
+  // A selected item may be several handoffs below its initiating chat.
+  // Follow the recorded parent ID even if mail was pruned or the parent
+  // owns a different item. Never pull in another item by root key alone.
+  const parentOf = (child: Request) => {
+    const parent = known.get(child.parentRequest || '')
+    if (!parent || parent.id === child.id || foreign.has(parent.id)) return
+    if (!parent.root || parent.root !== child.root || parent.receiver !== child.sender) return
+    if (child.srcSid && parent.dstSid && child.srcSid !== parent.dstSid) return
+    if (parent.depth != null && child.depth != null && parent.depth >= child.depth) return
+    return parent.id
+  }
+  const ancestors = new Set(direct)
+  for (const id of ancestors) {
+    const parent = parentOf(known.get(id)!)
+    if (parent) ancestors.add(parent)
+  }
   const calls = requests.filter(
-    (r) => !foreign.has(r.id) && (direct.has(r.id) || (r.root && roots.has(r.root) && !r.item))
+    (r) => !foreign.has(r.id) && (ancestors.has(r.id) || (r.root && roots.has(r.root) && !r.item))
   )
   const callIds = new Set(calls.map((r) => r.id))
   const participants = distinct(calls.flatMap((r) => [r.sender, r.receiver]))
@@ -245,10 +318,15 @@ async function resolveCalls(
   const workspace = new Map(sessions.map((s) => [s.sid, s.workspace]))
   const owns = (id: string, sid: string) =>
     !!sid && !!local.get(id)?.workspace && workspace.get(sid) === local.get(id)?.workspace
+  const startingSession = (r: Request) => {
+    if (r.parentRequest || (r.depth ?? 0) > 1) return ''
+    const key = sessionId(r.root || '')
+    return key.includes(':') ? key.slice(0, key.indexOf(':')) : ''
+  }
   const targetSids = new Set<string>()
   for (const r of calls) {
     const reply = main.find((d) => d.req === r.id)
-    const sender = sessionId(r.srcSid || '') || sessionId(r.root || '').split(':')[0]
+    const sender = sessionId(r.srcSid || '') || startingSession(r)
     const dest = sessionId(r.dstSid || '') || sessionId(reply?.sender || '')
     for (const [id, s] of [
       [r.sender, sender],
@@ -277,70 +355,97 @@ async function resolveCalls(
           (!incoming || (d.sid === sessionId(incoming.sender) && sessionId(d.sender) === incoming.sid))
       )
     )
-    return { r, incoming, result }
+    const start = startingSession(r)
+    const fromSid =
+      result?.sid || sessionId(incoming?.sender || r.srcSid || '') || (owns(r.sender, start) ? start : '')
+    const toSid = incoming?.sid || sessionId(result?.sender || r.dstSid || '')
+    const parent = parentOf(r)
+    return {
+      r,
+      incoming,
+      result,
+      fromSid,
+      toSid,
+      parent,
+      fromItem: !!parent && received.has(parent),
+      toItem: received.has(r.id),
+      first: !!start && (!fromSid || fromSid === start)
+    }
   })
+
+  const byId = new Map(rounds.map((row) => [row.r.id, row]))
+  for (const call of rounds) {
+    const parent = byId.get(call.parent || '')
+    if (!parent) continue
+    if (call.fromSid && parent.toSid && call.fromSid !== parent.toSid) {
+      call.fromItem = false
+      continue
+    }
+    call.fromSid ||= parent.toSid
+    parent.toSid ||= call.fromSid
+  }
 
   return { rounds, originalEdges, known, linked, direct, callIds }
 }
 
+// A Bot may participate through more than one chat. Only coalesce
+// endpoints with a matching session, or a single unambiguous legacy actor.
 function relation(
   g: Graph,
   root: Candidate,
   local: Map<string, Bot>,
   originalEdges: Graph['edges'],
-  r: Request,
-  incoming: Delivery | undefined,
-  result: Delivery | undefined,
+  call: Awaited<ReturnType<typeof resolveCalls>>['rounds'][number],
   subject: string,
   returned?: string
 ) {
-  const botId = root.bot.replace(/^local\//, '')
-  // Pruned mail can still have a verifiable request and answer. Give its
-  // actors an endpoint in the relationship view without inventing mail.
+  const { r, fromSid, toSid, fromItem, toItem, result } = call
   let edge = originalEdges.find((e) => e.id === r.id || e.mail === r.id)
-  let returnEdge = returned && originalEdges.find((e) => e.mail === returned)?.id
-  if (!edge && root.uid && !root.dispatch) {
-    const endpoint = (id: string, sid: string) => {
-      if (id === botId) return root.id
-      const bot = 'local/' + id
-      const existing = g.nodes.find(
-        (n) => n.role === 'peer' && n.bot === bot && (n.source === 'bot_requests' || n.sid === sid)
-      )
-      if (existing) {
-        // One actor may receive calls in different sessions. Retain every
-        // call on its edge and avoid jumping to an arbitrary session.
-        if (existing.source === 'bot_requests') {
-          if (existing.sid !== sid) existing.sid = ''
-          if (subject && id === r.receiver) existing.title = subject
-        }
-        return existing.id
-      }
-      const owner = local.get(id)!.name
-      const nodeId = 'actor_' + g.nodes.length
-      g.nodes.push({
-        id: nodeId,
-        kind: 'chat',
-        role: 'peer',
-        bot,
-        owner,
-        sid,
-        uid: '',
-        number: 0,
-        version: 0,
-        title: subject || owner,
-        start: r.at || 0,
-        end: 0,
-        status: 'unknown',
-        request: '',
-        input: '',
-        output: '',
-        evidence: [],
-        source: 'bot_requests'
-      })
-      return nodeId
+  let back = returned ? originalEdges.find((e) => e.mail === returned) : undefined
+  if (!edge && (!root.uid || root.dispatch)) return {}
+  const endpoint = (id: string, sid: string, original?: string) => {
+    const bot = 'local/' + id
+    const prior = original && g.nodes.find((n) => n.id === original)
+    // An exact item or worker association takes precedence over a mailbox.
+    if (prior && prior.uid) return prior.id
+    if (root.bot === bot && (!sid || root.sid === sid)) return root.id
+    const peers = g.nodes.filter((n) => n.bot === bot && n.role === 'peer')
+    const target =
+      (sid && peers.find((n) => n.sid === sid)) ||
+      (prior && (!sid || !prior.sid) && prior.bot === bot ? prior : undefined) ||
+      (!sid && only(peers))
+    if (target) {
+      if (!target.sid && sid) target.sid = sid
+      if (subject && id === r.receiver && target.title === target.owner) target.title = subject
+      return target.id
     }
-    const from = endpoint(r.sender, result?.sid || sessionId(incoming?.sender || ''))
-    const to = endpoint(r.receiver, incoming?.sid || sessionId(result?.sender || ''))
+    const owner = local.get(id)!.name
+    const nodeId = 'actor_' + g.nodes.length
+    g.nodes.push({
+      id: nodeId,
+      kind: 'chat',
+      role: 'peer',
+      bot,
+      owner,
+      sid,
+      uid: '',
+      number: 0,
+      version: 0,
+      title: subject || owner,
+      start: r.at || 0,
+      end: 0,
+      status: 'unknown',
+      request: '',
+      input: '',
+      output: '',
+      evidence: [],
+      source: 'bot_requests'
+    })
+    return nodeId
+  }
+  const from = fromItem ? root.id : endpoint(r.sender, fromSid, edge?.from)
+  const to = toItem ? root.id : endpoint(r.receiver, toSid, edge?.to)
+  if (!edge) {
     const id = 'call_' + g.edges.length
     edge = {
       id,
@@ -352,13 +457,26 @@ function relation(
       outcome: result ? 'answered' : undefined
     }
     g.edges.push(edge)
-    if (result) {
-      returnEdge = 'return_' + id
-      g.edges.push({ id: returnEdge, from: to, to: from, kind: 'reply', at: result.at })
+  }
+  if (!back && result) {
+    back = { id: 'return_' + edge.id, from: to, to: from, kind: 'reply', at: result.at }
+    g.edges.push(back)
+  }
+  // Keep the reader, ports and reply on the same endpoints after merging
+  // per-message placeholders or splitting two sessions of the same Bot.
+  const bind = (link: Graph['edges'][number], a: string, b: string) => {
+    if (link.from === a && link.to === b) return
+    link.from = a
+    link.to = b
+    const mail = link.mail && g.messages.find((m) => m.id === link.mail)
+    if (mail) {
+      mail.from = a
+      mail.to = b
     }
   }
-
-  return { edge, returnEdge }
+  bind(edge, from, to)
+  if (back) bind(back, to, from)
+  return { edge, returnEdge: back?.id }
 }
 
 export async function attachExecution(g: Graph, env: Env) {
@@ -425,11 +543,13 @@ export async function attachExecution(g: Graph, env: Env) {
     if (summary) return { ...letter({ body: summary, payload: '{"summaryOnly":true}' }), origin: 'request' }
     return letter()
   }
-  for (const { r, incoming, result } of rounds) {
+  const starters: string[] = []
+  for (const call of rounds) {
+    const { r, incoming, result, fromSid, toSid, first } = call
     const link = linked.get(r.id)
     const group = r.root || r.id
     if (!groups.has(group)) groups.set(group, groups.size + 1)
-    const route = JSON.stringify([r.sender, r.receiver])
+    const route = JSON.stringify([r.sender, fromSid, r.receiver, toSid])
     if (!routes.has(route)) routes.set(route, routes.size + 1)
     const returned = g.messages.find((m) => m.reply === r.id)
     const saved = g.messages.find((m) => m.id === r.id)
@@ -438,17 +558,8 @@ export async function attachExecution(g: Graph, env: Env) {
     if (incoming) consumedTurns.add(key(incoming))
     consumed.add(r.id)
     if (returned) consumed.add(returned.id)
-    const { edge, returnEdge } = relation(
-      g,
-      root,
-      local,
-      originalEdges,
-      r,
-      incoming,
-      result,
-      subject,
-      returned?.id
-    )
+    const { edge, returnEdge } = relation(g, root, local, originalEdges, call, subject, returned?.id)
+    if (first && edge) starters.push(edge.from)
     entries.push({
       kind: r.purpose,
       from: local.get(r.sender)!.name,
@@ -470,6 +581,11 @@ export async function attachExecution(g: Graph, env: Env) {
       reply: result || returned ? reader(() => readMessage(returned?.id, result)) : undefined
     })
   }
+  const connected = new Set(g.edges.flatMap((edge) => [edge.from, edge.to]))
+  g.nodes = g.nodes.filter((n) => n.id === g.selected || n.role !== 'peer' || connected.has(n.id))
+  g.origin = workflowOrigin(g, root.kind === 'chat' ? [root.id] : starters)
+  const origin = g.nodes.find((n) => n.id === g.origin)
+  if (origin?.role === 'peer' && origin.sid) origin.role = 'chat'
   const owner = (n: Candidate | undefined) => (n?.dispatch ? '' : n?.owner || '')
   for (const w of workers) {
     const source = nodes.get(w.parent || '') || workers.find((x) => x.id === w.parent)

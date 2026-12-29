@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
 import { findChrome } from './chrome.mjs'
-import { checkExecution } from './workflow-trace.mjs'
+import { checkWorkflowGraph } from './workflow-trace.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
 import { workflowServer } from '../src/workflow-server.ts'
@@ -637,7 +637,7 @@ async function checkLayout(page) {
     const visible = (el) => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden'
     const elements = document.querySelectorAll(
       'header,#actions,#catalog,.cat-filter,#tabs,#inspector,#tools,.round-list,.round-entry,.round-focus,' +
-        '.node-head,.node-stats,.node-widget,.node-preview,.node-ports,.turn-head,.turn-body,.turn-pages,.view-switch,button:not(.cat-item,.cat-group),#reader nav'
+        '.node-head,.node-stats,.node-widget,.node-preview,.node-ports,.turn-head,.turn-body,.turn-pages,button:not(.cat-item,.cat-group),#reader nav'
     )
     for (const el of elements) {
       if (!visible(el)) continue
@@ -871,6 +871,9 @@ async function checkItemTurns(page, theme) {
   const size = page.viewportSize()
   const turn = (i) => page.locator('.node[data-action="turn:' + i + '"]')
   await resizeCanvas(page, 1920, 822)
+  assert.equal(await page.locator('.node').count(), 1)
+  assert.equal(await page.locator('#legend button').count(), 0)
+  await page.click('#inspector [data-action=history]')
   assert.equal(await page.locator('.node').count(), 10)
   assert.equal(await page.locator('.turn-link').count(), 9)
   assert.equal(await page.innerText('#zoom'), '100%')
@@ -1011,7 +1014,7 @@ async function checkCatalog(page, theme) {
   await page.click('.node[data-action="turn:0"]')
   await page.click('#inspector [data-action="turn:21"]')
   assert.ok(await page.isVisible('.node.selected[data-action="turn:21"]'))
-  await page.click('[data-action=relations]')
+  await page.click('[data-action=backToCanvas]')
   assert.equal(await page.locator('.node.turn').count(), 0)
   assert.equal(await page.locator('.node').count(), nodes.length)
   await checkSockets(page)
@@ -1559,7 +1562,7 @@ try {
     }
     console.log('PASS workflow', theme)
   }
-  await checkExecution(browser, dir, checkContrast)
+  await checkWorkflowGraph(browser, dir, checkContrast)
 } finally {
   await browser.close()
 }

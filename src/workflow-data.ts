@@ -172,11 +172,13 @@ export function indexTurns(
     // A turn can update several items. Its time and per-item actions are
     // attributable to each, but its mail and commands are not.
     if (selected && known.get(selected)?.sid === turn.sid && ids.includes(selected)) {
+      const inbox = JSON.parse(turn.value || '[]')
       bindings.push({
         sid: turn.sid,
         epoch: turn.epoch ?? '',
         tid: turn.turn,
         input: turn.input || '',
+        received: inbox.length === 1 && !inbox[0]?.ownerSourced ? inbox[0]?.messageId : undefined,
         at: turn.at || 0,
         end: turn.end || 0,
         shared: ids.length > 1
@@ -235,6 +237,7 @@ type DispatchRow = {
 }
 type RequestRow = {
   id: string
+  parentRequest?: string
   depth?: number
   root: string
   sender: string
@@ -254,6 +257,8 @@ type RequestRow = {
 }
 const hash20 = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 20)
 const rework = (text: string) => /返修|退修|返工|重做|修訂|rework|revision|reject/i.test(text)
+const firstRequest = (rows: RequestRow[]) =>
+  rows.find((r) => !r.parentRequest && (r.depth ?? 0) <= 1) || rows[0]
 function requestWindow(rows: RequestRow[], now: number) {
   const latest = (r: RequestRow) => Math.max(r.at || 0, r.endedAt || 0)
   // Age each open request independently. A new reply to another request must
@@ -414,6 +419,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
           `
       SELECT b.message_id id,b.root_key root,b.from_bot_id sender,b.to_bot_id receiver,
         b.purpose,b.awaiting,b.depth,unixepoch(b.created_at)*1000 at,b.record->>'$.item' item,
+        b.record->>'$.answersRequest' parentRequest,
         b.record->>'$.request' req,b.record->>'$.group.sourceSessionId' srcSid,
         b.record->>'$.group.targetSessionId' dstSid,b.record->>'$.fromBotName' fromName,
         b.record->>'$.toBotName' toName,${hasMail ? 'm.subject' : 'NULL'} subject,
@@ -483,7 +489,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     const chainMail = new Map<string, Candidate>()
     const participants = new Map<string, Candidate[]>()
     for (const [rootKey, rows] of groups) {
-      const first = rows[0]
+      const first = firstRequest(rows)
       const linked = rows.map((r) => byId.get(r.item) || itemMail.get(r.id)).find(Boolean)
       if (linked) {
         for (const r of rows) chainMail.set(r.id, linked)
@@ -636,7 +642,8 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       `
      SELECT j.session_id sid, j.item_id turn, j.kind, j.epoch||'/'||j.ordinal id,
         j.epoch, j.ordinal, j.payload_json->>'$.body.state' state, j.payload_json->>'$.body.userItemId' input,
-        (SELECT json_group_array(json_object('messageId',inbox.value->>'$.messageId'))
+        (SELECT json_group_array(json_object('messageId',inbox.value->>'$.messageId',
+          'ownerSourced',inbox.value->>'$.ownerSourced'))
           FROM json_each(u.payload_json,'$.body.from.orchestration.messages') inbox) value,
         coalesce(j.payload_json->>'$.body.startedAt',j.payload_json->>'$.observedAt') at,
         j.payload_json->>'$.body.completedAt' end,null code
@@ -796,8 +803,9 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         output: clean(detail?.output, 750)
       })
     }
-    add(root, rows.length ? 'bot_requests' : 'dispatch_contexts', rows[0]?.req)
-    const sender = rows[0]?.sender
+    const first = firstRequest(rows)
+    add(root, rows.length ? 'bot_requests' : 'dispatch_contexts', first?.req)
+    const sender = first?.sender
     const botNode = (id: string) => (id === sender || !id ? root.id : root.id + '_b_' + id)
     const directory = new Map(bots.filter((b) => b.host === 'local').map((b) => [b.id, b.name]))
     const participants = unique(rows.flatMap((r) => [r.sender, r.receiver]))
@@ -1247,7 +1255,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     }
     return withTrace(
       { selected, nodes, edges, messages, line, gaps, receiptDir, turns: main.history },
-      current,
+      workerRoots.get(selected) || current,
       main
     )
   }

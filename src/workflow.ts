@@ -1,8 +1,9 @@
 import { createI18n, type Key } from './i18n.ts'
-import { executionView, initialFlow } from './workflow-flow.ts'
 import {
   isWorkflowActive,
   workflowKind,
+  workflowOrigin,
+  workflowColumns,
   subjective,
   simulate,
   validChecks,
@@ -11,6 +12,8 @@ import {
   previousRound,
   newerWorkflowTarget,
   type Graph,
+  type TraceEntry,
+  type TraceStep,
   type ItemTurn,
   type NodeData,
   type Candidate,
@@ -26,7 +29,6 @@ import {
 
 const $ = (id: string) => document.getElementById(id)!
 const view = $('viewport'),
-  flow = $('flow'),
   world = $('world'),
   inspector = $('inspector'),
   reader = $('reader')
@@ -183,17 +185,12 @@ let current = '',
 let turnPageSize = 9,
   stackedTurns = false,
   historyMode = false,
-  flowMode = false,
-  flowItem = false,
-  selection = initialFlow(),
   selectedTurn = -1,
   turnPage = 0
 const node = (id = current) => graph!.nodes.find((n) => n.id === id)!
 const mail = (id: string) => graph!.messages.find((m) => m.id === id)!
 const edge = () => graph!.edges.find((e) => e.id === selectedEdge)
 const related = (id: string) => graph!.messages.filter((m) => m.to === id || m.from === id)
-const flowView = () => executionView(graph!, ui, selection, { esc, btn, pill, stamp, state })
-
 const catalogList = $('catalogList')
 const catalogSearch = $('catalogSearch') as HTMLInputElement
 const catalogRefresh = $('catalogRefresh') as HTMLButtonElement
@@ -388,11 +385,7 @@ document.addEventListener('pointerdown', (event) => {
 
 function reset() {
   closeReader()
-  flow.hidden = true
-  flowMode = flowItem = false
-  view.classList.remove('show-flow')
-  flow.replaceChildren()
-  selection = initialFlow()
+  historyMode = false
   turnLinks = []
   choosing = false
   showFilters(false)
@@ -436,6 +429,7 @@ async function load(id: string) {
     const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
     const g: Graph = await new Response(stream).json()
     if (ticket !== generation) return
+    g.origin ??= workflowOrigin(g, [g.line])
     graph = g
     if (layoutId !== id) {
       manualOffsets.clear()
@@ -443,8 +437,6 @@ async function load(id: string) {
       layoutId = id
     }
     current = id
-    flowMode = !!g.trace
-    historyMode = !flowMode && Boolean(g.turns?.length && g.nodes.length === 1)
     selectedTurn = -1
     turnPage = Math.max(0, (g.turns?.length || 0) - turnPageSize)
     botExpansion.set(node(g.selected).bot, true)
@@ -523,6 +515,7 @@ function toolbar() {
       .map(([id, title]) => option(id, title, value === id))
       .join('')
   const lineIds = new Set([
+    g.origin || g.line,
     g.line,
     ...nodes.filter((n) => g.edges.some((e) => e.from === n.id && e.kind !== 'reply')).map((n) => n.id)
   ])
@@ -575,7 +568,7 @@ function toolbar() {
     tool('fit', 'wfFit', 'M3 7V3h4m6 0h4v4M3 13v4h4m6 0h4v-4M7 8h6v4H7z') +
     tool('locate', 'wfMiddle', 'M10 1v4m0 10v4M1 10h4m10 0h4M4 10a6 6 0 1 0 12 0 6 6 0 1 0-12 0M9 10h2') +
     tool('relayout', 'wfLayout', 'M2 8h5v4H2zM13 3h5v4h-5zM13 13h5v4h-5zM7 10h3m3-5h-3v10h3')
-  $('filterToggle').hidden = historyMode || flowMode
+  $('filterToggle').hidden = historyMode
   renderLegend()
   $('line').title = t('wfFilterDescendants')
 }
@@ -629,15 +622,13 @@ function center(limit = 1) {
   paint()
 }
 function fit(initial = false) {
-  if (flowMode) {
-    fittedWidth = view.clientWidth
-    fittedHeight = view.clientHeight
-    return
-  }
   if (resizeTurns()) draw()
   const area = canvasArea()
   zoom = Math.max(0.015, Math.min(1, (area.width - 16) / width, area.height / height))
-  if (initial && zoom < 0.58 && positions.has(current)) return center(0.95)
+  if (initial && zoom < 0.58 && positions.has(current)) {
+    const origin = !historyMode && graph?.origin && positions.get(graph.origin)
+    if (!origin || origin === positions.get(current) || area.width < 460) return center(0.95)
+  }
   x = (view.clientWidth - width * zoom) / 2 - left * zoom
   y = area.top + (area.height - height * zoom) / 2 - top * zoom
   paint()
@@ -654,7 +645,7 @@ let drag: { x: number; y: number } | undefined,
 view.addEventListener(
   'wheel',
   (e) => {
-    if (!graph || flowMode) return
+    if (!graph) return
     if ((e.target as Element).closest('.node-preview, #tools')) return
     e.preventDefault()
     if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
@@ -677,11 +668,7 @@ window.addEventListener('keydown', (e) => {
     setCatalogOpen(false)
     $('catalogToggle').focus()
   }
-  if (
-    !flowMode &&
-    e.code === 'Space' &&
-    !(e.target as Element).closest('input,button,select,[role=button]')
-  ) {
+  if (e.code === 'Space' && !(e.target as Element).closest('input,button,select,[role=button]')) {
     space = true
     e.preventDefault()
   }
@@ -707,7 +694,6 @@ view.onpointerdown = (e) => {
   suppressClick = false
   if (
     !graph ||
-    flowMode ||
     !e.isPrimary ||
     e.button !== 0 ||
     el.closest('button,select,#tools,.edge,.cable,.cable-hit,.node-preview')
@@ -910,6 +896,7 @@ const roundTime = (e: Edge) => e.at || linkedMail(e)?.at || 0
 const roundSummary = (e: Edge) =>
   e.summary?.trim() ||
   linkedMail(e)?.subject?.trim() ||
+  graph!.trace?.entries.find((entry) => entry.edge === e.id)?.subject?.trim() ||
   (e.kind === 'dispatch' || (e.kind === 'rework' && node(e.to).dispatch)
     ? node(e.to).request || node(e.to).title
     : '')
@@ -970,7 +957,11 @@ function card(n: NodeData, inputs: string[], outputs: string[]) {
   const name = owner(n)
   const count = (side: 'from' | 'to') =>
     historyMode ? 0 : graph!.edges.filter((e) => e[side] === n.id).length
-  const tag = role(n) === 'item' ? '#' + n.number : t(tags[role(n)])
+  const start = !historyMode && graph?.origin === n.id && n.sid && graph.nodes.length > 1
+  const tag =
+    role(n) === 'item'
+      ? (start ? t('wfRoleChat') + ' · ' : '') + '#' + n.number
+      : t(start && role(n) === 'peer' ? 'wfRoleChat' : tags[role(n)])
   const when =
     role(n) === 'item' && n.start
       ? ui.t('wfCreated', { time: ui.clock(n.start) })
@@ -984,7 +975,7 @@ function card(n: NodeData, inputs: string[], outputs: string[]) {
   const counts = received || sent ? ui.t('wfCounts', { received, sent }) : ''
   const active = n.id === current && selectedTurn < 0
   return `<div tabindex="0" role="button" aria-pressed="${active}" data-action="node:${esc(n.id)}"
-    class="node ${role(n)} ${active ? 'selected' : ''}">
+    class="node ${role(n)} ${start ? 'origin' : ''} ${active ? 'selected' : ''}">
     <div class="node-head">
       <i class="cat-dot s-${esc(n.status)}"></i><strong class="cut" title="${esc(name)}">${esc(name)}</strong>
       ${name.startsWith(tag + ' · ') || name === tag ? '' : '<span class="tag">' + esc(tag) + '</span>'}${state(n)}
@@ -1062,17 +1053,7 @@ function resizeTurns() {
 function renderLegend() {
   const g = graph!
   const total = g.turns?.length || 0
-  const switcher = (name: string, label: string, on: boolean) => btn(name, label, `aria-pressed="${on}"`)
-  const modes =
-    g.trace || (total && g.nodes.length > 1)
-      ? '<div class="view-switch">' +
-        (g.trace ? switcher('flow', t('wfFlow'), flowMode) : '') +
-        (g.nodes.length > 1 ? switcher('relations', t('wfRelations'), !historyMode && !flowMode) : '') +
-        (total
-          ? switcher('history', g.trace ? ui.t('wfItemLog', { count: total }) : turnCount(), historyMode)
-          : '') +
-        '</div>'
-      : ''
+  const back = historyMode ? btn('backToCanvas', '‹ ' + t('wfBackToCanvas')) : ''
   const end = pageEnd(total)
   const paging =
     historyMode && total > turnPageSize
@@ -1082,12 +1063,7 @@ function renderLegend() {
         ${btn('later', '›', `aria-label="${t('wfLaterTurns')}" title="${t('wfLaterTurns')}" ${disabled(end === total)}`)}
       </div>`
       : ''
-  $('legend').innerHTML =
-    modes +
-    paging +
-    '<small>' +
-    t(flowMode ? 'wfCallsHint' : historyMode ? 'wfTurnHint' : 'wfMove') +
-    '</small>'
+  $('legend').innerHTML = back + paging + '<small>' + t(historyMode ? 'wfTurnHint' : 'wfMove') + '</small>'
 }
 
 type TurnLink = { key: string; path: SVGPathElement; hit: SVGPathElement; end: Point }
@@ -1221,16 +1197,6 @@ function draw() {
   if (!graph) return
   positions.clear()
   cables = []
-  view.classList.toggle('show-flow', flowMode)
-  flow.hidden = !flowMode
-  if (flowMode) {
-    world.replaceChildren()
-    turnLinks = []
-    view.style.removeProperty('--cell')
-    view.style.removeProperty('background-position')
-    flow.innerHTML = flowView().canvas()
-    return
-  }
   if (historyMode) return drawTurns(graph.turns!)
   const nodes = subset(graph),
     ids = new Set(nodes.map((n) => n.id))
@@ -1259,15 +1225,7 @@ function draw() {
     tab = 'detail'
     inspect()
   }
-  const links = edges.filter((e) => e.kind !== 'reply' && e.from !== e.to)
-  const level = new Map<string, number>()
-  const visit = (id: string, d: number) => {
-    if (level.has(id)) return
-    level.set(id, d)
-    for (const e of links) if (e.from === id) visit(e.to, d + 1)
-  }
-  for (const n of nodes) if (!links.some((e) => e.to === n.id)) visit(n.id, 0)
-  for (const n of nodes) visit(n.id, 0)
+  const level = workflowColumns(ids, edges, graph.origin)
   const layers = new Map<number, NodeData[]>()
   type Sockets = Map<Edge['kind'], { id: number; html: string }>
   const ports = new Map<string, { inputs: Sockets; outputs: Sockets }>()
@@ -1381,15 +1339,59 @@ function messages(list: Mail[]) {
     )
     .join('')
 }
+function messageActions(e: TraceEntry, index: number) {
+  const prompt = e.prompt
+    ? btn('letter:' + index + ':prompt', t(e.kind === 'reply' ? 'wfReply' : 'wfCallPrompt'), 'class="accent"')
+    : '<small>' + t('wfRequestMissing') + '</small>'
+  const reply = e.reply
+    ? btn('letter:' + index + ':reply', t('wfCallReply'))
+    : e.outcome === 'answered' && e.kind !== 'reply'
+      ? '<small>' + t('wfAnswerMissing') + '</small>'
+      : ''
+  return '<div class="row">' + prompt + reply + '</div>'
+}
+
+const stepLabels: Record<TraceStep['kind'], Key> = {
+  script: 'wfCodeFile',
+  inline: 'wfInlineCode',
+  lint: 'wfLint',
+  test: 'wfTest',
+  check: 'wfCheck',
+  lookup: 'wfQuery',
+  tool: 'wfTool',
+  other: 'wfUnclassified'
+}
+function callSteps(e: TraceEntry) {
+  const hint =
+    e.association === 'shared' ? 'wfSharedHint' : e.association === 'chain' ? 'wfAssociationHint' : undefined
+  const note = hint ? '<p class="dim">' + t(hint) + '</p>' : ''
+  if (!e.steps.length) return note
+  const items = e.steps.map((step) => {
+    const rules = step.rules?.map((r) => `<div class="row">${esc(r.name)} ${badge(r.result)}</div>`).join('')
+    return `<li><div class="row">
+      ${pill(t(step.compound ? 'wfCompound' : stepLabels[step.kind]), step.kind === 'lint' ? 'amber' : 'blue')}
+      ${step.receipt ? pill(t('wfFlowReceipt')) : ''}${step.at ? '<time>' + ui.clock(step.at) + '</time>' : ''}
+      ${badge(step.result)}</div>
+      <div class="row">${esc(step.name)}
+        ${step.exit != null ? '<small>' + t('wfExit') + ' ' + step.exit + '</small>' : ''}
+      </div>${rules || ''}</li>`
+  })
+  return (
+    note +
+    `<details class="call-steps">
+    <summary>${ui.t('wfCallSteps', { count: items.length })}</summary>
+    <p class="dim">${t('wfEvidenceHint')}</p><ol>${items.join('')}</ol></details>`
+  )
+}
 function roundDetails(e: Edge) {
   const group = graph!.edges.filter((link) => roundGroup(link) === roundGroup(e))
   const index = group.indexOf(e)
-  const summary = roundSummary(e)
   const time = roundTime(e)
   const original = linkedMail(e)
   const traceIndex =
     graph!.trace?.entries.findIndex((entry) => entry.edge === e.id || entry.returnEdge === e.id) ?? -1
   const entry = graph!.trace?.entries[traceIndex]
+  const summary = roundSummary(e)
   const different = original?.subject && original.subject !== summary && !summary.startsWith(original.subject)
   const multi = group.length > 1
   const options = multi
@@ -1430,14 +1432,12 @@ function roundDetails(e: Edge) {
       ${summary ? p(summary) : ''}
       ${
         entry && (entry.prompt || entry.reply)
-          ? '<div class="flow-actions">' +
-            flowView().prompts(entry, traceIndex) +
-            btn('showStep:' + traceIndex, t('wfCallDetail') + ' ›') +
-            '</div>'
+          ? messageActions(entry, traceIndex)
           : original
             ? btn('prompt:' + original.id, t('wfPrompt'), 'class="accent"')
             : '<small>' + t(summary ? 'wfNoOriginal' : 'wfNoMessage') + '</small>'
       }
+      ${entry ? callSteps(entry) : ''}
     </section>${rows}
     <div class="endpoints">${[...new Set([e.from, e.to])]
       .map(
@@ -1474,25 +1474,13 @@ function details(n: NodeData) {
         ]
       : [['wfWhen', windowText(n)]]
   const meta = ids.some(([, v]) => v) || n.source
-  const traceLinks = new Set(graph!.edges.filter((e) => e.from === n.id || e.to === n.id).map((e) => e.id))
-  const calls = graph!.trace?.entries
-    .flatMap((e, i) =>
-      e.edge && traceLinks.has(e.edge)
-        ? [
-            `<button class="message" data-action="showStep:${i}"><small>${stamp(e.at)}</small>
-      <strong>${esc(e.from || t('wfWorker'))} → ${esc(e.to || t('wfWorker'))}</strong>
-      <span class="cut">${esc(e.subject || t('wfCallDetail'))} ›</span></button>`
-          ]
-        : []
-    )
-    .join('')
   return (
     '<div class="node-info">' +
     dl([['wfOwner', name], ...times]) +
     '<div class="row">' +
     jumpBtn(n) +
-    (n.id === graph!.selected && graph!.turns?.length
-      ? btn('turn:' + (graph!.turns.length - 1), turnCount())
+    (!historyMode && n.id === graph!.selected && graph!.turns?.length
+      ? btn('history', ui.t('wfItemLog', { count: graph!.turns.length }))
       : '') +
     (n.uid && graph!.selected !== n.id ? btn('open:' + n.id, t('wfView')) : '') +
     '</div></div>' +
@@ -1500,7 +1488,6 @@ function details(n: NodeData) {
     (upstream && downstream ? btn('delta:' + downstream.id, t('wfDelta'), 'class="compare"') : '') +
     (n.input && !['[]', '{}'].includes(n.input.trim()) ? section('wfInput', p(n.input)) : '') +
     (n.output && n.output !== request ? section('wfOutput', p(n.output)) : '') +
-    (calls ? section('wfFlow', calls) : '') +
     (received.length ? section('wfReceived', messages(received)) : '') +
     (sent.length ? section('wfSent', messages(sent)) : '') +
     (meta
@@ -1564,17 +1551,6 @@ function inspect() {
   const n = node()
   const selected = edge()
   const close = btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
-  if (flowMode && !flowItem) {
-    const entry = graph.trace!.entries[selection.index]
-    const display = flowView()
-    $('tabs').innerHTML =
-      (entry
-        ? btn('analysis', '‹ ' + t('wfAnalysisBack')) + '<strong>' + t('wfCallDetail') + '</strong>'
-        : '<strong>' + t('wfAnalysis') + '</strong>') + close
-    inspector.innerHTML = entry ? display.detail(entry, selection.index) : display.overview()
-    inspector.scrollTop = 0
-    return
-  }
   if (selectedTurn >= 0 && historyMode) return inspectTurn(graph.turns!, close)
   if (selected && tab === 'detail') {
     $('tabs').innerHTML = '<strong>' + t('wfConversation') + '</strong>' + close
@@ -1587,9 +1563,7 @@ function inspect() {
   if (n.uid || n.evidence.some((entry) => entry.source !== 'unknown')) tabs.push(['code', 'wfCode'])
   if (n.uid) tabs.push(['draft', 'wfDraft'])
   $('tabs').innerHTML =
-    (flowMode ? btn('analysis', '‹ ' + t('wfAnalysisBack')) : '') +
-    tabs.map(([name, label]) => btn(name, t(label), 'aria-pressed="' + (tab === name) + '"')).join('') +
-    close
+    tabs.map(([name, label]) => btn(name, t(label), 'aria-pressed="' + (tab === name) + '"')).join('') + close
   inspector.innerHTML =
     '<div class="row">' +
     state(n) +
@@ -1859,18 +1833,14 @@ async function readTrace(index: number, side: 'prompt' | 'reply') {
           .slice(0, index)
           .reduce(
             (previous, p, i) =>
-              p.route === e.route &&
-              p.kind === e.kind &&
-              p.prompt &&
-              p.at > 0 &&
-              p.at < e.at &&
-              (!selection.direct || !p.association || p.association === 'direct')
-                ? i
-                : previous,
+              p.route === e.route && p.kind === e.kind && p.prompt && p.at > 0 && p.at < e.at ? i : previous,
             -1
           )
       : -1
-  const titleRoute = flowView().route(e, !prompt)
+  const workerLabel = (n?: number) => t('wfWorker') + (n ? ' ' + n : '')
+  const from = e.parentWorker ? workerLabel(e.parentWorker) : e.from || workerLabel()
+  const to = e.to || workerLabel(e.worker)
+  const titleRoute = prompt ? from + ' → ' + to : to + ' → ' + from
   const nav =
     (e.prompt
       ? btn(
@@ -2070,69 +2040,12 @@ async function action(value: string) {
       return compareText(before.prompt, stamp(before.at) + ' → ' + stamp(after.at))
     return
   }
-  if (name === 'traceTurn') {
-    const round = graph?.trace?.entries[Number(id)]?.round
-    if (round) {
-      await action('history')
-      await action('turn:' + (round - 1))
-    }
-    return
-  }
-  if (name === 'showStep') {
-    selection = initialFlow()
-    await action('flow')
-    await action('step:' + id)
-    flow.querySelector<HTMLElement>('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
-    return
-  }
-  if (name === 'step' || name === 'analysis' || name === 'traceItem' || name === 'traceEvidence') {
-    if (!flowMode || !graph) return
-    const fromKeyboard = document.activeElement?.matches(':focus-visible')
-    flowItem = name === 'traceItem' || name === 'traceEvidence'
-    current = graph.selected
-    tab = name === 'traceEvidence' ? 'code' : 'detail'
-    selection.index = name === 'step' ? Number(id) : -1
-    const opening = !inspectorOpen
-    inspectorOpen = true
-    if (catalogOpen && innerWidth < 1100) setCatalogOpen(false)
-    aside.hidden = false
-    if (opening) toolbar()
-    for (const el of Array.from(flow.querySelectorAll<HTMLElement>('[data-step]')))
-      el.setAttribute('aria-current', String(Number(el.dataset.step) === selection.index))
-    inspect()
-    if (opening && name === 'step')
-      flow.querySelector<HTMLElement>('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
-    if (fromKeyboard) $('tabs').querySelector('button')?.focus({ preventScroll: true })
-    return
-  }
-  if (name === 'flowFilter' || name === 'scope') {
-    if (!flowMode) return
-    if (name === 'scope') selection.direct = !selection.direct
-    selection.filter = name === 'scope' || selection.filter === id ? 'all' : id
-    const keepStep = name === 'flowFilter' && id === 'all' && inspector.contains(document.activeElement)
-    if (!keepStep) selection.index = -1
-    flowItem = false
-    draw()
-    if (!keepStep) flow.scrollTop = 0
-    else flow.querySelector<HTMLElement>('[aria-current=true]')?.scrollIntoView({ block: 'nearest' })
-    inspect()
-    flow.querySelector<HTMLElement>('.flow-filters button[aria-pressed=true]')?.focus({ preventScroll: true })
-    return
-  }
-  if (
-    name === 'flow' ||
-    name === 'history' ||
-    name === 'relations' ||
-    name === 'earlier' ||
-    name === 'later'
-  ) {
+  if (name === 'history' || name === 'backToCanvas' || name === 'earlier' || name === 'later') {
     const g = graph!
     const total = g.turns?.length || 0
     if (name === 'earlier') turnPage = pageStart(total, turnPage - 1)
     if (name === 'later') turnPage = pageEnd(total)
-    flowMode = name === 'flow'
-    flowItem = false
-    historyMode = !flowMode && name !== 'relations'
+    historyMode = name !== 'backToCanvas' && total > 0
     showFilters(false)
     selectedTurn = -1
     current = g.selected
@@ -2142,7 +2055,8 @@ async function action(value: string) {
     draw()
     inspect()
     fit(true)
-    $('legend').querySelector<HTMLElement>(`[data-action="${name}"]:enabled`)?.focus({ preventScroll: true })
+    const focus = name === 'history' ? 'backToCanvas' : name === 'backToCanvas' ? 'history' : name
+    document.querySelector<HTMLElement>(`[data-action="${focus}"]:enabled`)?.focus({ preventScroll: true })
     return
   }
   if (name === 'filters') {
@@ -2225,10 +2139,6 @@ async function action(value: string) {
     }
   }
   if (name === 'node' || name === 'edge' || name === 'turn') {
-    if (flowMode) {
-      flowMode = flowItem = false
-      toolbar()
-    }
     const focused = document.activeElement as HTMLElement | null
     const roundSelect = focused?.matches('[data-round]')
     const keyboardEdge = focused?.matches('.edge-pill:focus-visible')
