@@ -4148,6 +4148,26 @@ test('only the requested local chat can close, with strict checks on the host re
   assert.equal(await closeLocalBotChat(bot, solo, async () => { throw Error('unavailable') }), 'failed')
 })
 
+test('only a superseded zero-length completion with a later settlement can be skipped', () => {
+  const settled = { ...native(t - 2000, t - 2000), sid: solo, current: 0, at: t - 1000 }
+  const b = empty()
+  local(b, [settled], t)
+  assert.equal(b.bots[0].ok, true)
+  assert.deepEqual(b.warnings, [])
+  assert.deepEqual(b.history, [])
+  assert.deepEqual(b.sessions, [])
+
+  for (const change of [
+    { current: 1 }, { last: 'open' }, { at: settled.end }, { at: t + 1 },
+    { phase: 'running' }, { result: 'unconfirmed' }, { end: settled.start - 1 }, { uid: '' }
+  ]) {
+    const invalid = empty()
+    local(invalid, [{ ...settled, ...change }], t)
+    assert.equal(invalid.bots[0].ok, false)
+    assert.deepEqual(invalid.history, [])
+  }
+})
+
 test('close handler rechecks a full snapshot and refuses stale, remote, busy and incomplete targets', async () => {
   const owner = testId(1), bot = 'local/' + owner, home = testId(2), work = testId(3)
   const workspace = 'folder:' + testId(4)
@@ -4155,7 +4175,11 @@ test('close handler rechecks a full snapshot and refuses stale, remote, busy and
   const request = { botId: bot, chatId: solo, confirmed: true as const }
   const data: Inputs = {
     roster: [{ id: owner, name: 'Local', agent: 'codex', workspace, home }],
-    members: [], page: { hosts: ['local'], omitted: [], partial: false, rows: [] }, turns: [],
+    members: [], page: { hosts: ['local'], omitted: [], partial: false, rows: [] },
+    turns: [
+      { ...native(t - 2000, t - 2000), workspace, sid: testId(8), current: 0, at: t - 1000 },
+      { ...native(t - 1500, t - 1000, '2/1'), workspace, sid: testId(8) }
+    ],
     activeItems: [{ botId: owner, uid: '123', number: 1, chatId: work, status: 'needs_you' }],
     openChats: [
       { ...idle, sid: home, homeChat: true }, { ...idle, sid: uid, current: true },
@@ -4177,6 +4201,7 @@ test('close handler rechecks a full snapshot and refuses stale, remote, busy and
       mounted.request('attendance.closeChat', { ...request, ...fields })
     const first = await mounted.request('attendance.read')
     const lane = buildGlobalTopology([row(first, t)], first, '', t).lanes[0]
+    assert.deepEqual(first.history.map((h) => h.uid), ['2/1'])
     assert.deepEqual(lane.execs.filter((e) => e.closable).map((e) => e.jump), [
       { kind: 'chat', botId: bot, chatId: solo }
     ])

@@ -124,7 +124,12 @@ function adopt(b: Book, s: Session, t: LocalTurn, until: number, previous?: Sess
 
 function applyTurn(b: Book, id: Identity, t: LocalTurn, now: number) {
   const end = t.end || 0
-  if (!t.uid || !validTime(t.start, end || now) || t.start === end || end > now) return false
+  if (!t.uid || !validTime(t.start, end || now) || end > now) return false
+  // A prior attempt may start and finish in the same millisecond. When the
+  // session settled again later, it contributes no time or current state.
+  if (t.start === end)
+    return t.current === 0 && t.phase === 'completed' && t.result !== 'unconfirmed' &&
+      t.last === 'settled' && t.at > end && validTime(t.at, now)
   const done =
     end && ['completed', 'failed', 'cancelled', 'interrupted'].includes(t.phase) && t.result !== 'unconfirmed'
   const live = !end && t.phase === 'running' && t.last === 'open' && t.current === 1
