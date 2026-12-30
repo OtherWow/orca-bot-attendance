@@ -1395,6 +1395,7 @@ async function jumpTo(payload: JumpTarget) {
     else if (res?.reason === 'cancelled') notify('jumpCancelled')
     else if (res?.reason === 'rate_limited') notify('jumpRateLimited')
     else if (res?.reason === 'remote') notify('remote')
+    else if (res?.reason === 'paired_failed') notify('pairedJumpFailed')
     else if (res?.reason === 'failed') notify('jumpFailed')
     else notify('notFound')
   } catch (err) {

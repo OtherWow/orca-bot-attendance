@@ -813,14 +813,42 @@ try {
       assert.equal(await page.evaluate(() => window.closeCalls.length), 2)
       assert.equal(await page.evaluate(() => window.jump.kind), 'terminal')
       await page.evaluate(() => { window.closeCalls = [] })
+      const remoteHost = 'runtime:00000000-1111-2222-3333-444444444441'
+      const workspace = 'folder:00000000-1111-2222-3333-444444444442'
+      const paired = { ...peer, host: remoteHost, workspace, id: remoteHost + '/' + workspace }
       const peerTabs = Array.from({ length: 8 }, (_, i) => ({
-        bot: peer.id, sid: 'tab-' + i, title: 'Test window ' + i, homeChat: false
+        bot: paired.id, sid: '00000000-1111-2222-3333-55555555555' + i, title: namesake, homeChat: false
       }))
-      await load({ ...peerLive, sessions: peerRuns.slice(0, 1), openChats: peerTabs })
+      const remoteWorker = { ...peerRuns[0], bot: paired.id, sid: '00000000-1111-2222-3333-555555555558' }
+      const runningTab = { ...remoteWorker, worker: false, sid: peerTabs[2].sid }
+      const remotePane = '00000000-1111-2222-3333-666666666666:00000000-1111-2222-3333-777777777777'
+      await load({ ...peerLive, bots: [paired], hostNames: { [remoteHost]: 'Windows' },
+        sessions: [remoteWorker, runningTab], openChats: peerTabs, terminals: [
+          { bot: paired.id, group: '', sid: remotePane, workspace, state: 'done', seen: now }
+        ] })
       assert.equal(await stage.locator('.topo-worker').count(), 1)
-      assert.equal(await stage.locator('.topo-node[data-tab]').count(), 8)
-      assert.equal(await stage.locator('.topo-elapsed').count(), 1)
-      assert.equal(await stage.locator('.topo-close, [data-jump-kind]').count(), 0)
+      assert.equal(await stage.locator('.topo-node[data-tab]').count(), 9)
+      assert.equal(await stage.locator('.topo-elapsed').count(), 2)
+      assert.equal(await stage.locator('.topo-close').count(), 0)
+      assert.equal(await stage.locator('[data-jump-kind]').count(), 10)
+      for (const { sid } of [peerTabs[2], peerTabs[4]]) {
+        await stage.locator('[data-jump-chat="' + sid + '"]').click()
+        assert.deepEqual(await page.evaluate(() => window.jump), {
+          kind: 'chat', botId: paired.id, chatId: sid, exact: true
+        })
+      }
+      await stage.locator('.topo-node.topo-worker').click()
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'chat', botId: paired.id, chatId: remoteWorker.sid
+      })
+      await stage.locator('[data-jump-kind="terminal"]').press('Enter')
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'terminal', botId: paired.id, paneKey: remotePane
+      })
+      await page.evaluate(() => { window.jumpResult = { ok: false, reason: 'paired_failed' } })
+      await stage.locator('[data-jump-chat="' + runningTab.sid + '"]').click()
+      assert.match(await page.locator('#toast').innerText(), /配对主机/)
+      await page.evaluate(() => { delete window.jumpResult })
       await checkTip(view)
       // Each quiet Bot gets its own lane. The expanded chats align with the live graph.
       const quiet = { ...switched, sessions: [], activeItems: [] }

@@ -12,6 +12,8 @@ import {
   discoverLocal,
   dispatchFile,
   focusLocalTerminal,
+  focusPairedTab,
+  type PairedTab,
   terminalTab,
   closeLocalBotChat,
   type CloseChatStatus,
@@ -192,7 +194,8 @@ export function start(
   reopenChat?: typeof reopenLocalBotChat,
   setupWorkflow?: (jump: (req: JumpReq) => Promise<JumpResult>) => () => void,
   focusPane: typeof focusLocalTerminal = focusLocalTerminal,
-  closeOne: typeof closeLocalBotChat = closeLocalBotChat
+  closeOne: typeof closeLocalBotChat = closeLocalBotChat,
+  focusPeer: typeof focusPairedTab = focusPairedTab
 ) {
   // The worker has no locale API. Keep the newest observation in memory only.
   let latestLocale: LocaleReport | undefined
@@ -897,6 +900,24 @@ export function start(
     return 'ok'
   }
   const validFolder = (ws?: string) => typeof ws === 'string' && /^folder:[a-f0-9-]{36}$/i.test(ws)
+  function pairedTarget(req: JumpReq): PairedTab | undefined {
+    const bot = book.bots.find((b) => b.id === req.botId)
+    if (!bot || !bot.host.startsWith('runtime:') || !validFolder(bot.workspace) ||
+        bot.id !== bot.host + '/' + bot.workspace || req.itemUid !== undefined || req.groupId !== undefined) return
+    const { host, workspace } = bot
+    if (req.kind === 'terminal') {
+      const pane = book.terminals?.find((p) => p.bot === bot.id && p.sid === req.paneKey)
+      if (pane) return { kind: 'terminal', host, workspace: pane.workspace, pane: pane.sid, sessionId: pane.sessionId }
+      return
+    }
+    if (req.kind !== 'chat' || !isReopenableLocalBotChatId(req.chatId)) return
+    const sid = req.chatId
+    if (req.exact === true && book.openChats?.some((t) => t.bot === bot.id && t.sid === sid && !t.terminal))
+      return { kind: 'chat', host, workspace, sid }
+    if (!req.exact && book.sessions.some((s) => s.bot === bot.id && s.sid === sid &&
+        s.worker && !s.group && !s.lost && s.state !== 'done'))
+      return { kind: 'worker', host, sid }
+  }
   const executeJump = async (req: JumpReq, entry: ActiveJump): Promise<JumpResult> => {
     const stopReason = (): 'superseded' | 'cancelled' | null => {
       if (stopped || entry.superseded) return 'superseded'
@@ -931,6 +952,16 @@ export function start(
     await queue
     const afterQueue = stopReason()
     if (afterQueue) return { ok: false, reason: afterQueue }
+    const paired = pairedTarget(req)
+    if (paired) {
+      const access = checkWorkspaceWriteCapability()
+      if (access !== 'ok') return { ok: false, reason: access === 'permission' ? 'permission' : 'paired_failed' }
+      const stale = () => !!stopReason() || JSON.stringify(pairedTarget(req)) !== JSON.stringify(paired)
+      const focused = await focusPeer(paired, stale).catch(() => false)
+      const reason = stopReason()
+      if (reason) return { ok: false, reason }
+      return focused ? { ok: true } : { ok: false, reason: 'paired_failed' }
+    }
     if (req.kind === 'terminal') {
       const bot = book.bots.find((b) => b.id === req.botId)
       if (!bot || !req.paneKey || typeof req.paneKey !== 'string') return { ok: false, reason: 'not_found' }

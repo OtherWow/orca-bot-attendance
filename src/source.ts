@@ -1,9 +1,10 @@
 // Cross-platform adapter for Orca (macOS & Windows).
 // No shell interpolation, credentials, raw CLI output buffers or database rows in logs.
 import { execFile } from 'node:child_process'
-import { basename, dirname, join } from 'node:path'
+import { createRequire } from 'node:module'
+import { basename, dirname, join, relative } from 'node:path'
 import { homedir } from 'node:os'
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
 import { childEnv, orcaDataDir, orcaPaths } from './entry.ts'
@@ -873,6 +874,82 @@ export async function focusLocalTerminal(
     const envelope = asObj(raw)
     return envelope?.ok === true && asObj(asObj(envelope.result)?.focus)?.navigated === true
   })
+}
+
+export type PairedTab =
+  | { host: string; kind: 'chat'; workspace: string; sid: string }
+  | { host: string; kind: 'worker'; sid: string }
+  | { host: string; kind: 'terminal'; workspace: string; pane: string; sessionId?: string }
+
+type DesktopPane = { executionHostId: string; worktreeId: string; tabId: string; leafId?: string }
+
+// Use the same local desktop reveal as Orca's paired terminal switch. Structured
+// chats have no terminal handle. Never fall back to focusing the server's window.
+async function revealOnDesktop(pane: DesktopPane) {
+  const { app, cli } = orcaPaths()
+  const resources = process.platform === 'darwin' ? 'Contents/Resources' : 'resources'
+  const file = join(app, resources, 'app.asar.unpacked', 'out', 'cli', 'runtime', 'client.js')
+  if (relative(file, realpathSync.native(file))) throw new Error('unexpected desktop client path')
+  const { RuntimeClient } = createRequire(file)(file) as {
+    RuntimeClient: new (dir: string, timeout: number, pairing: null, environment: null, cli: string) => {
+      call(method: 'terminal.reveal', pane: DesktopPane): Promise<unknown>
+    }
+  }
+  const desktop = new RuntimeClient(orcaDataDir(), 12_000, null, null, cli)
+  return desktop.call('terminal.reveal', pane)
+}
+
+// Only take host and workspace identifiers from the worker's inventory. Ask
+// the selected server for fresh placement metadata before changing local focus.
+export async function focusPairedTab(
+  target: PairedTab,
+  cancelled: () => boolean,
+  execCli: OrcaCliRunner = runOrcaCli,
+  reveal: (pane: DesktopPane) => Promise<unknown> = revealOnDesktop
+): Promise<boolean> {
+  const host = target.host
+  if (!host.startsWith('runtime:') || !uuidPattern.test(host.slice(8)) || cancelled()) return false
+  const env = ['--environment', host.slice(8), '--json']
+  const validWorkspace = (s: unknown): s is string =>
+    typeof s === 'string' && !!s.trim() && s.length <= 550 && !/[\x00-\x1f\x7f]/.test(s)
+  let pane: DesktopPane
+  if (target.kind === 'terminal') {
+    const tabId = terminalTab(target.pane)
+    if (!tabId || !validWorkspace(target.workspace)) return false
+    const present = await execCli(['agent', 'list', '--worktree=' + target.workspace, ...env], (raw) => {
+      const envelope = asObj(raw)
+      const result = asObj(envelope?.result)
+      if (envelope?.ok !== true || result?.truncated !== false || !Array.isArray(result.agents)) return false
+      const matches = result.agents.map(asObj).filter((a) =>
+        a?.hostId === 'local' && a.worktreeId === target.workspace && a.kind === 'terminal' &&
+        a.paneKey === target.pane && (!target.sessionId || a.orcaSessionId === target.sessionId))
+      return matches.length === 1
+    })
+    if (!present) return false
+    pane = { executionHostId: host, worktreeId: target.workspace, tabId, leafId: target.pane.split(':')[1] }
+  } else {
+    if (!uuidPattern.test(target.sid)) return false
+    const worktreeId = await execCli(['agent', 'show', 'orca_session_id:' + target.sid, ...env], (raw) => {
+      const envelope = asObj(raw)
+      const result = asObj(envelope?.result)
+      if (envelope?.ok !== true || result?.kind !== 'chat' || result.orcaSessionId !== target.sid ||
+          !Array.isArray(result.places) || result.places.length !== 1) return
+      const place = asObj(result.places[0])
+      if (place?.kind !== 'chat' || place.hostId !== 'local' || place.orcaSessionId !== target.sid ||
+          typeof place.paneKey !== 'string' || sessionFromPane(place.paneKey) !== target.sid ||
+          (target.kind === 'chat' && place.worktreeId !== target.workspace)) return
+      return place.worktreeId
+    })
+    if (!validWorkspace(worktreeId)) return false
+    // A chat has no split pane. Orca rejects an explicit null on input,
+    // but normalizes an omitted leaf to null in its navigation receipt.
+    pane = { executionHostId: host, worktreeId, tabId: 'agent-session:' + target.sid }
+  }
+  if (cancelled()) return false
+  const response = asObj(await reveal(pane))
+  const receipt = asObj(asObj(response?.result)?.reveal)
+  return response?.ok === true && receipt?.navigated === true && receipt.executionHostId === host &&
+    receipt.worktreeId === pane.worktreeId && receipt.tabId === pane.tabId && receipt.leafId === (pane.leafId ?? null)
 }
 
 export async function reopenLocalBotChat(
