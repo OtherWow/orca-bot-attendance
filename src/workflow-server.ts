@@ -9,10 +9,12 @@ const host = '127.0.0.1'
 const maxBody = 256 * 1024
 const csp =
   "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
-const modules = new Set(['/workflow.ts', '/workflow-model.ts', '/i18n.ts', '/locales.ts'])
+const modules = new Set(['/workflow.ts', '/workflow-model.ts', '/model.ts', '/i18n.ts', '/locales.ts'])
 const methods = [
   'attendance.workflowTarget',
   'attendance.workflowCatalog',
+  'attendance.workflowCatalogPart',
+  'attendance.avatar',
   'attendance.workflowGraph',
   'attendance.workflowMessage',
   'attendance.workflowDraft',

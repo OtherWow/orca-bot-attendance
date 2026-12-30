@@ -1,6 +1,10 @@
+import { createBotAvatars } from './model.ts'
 import { createI18n, type Key } from './i18n.ts'
 import {
   isWorkflowActive,
+  workflowSessions,
+  type WorkflowCatalogBot,
+  type WorkflowWindow,
   workflowKind,
   workflowOrigin,
   workflowColumns,
@@ -216,10 +220,11 @@ const catalogFilters: Record<string, Key> = {
 }
 let catalogFilter = 'all'
 let catalogRequest = 0
+let catalogStale = false
 let choosing = false
 
-function groupOpen(id: string) {
-  return catalogSearch.value.trim() ? (searchExpansion.get(id) ?? true) : (botExpansion.get(id) ?? false)
+function groupOpen(id: string, initial = false, reveal = true) {
+  return catalogSearch.value.trim() ? (searchExpansion.get(id) ?? reveal) : (botExpansion.get(id) ?? initial)
 }
 
 function catalogLabels() {
@@ -246,7 +251,10 @@ function setCatalogOpen(open: boolean) {
   catalogOpen = open
   $('catalog').hidden = !open
   catalogLabels()
-  if (open) renderCatalog()
+  if (open) {
+    renderCatalog()
+    refreshWindows()
+  }
   if (choosing && !target.choices.length) renderPicker()
   if (graph && innerWidth >= 860) fit(true)
 }
@@ -269,6 +277,73 @@ function catalogItem(item: Candidate, selected: boolean) {
   </button>`
 }
 
+const { avatar: botAvatar, retain: retainAvatars } = createBotAvatars((input) =>
+  orca.plugin.request('attendance.avatar', input)
+)
+const catalogWindows = new Map<string, { botId: string; tab: WorkflowWindow }>()
+const windowTitle = (tab: WorkflowWindow) =>
+  tab.title || t(tab.terminal ? 'topoTerminal' : tab.homeChat ? 'topoDirectChat' : 'topoChatTag')
+
+function catalogRecords(
+  items: Candidate[],
+  key: string,
+  selected: (item: Candidate) => boolean,
+  revealHistory: boolean
+) {
+  const cards = (rows: Candidate[]) => rows.map((item) => catalogItem(item, selected(item))).join('')
+  const active = items.filter((item) => isWorkflowActive(item.status))
+  let html = ''
+  for (const kind of ['item', 'chat'] as const) {
+    const rows = active.filter((item) => workflowKind(item) === kind)
+    if (!rows.length) continue
+    html += `<div class="cat-section">${t(catalogFilters[kind])} <span>${ui.number(rows.length)}</span></div>${cards(rows)}`
+  }
+  const history = items.filter((item) => !isWorkflowActive(item.status))
+  if (history.length) {
+    const id = 'history:' + key
+    const open = groupOpen(id, false, revealHistory)
+    html += `<button type="button" class="cat-history" data-action="branch:${esc(id)}" aria-expanded="${open}">
+      ${t('wfCatalogHistory')} <span>${ui.number(history.length)}</span>
+    </button>${open ? cards(history) : ''}`
+  }
+  return `<div class="cat-records">${html}</div>`
+}
+
+const windowIcons = {
+  home: 'M2 10 10 3l8 7v7H2zM8 17v-5h4v5',
+  chat: 'M4 3h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H8l-5 3V5a2 2 0 0 1 1-2Z',
+  terminal: 'M2 3h16v14H2zM5 7l3 3-3 3m5 0h4'
+}
+function catalogWindow(
+  botId: string,
+  tab: WorkflowWindow,
+  rows: Candidate[],
+  selected: (item: Candidate) => boolean,
+  revealHistory: boolean
+) {
+  const kind = tab.terminal ? 'terminal' : tab.homeChat ? 'home' : 'chat'
+  const key = JSON.stringify([botId, kind, tab.sid])
+  catalogWindows.set(key, { botId, tab })
+  const label = windowTitle(tab)
+  const jump = esc(ui.t('wfCatalogOpenWindow', { name: label }))
+  const open = groupOpen(key, true)
+  const controls = rows.length
+    ? `data-action="branch:${esc(key)}" aria-expanded="${open}" title="${esc(label)}"`
+    : `data-action="window:${esc(key)}" title="${jump}" aria-label="${jump}"`
+  return `<div class="cat-session">
+    <div class="cat-window${tab.current ? ' current' : ''}">
+      <button class="cat-tab" type="button" ${controls}${tab.current ? ' aria-current="location"' : ''}>
+        <svg aria-hidden="true" viewBox="0 0 20 20"><path d="${windowIcons[kind]}"/></svg>
+        <span class="cut">${esc(label)}</span>
+        ${tab.current ? `<small>${t('topoCurrentTab')}</small>` : ''}
+        ${!rows.length ? '<span class="cat-go" aria-hidden="true">↗</span>' : ''}
+      </button>
+      ${rows.length ? `<button class="cat-go" type="button" data-action="window:${esc(key)}" title="${jump}" aria-label="${jump}">↗</button>` : ''}
+    </div>
+    ${rows.length && open ? catalogRecords(rows, key, selected, revealHistory) : ''}
+  </div>`
+}
+
 function renderCatalog(resetScroll = false) {
   if (!catalogOpen) return
   if (!catalog) {
@@ -278,49 +353,62 @@ function renderCatalog(resetScroll = false) {
   const query = catalogSearch.value.trim().toLowerCase()
   const selected = graph && node(graph.selected)
   const rootId = selected?.kind === 'chat' && selected.dispatch ? graph?.line : selected?.id
+  const picked = (item: Candidate) => item.id === rootId || item.id === selected?.uid
   const groups: string[] = []
-  const empty: string[] = []
+  const empty: WorkflowCatalogBot[] = []
+  catalogWindows.clear()
   for (const [index, bot] of catalog.bots.entries()) {
     const matchesBot = bot.name.toLowerCase().includes(query)
-    if (!bot.total) {
-      if (catalogFilter === 'all' && matchesBot)
-        empty.push(`<div class="cut" title="${esc(bot.name)}">${esc(bot.name)}</div>`)
+    const { groups: windows, other } = workflowSessions(bot)
+    if (!bot.total && !windows.length) {
+      if (catalogFilter === 'all' && matchesBot) empty.push(bot)
       continue
     }
-    const rows = bot.items.filter((item) => {
+    const matching = (items: Candidate[], matches: boolean) => items.filter((item) => {
       const kind = workflowKind(item)
-      if (
-        catalogFilter === 'active'
-          ? !isWorkflowActive(item.status)
-          : catalogFilter !== 'all' && catalogFilter !== kind
-      )
+      if (catalogFilter === 'active' ? !isWorkflowActive(item.status) : catalogFilter !== 'all' && catalogFilter !== kind)
         return false
-      return (
-        matchesBot ||
-        [workflowLabel(item), item.title, t(catalogFilters[kind])].some((label) =>
-          label.toLowerCase().includes(query)
-        )
+      return matches || [workflowLabel(item), item.title, t(catalogFilters[kind])].some((label) =>
+        label.toLowerCase().includes(query)
       )
     })
-    if (!rows.length) continue
-    if (choosing && !botExpansion.has(bot.id) && (bot.active || index < 2)) botExpansion.set(bot.id, true)
+    const filtered = windows.flatMap(({ tab, items }) => {
+      const matches = matchesBot || windowTitle(tab).toLowerCase().includes(query)
+      const rows = matching(items, matches)
+      return rows.length || (matches && catalogFilter === 'all') ? [{ tab, rows, matches }] : []
+    })
+    const rest = matching(other, matchesBot)
+    if (!filtered.length && !rest.length) continue
+    if (choosing && !botExpansion.has(bot.id) && (bot.active || index < 2 || windows.some((w) => w.tab.current)))
+      botExpansion.set(bot.id, true)
     const open = groupOpen(bot.id)
-    const active = bot.active
-      ? `<span class="cat-active" title="${ui.t('wfCatalogActiveCount', { count: bot.active })}">● ${ui.number(bot.active)}</span>`
-      : ''
+    const needs = bot.items.filter((item) => workflowKind(item) === 'item' && item.status === 'needs_you').length
+    const count = ui.t('wfCatalogWindows', { count: windows.length })
+    const pending = needs ? ui.t('wfCatalogPending', { count: needs }) : ''
+    let contents = ''
+    if (open) {
+      contents = filtered
+        .map(({ tab, rows, matches }) => catalogWindow(bot.id, tab, rows, picked, !matches))
+        .join('')
+      if (rest.length) {
+        const title = t('wfCatalogOther')
+        contents += `<div class="cat-other">${title}</div>${catalogRecords(rest, bot.id, picked, !matchesBot)}`
+      }
+    }
     groups.push(`<div class="cat-bot">
       <button type="button" class="cat-group" data-action="bot:${esc(bot.id)}" aria-expanded="${open}">
-        <strong class="cut" title="${esc(bot.name)}">${esc(bot.name)}</strong>${active}
-        <span class="cat-total" title="${ui.t('wfCatalogTotal', { count: bot.total })}">${ui.number(bot.total)}</span>
+        ${botAvatar(bot)}
+        <span class="cat-identity"><strong class="cut" title="${esc(bot.name)}">${esc(bot.name)}</strong><small>${count}</small></span>
+        ${pending ? `<span class="cat-pending">${pending}</span>` : ''}
       </button>
-      ${open ? rows.map((item) => catalogItem(item, item.id === rootId || item.id === selected?.uid)).join('') : ''}
+      ${contents}
     </div>`)
   }
   if (empty.length) {
     const open = groupOpen('')
     groups.push(`<div class="cat-empty">
       ${btn('emptyBots', ui.t('wfCatalogNoTasks', { count: empty.length }), `class="cat-group" aria-expanded="${open}"`)}
-      ${open ? empty.join('') : ''}
+      ${open ? empty.map((bot) => `<div class="cat-no-work">${botAvatar(bot)}<span class="cut" title="${esc(bot.name)}">${esc(bot.name)}</span></div>`).join('') : ''}
     </div>`)
   }
   const top = catalogList.scrollTop
@@ -334,14 +422,45 @@ function renderCatalog(resetScroll = false) {
       ?.focus({ preventScroll: true })
 }
 
+async function unpackWorkflow<T>(packed: string): Promise<T> {
+  const bytes = Uint8Array.from(atob(packed), (c) => c.charCodeAt(0))
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
+  return new Response(stream).json()
+}
+
+// Refresh only the directory when returning from Orca. Leave the selected
+// graph, canvas position and expansion choices untouched.
+function refreshWindows() {
+  if (catalogStale && catalogOpen && !document.hidden && !catalogRefresh.disabled) void readCatalog()
+}
+window.addEventListener('blur', () => { catalogStale = true })
+window.addEventListener('focus', refreshWindows)
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) catalogStale = true
+  else refreshWindows()
+})
+
 async function readCatalog(manual = false) {
   const request = ++catalogRequest
+  catalogStale = false
   catalogRefresh.disabled = true
   if (!catalog) renderCatalog()
   try {
     const result = await orca.plugin.request('attendance.workflowCatalog')
     if (request !== catalogRequest) return
-    catalog = result
+    let next: WorkflowCatalog
+    if ('bots' in result) next = result
+    else {
+      let packed = result.data
+      for (let index = 1; index < result.count; index++) {
+        packed += await orca.plugin.request('attendance.workflowCatalogPart', { revision: result.revision, index })
+        if (request !== catalogRequest) return
+      }
+      next = await unpackWorkflow<WorkflowCatalog>(packed)
+    }
+    if (request !== catalogRequest) return
+    catalog = next
+    retainAvatars(catalog.bots, manual)
     if (choosing && !target.choices.length) renderPicker()
   } catch {
     if (manual && request === catalogRequest) notify('wfCatalogError')
@@ -349,6 +468,7 @@ async function readCatalog(manual = false) {
     if (request === catalogRequest) {
       catalogRefresh.disabled = false
       renderCatalog()
+      if (document.hasFocus()) refreshWindows()
     }
   }
 }
@@ -493,9 +613,7 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
   const loadingTop = catalogList.scrollTop
   try {
     const packed = await orca.plugin.request('attendance.workflowGraph', { id })
-    const bytes = Uint8Array.from(atob(packed), (c) => c.charCodeAt(0))
-    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'))
-    const g: Graph = await new Response(stream).json()
+    const g = await unpackWorkflow<Graph>(packed)
     if (ticket !== generation) return
     g.origin ??= workflowOrigin(g, [g.line])
     if (!g.log) showItemContext(g)
@@ -3215,9 +3333,20 @@ async function action(value: string, fromCanvas = false) {
     catalogLabels()
     return renderCatalog(true)
   }
-  if (name === 'bot' || name === 'emptyBots') {
+  if (name === 'window') {
+    const entry = catalogWindows.get(id)
+    if (!entry) return
+    const { botId, tab } = entry
+    const result = await orca.plugin.request('attendance.jump', tab.terminal
+      ? { kind: 'terminal', botId, paneKey: tab.sid }
+      : { kind: 'chat', botId, chatId: tab.sid, exact: true })
+    if (!result.ok) notify()
+    return
+  }
+  if (name === 'bot' || name === 'emptyBots' || name === 'branch') {
     const expansion = catalogSearch.value.trim() ? searchExpansion : botExpansion
-    expansion.set(id, !groupOpen(id))
+    const control = catalogList.querySelector(`[data-action="${CSS.escape(value)}"]`)
+    expansion.set(id, control?.getAttribute('aria-expanded') !== 'true')
     return renderCatalog()
   }
   if (name === 'pick') {

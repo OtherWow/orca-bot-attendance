@@ -135,6 +135,14 @@ const archived = Array.from({ length: 3 }, (_, i) => ({
 }))
 const directoryItems = [
   chat,
+  ...[9011,9012,9013].map((n) => ({
+    ...make(n, '后期制作', 'studio', '确认第 ' + (n - 9010) + ' 个剪辑版本', 'needs_you'),
+    start: start - n * 1000
+  })),
+  ...Array.from({ length: 200 }, (_, i) => ({
+    ...make(7000 + i, '后期制作', 'studio', '早期校对记录 ' + i, 'done'),
+    start: start - (900 + i) * 60000
+  })),
   edit,
   { ...audio, start: start - 8 * 60000 },
   prior,
@@ -159,6 +167,41 @@ const directory = buildWorkflowCatalog(
   directoryBots,
   directoryItems.map(({ request, input, output, source, evidence, ...item }) => item)
 )
+
+const profile = {
+  avatars: new Map([
+    [bot, 'mascot:A1'], ['local/review', '💡'], ['local/design', 'upload:missing:1'],
+    ['local/archive', '🌙'], ['local/producer', 'upload:studio:1']
+  ]),
+  tabs: [
+    { bot, sid: 'studio', homeChat: true, current: true },
+    { bot, sid: 'sound', homeChat: false, title: '同名窗口' },
+    { bot, sid: 'thread', homeChat: false, title: '同名窗口' },
+    { bot, sid: 'term', homeChat: false, terminal: true, title: '独立终端' },
+    { bot: 'local/review', sid: 'review', homeChat: true },
+    { bot: 'local/writing', sid: 'empty', homeChat: true },
+    { bot: 'remote/studio', sid: 'studio', homeChat: true, title: 'Excluded' }
+  ]
+}
+const sidebar = {
+  snapshot: async () => profile,
+  async readAvatar({ botId, avatar, index }) {
+    if (profile.avatars.get(botId) !== avatar || index !== 0) return null
+    if (avatar === 'mascot:A1') return {
+      data: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" fill="#75bacf"/><circle cx="16" cy="18" r="10" fill="#ffdb88"/><path d="M12 14v3m8-3v3m-7 4q3 3 6 0" stroke="#1b1b20" stroke-width="2" fill="none"/></svg>').toString('base64'),
+      more: false
+    }
+    if (avatar === 'upload:studio:1') return {
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+KDvZAAAAAElFTkSuQmCC',
+      more: false
+    }
+    return null
+  }
+}
+const waitAvatar = (page, id) => page.waitForFunction((id) => {
+  const avatar = document.querySelector('[data-action="bot:local/' + id + '"] .avatar')
+  return avatar && getComputedStyle(avatar, '::after').backgroundImage.includes('data:image/png')
+}, id)
 
 const msg = (id, from, to, subject, type = 'handoff', reply = '') => ({
   id,
@@ -976,16 +1019,54 @@ async function checkCatalog(page, theme) {
   await studio.click()
   assert.equal(await item(edit.id).count(), 0)
   await studio.click()
+  await waitAvatar(page, 'studio')
+  await waitAvatar(page, 'producer')
+  assert.equal(await studio.locator('.cat-identity small').innerText(), '4 个窗口')
+  assert.equal(await studio.locator('.cat-pending').innerText(), '待确认 3')
+  assert.equal(await list.locator('[data-action="bot:local/review"] .avatar').getAttribute('data-emoji'), '💡')
+  assert.equal(await list.locator('[data-action="bot:local/design"] .avatar svg').count(), 1)
+  const tabs = list.locator('.cat-session')
+  assert.deepEqual(await tabs.locator('.cat-tab .cut').allTextContents(), ['主聊天', '同名窗口', '同名窗口', '独立终端'])
+  assert.equal(await tabs.locator('.cat-window.current').count(), 1)
+  assert.equal(await tabs.nth(0).locator('.cat-item').count(), 4)
+  assert.equal(await tabs.nth(1).locator('[data-action="pick:u9004"]').count(), 1)
+  assert.equal(await tabs.nth(2).locator('[data-action="pick:chain_demo"]').count(), 1)
+  assert.equal(await tabs.nth(3).locator('.cat-item').count(), 0)
+  assert.ok(!(await list.innerText()).includes('Excluded'))
+  assert.equal(await item(prior.id).count(), 0)
+  const more = tabs.first().locator('.cat-history')
+  assert.equal(await more.getAttribute('aria-expanded'), 'false')
+  assert.match(await more.innerText(), /201/)
+  await page.locator('#catalog').screenshot({ path: '.dev/workflow-sidebar-' + theme + '.png' })
+  await more.click()
   assert.ok(await item(prior.id).isVisible())
+  assert.equal(await item('u7199').count(), 1)
+  await more.click()
+  await search.fill('后期制作')
+  assert.equal(await more.getAttribute('aria-expanded'), 'false')
+  await more.click()
+  assert.ok(await item('u7199').isVisible())
+  await search.fill('主聊天')
+  assert.equal(await more.getAttribute('aria-expanded'), 'false')
+  await search.fill('#7199')
+  assert.ok(await item('u7199').isVisible())
+  await search.fill('')
+  assert.equal(await item('u7199').count(), 0)
+  await tabs.nth(1).locator('.cat-tab').click()
+  assert.equal(await item('u9004').count(), 0)
+  assert.ok(await item('chain_demo').isVisible())
+  await tabs.nth(1).locator('.cat-tab').click()
   assert.ok(!(await list.innerText()).includes('Archive'))
   await list.locator('[data-action=emptyBots]').click()
   assert.match(await list.innerText(), /Archive/)
   await list.locator('[data-action=emptyBots]').click()
   await search.fill('aRCHive')
   assert.match(await list.innerText(), /Archive/)
+  assert.equal(await list.locator('.cat-no-work .avatar').getAttribute('data-emoji'), '🌙')
   await search.fill('审片组')
   assert.equal(await list.locator('.cat-bot').count(), 1)
-  assert.equal(await list.locator('.cat-item').count(), 2)
+  assert.equal(await list.locator('.cat-item').count(), 1)
+  assert.equal(await list.locator('.cat-history').getAttribute('aria-expanded'), 'false')
   await search.fill('tRAILER')
   assert.equal(await list.locator('.cat-item').count(), 1)
   const title = item('u8997').locator('.cut')
@@ -1023,10 +1104,30 @@ async function checkCatalog(page, theme) {
   assert.equal(await page.locator('.node').count(), nodes.length)
   await checkChat(page, theme)
   await select(edit.id, 9003)
+  await tabs.nth(1).locator('.cat-tab').click()
+  const back = nextCatalog(page)
+  const canvas = await page.locator('#world').getAttribute('style')
+  profile.tabs.push({ bot, sid: 'new', homeChat: false, title: '新窗口' })
+  try {
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('blur'))
+      window.dispatchEvent(new Event('focus'))
+    })
+    assert.ok((await back).ok())
+    await list.locator('.cat-tab', { hasText: '新窗口' }).waitFor()
+    assert.equal(await studio.locator('.cat-identity small').innerText(), '5 个窗口')
+    assert.equal(await tabs.nth(1).locator('.cat-tab').getAttribute('aria-expanded'), 'false')
+    assert.equal(await item(edit.id).getAttribute('aria-current'), 'true')
+    assert.equal(await page.locator('#world').getAttribute('style'), canvas)
+  } finally {
+    profile.tabs.pop()
+  }
+  await tabs.nth(1).locator('.cat-tab').click()
   const refresh = nextCatalog(page)
   await page.click('#catalogRefresh')
   assert.ok((await refresh).ok())
   await page.waitForSelector('#catalogRefresh:enabled')
+  assert.equal(await studio.locator('.cat-identity small').innerText(), '4 个窗口')
   await page.mouse.move(0, 0)
   await checkContrast(page, theme, '#catalog')
   await checkContrast(page, theme, '.node, #inspector, #tools')
@@ -1043,6 +1144,9 @@ async function checkCatalog(page, theme) {
     return el.scrollTop
   })
   assert.ok(bottom > 0)
+  const review = list.locator('[data-action="bot:local/review"]')
+  if ((await review.getAttribute('aria-expanded')) === 'false') await review.click()
+  await review.locator('..').locator('.cat-history').click()
   await select('u8998', 8998)
   assert.equal(await list.evaluate((el) => el.scrollTop), bottom)
   await page.setViewportSize(size)
@@ -1139,7 +1243,7 @@ async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
     if (msg.type() === 'error' && msg.text().includes('Content Security Policy')) errors.push(msg.text())
   })
   const readCount = reads.length
-  const jumpCount = jumps.length
+  let jumpCount = jumps.length
   const action = (name) =>
     page
       .locator('[data-action="' + name + '"]')
@@ -1157,6 +1261,16 @@ async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
   assert.equal(await page.evaluate(() => document.cookie), '')
   assert.equal(await page.evaluate(() => orca.shell), undefined)
   await checkCatalog(page, theme)
+  for (const target of [page.locator('.cat-session').nth(2).locator('button.cat-go'), page.locator('.cat-session').nth(3).locator('.cat-tab')]) {
+    const jumped = page.waitForResponse((r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON().name === 'attendance.jump')
+    await target.click()
+    assert.ok((await jumped).ok())
+  }
+  assert.deepEqual(jumps.slice(jumpCount), [
+    { kind: 'chat', botId: bot, chatId: 'thread', exact: true },
+    { kind: 'terminal', botId: bot, paneKey: 'term' }
+  ])
+  jumpCount = jumps.length
   await action('node:u9003')
   assert.equal(reads.length, readCount)
   await page.locator('#inspector [data-action="prompt:msg_2"]').first().click()
@@ -1315,7 +1429,8 @@ try {
         return true
       },
       jump,
-      (rpc) => workflowServer(rpc, { port: 0 })
+      (rpc) => workflowServer(rpc, { port: 0 }),
+      sidebar
     ]
     let stop = workflowHandlers(...workerArgs)
     for (const page of [panel, canvas]) {
@@ -1336,6 +1451,7 @@ try {
       })
       await page.exposeFunction('request', async (name, input) => {
         if (name === 'attendance.snapshot') return snapshot
+        if (name === 'attendance.avatar') return sidebar.readAvatar(input)
         if (name === 'attendance.jump') return jump(input)
         return handlers.get(name)(input, { panel: { contributionId: 'workflow-board' } })
       })
@@ -1404,6 +1520,8 @@ try {
     assert.ok(await canvas.isHidden('#catalog'))
     await canvas.click('#catalogToggle')
     await canvas.waitForSelector('.cat-item.active')
+    await waitAvatar(canvas, 'studio')
+    assert.equal(await canvas.locator('.cat-tab').count(), 4)
     await canvas.click('#catalogToggle')
     assert.ok(await canvas.isHidden('#catalog'))
     await panel.click('#workflowCurrent')

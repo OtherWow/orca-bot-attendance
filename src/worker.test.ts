@@ -3055,6 +3055,25 @@ function peerWorktreeSample(host: string, titles: string[], parent = solo) {
   })
 }
 
+test('paired home labels recognize a unique Bot name without hiding a separate Home or same-named chats', () => {
+  const view = (titles: string[], live = false) => {
+    const page = peerWorktreeSample(remoteHost, ['Run checks'])
+    const home = page.rows[0]
+    home.agents = titles.map((tabTitle, index) => ({
+      ...chat(index ? testId(index + 2) : solo, live && !index ? 'working' : 'done', t),
+      tabTitle
+    }))
+    const book = empty()
+    syncPeers(book, page, t)
+    return book.openChats!.map((tab) => [tab.homeChat, tab.title ?? ''])
+  }
+  for (const live of [false, true])
+    assert.deepEqual(view(['Peer', 'Peer: review'], live), [[true, ''], [false, 'Peer: review']])
+  assert.deepEqual(view(['Peer', 'Home']), [[false, 'Peer'], [true, '']])
+  assert.deepEqual(view(['Peer', 'Peer']), [[false, 'Peer'], [false, 'Peer']])
+  assert.deepEqual(view(['Project']), [[false, 'Project']])
+})
+
 test('paired workspace tabs include idle chats beside the active worker, across local reads and closures', async () => {
   const p = peerWorktreeSample('local', ['Run checks'])
   const home = p.rows[0]
@@ -3516,12 +3535,48 @@ test('avatar bridge requires a current local bot and revision and ignores panel-
     const host = mockHost()
     const mounted = await mountWorker({
       default(orca) {
-        stop = worker.start(orca, async () => ({ ...input(), roster: await source.roster() }), () => t, 0)
+        stop = worker.start(
+          orca,
+          async () => ({
+            ...input(),
+            roster: await source.roster(),
+            openChats: [{ bot: 'local/b', sid: solo, homeChat: true, current: true }]
+          }),
+          () => t,
+          0,
+          async () => null,
+          undefined, undefined, undefined, undefined, undefined, undefined,
+          (jump, sidebar) => workflowHandlers(
+            orca,
+            {
+              focus: async () => '',
+              match: async (targets) => targets.map((target) => associate([], target)),
+              list: async () => buildWorkflowCatalog([{ host: 'local', id: 'b', name: 'B' }], []),
+              graph: async () => { throw Error('not selected') },
+              message: async () => letter()
+            },
+            undefined,
+            jump,
+            (rpc) => workflowServer(rpc, { port: 0 }),
+            sidebar
+          )
+        )
       },
       deactivate: () => stop()
     }, { host })
     try {
       const query = { botId: 'local/b', avatar: 'upload:v1', index: 0, folder: '../ignored' }
+      const { url } = await mounted.request('attendance.workflowBrowser', { sid: 'unlinked' })
+      const { rpc } = await enterWorkflow(url)
+      const portrait = async (request: typeof query) => (await (await rpc('attendance.avatar', request)).json()).output
+      assert.equal(await portrait(query), null)
+      const { output } = await (await rpc('attendance.workflowCatalog')).json()
+      assert.equal(output.bots[0].avatar, query.avatar)
+      assert.deepEqual(output.bots[0].windows, [{ sid: solo, homeChat: true, current: true }])
+      assert.ok(!JSON.stringify(output).includes('example'))
+      assert.equal((await portrait(query)).data, png.toString('base64'))
+      assert.equal(await portrait({ ...query, botId: 'peer/b' }), null)
+      assert.equal(await portrait({ ...query, avatar: 'upload:v2' }), null)
       const reply = await mounted.request('attendance.avatar', query)
       assert.equal(reply?.data, png.toString('base64'))
       assert.equal(await mounted.request('attendance.avatar', { ...query, botId: 'peer/b' }), null)
@@ -3531,6 +3586,7 @@ test('avatar bridge requires a current local bot and revision and ignores panel-
       await mounted.request('attendance.refresh')
       assert.ok(mounted.posts.length > before)
       assert.equal(await mounted.request('attendance.avatar', query), null)
+      assert.equal(await portrait(query), null)
       assert.equal(restore(host.data().storage['attendance.v1']).bots[0].avatar, undefined)
     } finally {
       await mounted.deactivate()
@@ -8853,6 +8909,7 @@ test('reopenLocalBotChat verifies display-name-only UUID responses against lates
 import {
   associate,
   buildWorkflowCatalog,
+  workflowSessions,
   workflowColumns,
   workflowOrigin,
   workflowKind,
@@ -8879,7 +8936,7 @@ const wfRound = (number: number, start: number, end: number): Candidate => ({
   title: 'Shared title',
   status: 'done'
 })
-test('workflow catalog groups local top-level items, ranks active work and caps rows without losing counts', () => {
+test('workflow catalog keeps history beyond 60 rows and ranks active local work first', () => {
   const bots = ['Zulu', 'Busy', 'Empty', 'Done', 'Also', 'Test', 'Idle'].map((name) => ({
     name,
     id: name.toLowerCase(),
@@ -8908,13 +8965,43 @@ test('workflow catalog groups local top-level items, ranks active work and caps 
   assert.equal(group.total, 68)
   assert.equal(group.latest, 63)
   assert.equal(group.active, 4)
-  assert.equal(group.items.length, 60)
+  assert.equal(group.items.length, 68)
   assert.deepEqual(
     group.items.slice(0, 6).map((item) => item.number),
     [83, 82, 81, 80, 63, 62]
   )
-  assert.equal(group.items.at(-1)?.number, 8)
+  assert.equal(group.items.at(-1)?.number, 0)
   assert.deepEqual(result[4], { id: 'local/empty', name: 'Empty', total: 0, active: 0, latest: 0, items: [] })
+})
+
+test('workflow windows bind by Bot and session, with aliases, idle tabs and separate terminal IDs', () => {
+  const [bot] = buildWorkflowCatalog([{ id: 'test', name: 'Demo', host: 'local' }], []).bots
+  const rows = [
+    wfRound(1, 1, 2),
+    { ...wfRound(2, 2, 0), kind: 'chat' as const, sid: 'orca_session_id:second' },
+    { ...wfRound(3, 3, 0), sid: 'terminal' },
+    { ...wfRound(4, 4, 0), sid: '' },
+    { ...wfRound(5, 5, 0), sid: 'closed' },
+    { ...wfRound(6, 6, 0), bot: 'local/other' },
+    { ...wfRound(7, 7, 0), dispatch: 'child' }
+  ]
+  const { groups, other } = workflowSessions({
+    ...bot,
+    windows: [
+      { sid: 'chat', homeChat: true, current: true },
+      { sid: 'orca_session_id:chat', homeChat: true },
+      { sid: 'second', homeChat: false, title: 'Same' },
+      { sid: 'third', homeChat: false, title: 'Same' },
+      { sid: 'terminal', homeChat: false, terminal: true },
+      { sid: 'chat', homeChat: false, terminal: true },
+      { sid: '', homeChat: false }
+    ],
+    items: rows
+  })
+  assert.deepEqual(groups.map(({ items }) => items.map((i) => i.number)), [[1], [2], [], [], []])
+  assert.deepEqual(other.map((i) => i.number), [3, 4, 5])
+  assert.equal(groups[0].tab.current, true)
+  assert.equal(groups[4].tab.terminal, true)
 })
 
 test('workflow directory keeps chat roots and items but excludes workers of either kind', () => {
@@ -10881,6 +10968,61 @@ test('workflow idle shutdown waits for SSE disconnect, rotates sessions and disp
     await assert.rejects(fetch(next.origin))
   } finally {
     server.dispose()
+  }
+})
+
+test('large workflow catalogs preserve older entries across bounded chunks and reject mixed revisions', async () => {
+  const { inflateRawSync } = await import('node:zlib')
+  // Incompressible fixture so that the test exercises continuation requests too.
+  let seed = 789
+  const data = Buffer.alloc(1024 * 700)
+  for (let i = 0; i < data.length; i++) {
+    seed ^= seed << 13
+    seed ^= seed >>> 17
+    seed ^= seed << 5
+    data[i] = seed & 255
+  }
+  const directory = buildWorkflowCatalog(
+    [{ host: 'local', id: 'test', name: 'Studio' }],
+    Array.from({ length: 1400 }, (_, i) => ({
+      ...wfRound(i + 1, i, i + 1),
+      title: data.subarray(512 * i, 512 * (i + 1)).toString('base64'),
+      rootKey: 'private-index-key'
+    }))
+  )
+  let dispose!: () => void
+  const worker = await mountWorker({
+    default(orca) {
+      dispose = workflowHandlers(orca, {
+        focus: async () => '',
+        match: async () => [],
+        list: async () => directory,
+        graph: async () => { throw Error('not selected') },
+        message: async () => letter()
+      })
+    }
+  })
+  try {
+    const packed = await worker.request('attendance.workflowCatalog')
+    assert.ok(!('bots' in packed) && packed.count > 1)
+    const { revision, count } = packed
+    const part = (index: number, key = revision) =>
+      worker.request('attendance.workflowCatalogPart', { revision: key, index })
+    for (const index of [0, 0.5, count, -1]) await assert.rejects(part(index))
+    await assert.rejects(part(1, 'unknown'))
+    let text = packed.data
+    for (let index = 1; index < count; index++) text += await part(index)
+    const json = inflateRawSync(Buffer.from(text, 'base64')).toString()
+    assert.ok(!json.includes('private-index-key'))
+    const [bot] = JSON.parse(json).bots
+    assert.equal(bot.items.length, 1400)
+    assert.equal(bot.items.at(-1).title, directory.bots[0].items.at(-1)?.title)
+    await worker.request('attendance.workflowCatalog')
+    await worker.request('attendance.workflowCatalog')
+    await assert.rejects(part(1))
+  } finally {
+    dispose()
+    await worker.deactivate()
   }
 })
 

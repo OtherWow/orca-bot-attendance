@@ -3,7 +3,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { basename } from 'node:path'
 import { deflateRawSync } from 'node:zlib'
 import { boardFile, boardParentDir, openInOrca } from './entry.ts'
-import { WORKFLOW_LABEL_BATCH } from './model.ts'
+import { WORKFLOW_LABEL_BATCH, type OpenChat } from './model.ts'
 import { workflowServer } from './workflow-server.ts'
 import { workflowData } from './workflow-data.ts'
 import { letter, redact } from './workflow-evidence.ts'
@@ -15,6 +15,7 @@ import {
   type Target,
   type Match,
   type WorkflowCatalog,
+  type WorkflowWindow,
   type WorkflowRevision,
   type Letter,
   type Version
@@ -24,6 +25,13 @@ import { sessionReaders, traceReaders } from './workflow-trace.ts'
 type DraftRequest = { scope: 'task' | 'line'; id: string; checks?: Check[]; base?: number }
 type Appearance = { theme?: 'light' | 'dark'; locale?: string }
 type Jump = PluginRequests['attendance.jump']
+type Avatar = PluginRequests['attendance.avatar']
+export type WorkflowSidebar = {
+  snapshot(): Promise<{ avatars: Map<string, string>; tabs: readonly OpenChat[] }>
+  readAvatar(input: Avatar['input']): Promise<Avatar['output']>
+}
+type CatalogPart = { revision: string; index: number }
+type PackedCatalog = { revision: string; count: number; data: string }
 type Selection = Match & WorkflowRevision & { picker?: boolean }
 // Root keys correlate database rows. Only the opaque workflow ID crosses the bridge.
 function publicCandidate<T extends Candidate>({ rootKey, ...candidate }: T) {
@@ -40,7 +48,8 @@ declare module 'orca' {
     'attendance.workflowBrowser': { input: Target & Appearance; output: { url: string } }
     'attendance.workflowAppearance': { input: Appearance; output: null }
     'attendance.workflowTarget': { output: Selection }
-    'attendance.workflowCatalog': { output: WorkflowCatalog }
+    'attendance.workflowCatalog': { output: WorkflowCatalog | PackedCatalog }
+    'attendance.workflowCatalogPart': { input: CatalogPart; output: string }
     'attendance.workflowGraph': { input: { id: string }; output: string }
     'attendance.workflowMessage': { input: { id: string; scope?: 'session' }; output: Letter }
     'attendance.workflowDraft': { input: DraftRequest; output: Version[] }
@@ -55,7 +64,8 @@ export function workflowHandlers(
   data: WorkflowSource = workflowData(),
   launch = async () => openInOrca(await boardFile(boardParentDir(), true)),
   jump: (input: Jump['input']) => Promise<Jump['output']> = async () => ({ ok: false }),
-  serverFactory = workflowServer
+  serverFactory = workflowServer,
+  sidebar?: WorkflowSidebar
 ) {
   const epoch = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
   let seq = 0,
@@ -72,12 +82,48 @@ export function workflowHandlers(
   let lastGraph = ''
   let returnGraph = ''
   let catalogSeq = 0
+  const catalogAvatars = new Map<string, string>()
+  // Keep large directories below the panel bridge limit without hiding older
+  // records. A page can only resume the same snapshot, never mix revisions.
+  const chunkSize = 768 * 1024
+  const chunks = new Map<string, string>()
+  const catalogPart = ({ revision, index }: CatalogPart) => {
+    const data = chunks.get(revision)
+    if (!data || !Number.isSafeInteger(index) || index < 1 || index * chunkSize >= data.length)
+      throw Error('catalog_part')
+    return data.slice(index * chunkSize, (index + 1) * chunkSize)
+  }
   const loadCatalog = async () => {
     const ticket = ++catalogSeq
-    const catalog = (await data.list?.()) ?? { bots: [] }
-    if (ticket === catalogSeq)
-      catalogIds = new Set(catalog.bots.flatMap((bot) => bot.items.map((item) => item.id)))
-    return { bots: catalog.bots.map((bot) => ({ ...bot, items: bot.items.map(publicCandidate) })) }
+    const [catalog, live] = await Promise.all([data.list?.(), sidebar?.snapshot()])
+    const tabs = new Map<string, WorkflowWindow[]>()
+    for (const { bot, sid, title, homeChat, terminal, current } of live?.tabs ?? []) {
+      if (!bot.startsWith('local/') || !sid) continue
+      const list = tabs.get(bot) ?? []
+      list.push({ sid, homeChat, ...(title ? { title } : {}), ...(terminal ? { terminal } : {}),
+        ...(current ? { current } : {}) })
+      tabs.set(bot, list)
+    }
+    const bots = (catalog?.bots ?? []).map((bot) => {
+      const avatar = live?.avatars.get(bot.id)
+      return { ...bot, ...(avatar ? { avatar } : {}), ...(live ? { windows: tabs.get(bot.id) ?? [] } : {}),
+        items: bot.items.map(publicCandidate) }
+    })
+    if (ticket === catalogSeq) {
+      catalogIds = new Set(bots.flatMap((bot) => bot.items.map((item) => item.id)))
+      catalogAvatars.clear()
+      for (const bot of bots) if (bot.avatar) catalogAvatars.set(bot.id, bot.avatar)
+    }
+    const json = JSON.stringify({ bots })
+    if (Buffer.byteLength(json) <= chunkSize) return { bots }
+    const packed = deflateRawSync(json).toString('base64')
+    const revision = epoch + '/' + ticket
+    const count = Math.ceil(packed.length / chunkSize)
+    if (count > 1) {
+      chunks.set(revision, packed)
+      if (chunks.size > 2) chunks.delete(chunks.keys().next().value!)
+    }
+    return { revision, count, data: packed.slice(0, chunkSize) }
   }
   const focusedChat = async () =>
     data.focus(await orca.host.call('workspace.readContext').catch(() => null), async (workspaceId) => {
@@ -213,6 +259,11 @@ export function workflowHandlers(
         return target
       case 'attendance.workflowCatalog':
         return loadCatalog()
+      case 'attendance.workflowCatalogPart':
+        return catalogPart(input)
+      case 'attendance.avatar':
+        if (!input?.avatar || catalogAvatars.get(input.botId) !== input.avatar) return null
+        return sidebar?.readAvatar(input) ?? null
       case 'attendance.workflowGraph':
         return loadGraph(input, true)
       case 'attendance.workflowMessage':
@@ -236,6 +287,7 @@ export function workflowHandlers(
     }),
     orca.panels.handle('attendance.workflowTarget', () => target),
     orca.panels.handle('attendance.workflowCatalog', loadCatalog),
+    orca.panels.handle('attendance.workflowCatalogPart', catalogPart),
     orca.panels.handle('attendance.workflowGraph', (input) => loadGraph(input)),
     orca.panels.handle('attendance.workflowMessage', (input, ctx) =>
       ctx.panel.contributionId === 'workflow-board' ? message(input) : letter()
@@ -248,6 +300,8 @@ export function workflowHandlers(
     prompts = undefined
     sessionPrompts = undefined
     links.clear()
+    catalogAvatars.clear()
+    chunks.clear()
     server.dispose()
     handlers.forEach((h) => h.dispose())
   }

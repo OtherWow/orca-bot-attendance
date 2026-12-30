@@ -135,7 +135,9 @@ Edit or add a [local dictionary](src/locales.ts) against the English keys. Prese
 
 Open a workflow from a local segment card (Alt+↓) or **Workflow** next to **Topology**. Orca’s official `orca.shell.openExternal` API opens the canvas in your default browser. If the browser is unavailable, Orca opens its built-in editor. Cancelling the prompt stops the request. The Command Palette still opens the editor, where you can select **Open in browser ↗**.
 
-In **Bots & workflows**, numbered entries are items. **Chats** lists conversations with handoffs, questions or worker assignments. After 24 hours, unanswered requests without an explicit waiting flag leave the **Active** list but remain in the history.
+**Bots & workflows** shows each local bot’s avatar and name, open tab count and items that need your attention. Expand a bot to see its home chat, other conversations and standalone terminals. Click ↗ beside a tab to return to it in Orca.
+
+Each chat groups its **Items** and **Collab** entries by session ID, so chats with the same title stay separate. Records without a matching open tab appear under **Outside open tabs**. **History** starts collapsed. Search by title or number to find older records. Unanswered requests without an explicit waiting flag move from **Open** to **History** after 24 hours.
 
 Follow the connected cards from left to right, starting with the earliest verified chat. The canvas shows handoffs, the chat that created the item, the item itself and its processing turns. Dashed lines indicate context where a direct call cannot be confirmed. Drag a card to move it, drag the background to pan and use the wheel to zoom. Large graphs include a minimap in the bottom left. Use **Auto-layout** to restore the original arrangement.
 

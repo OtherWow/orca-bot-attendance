@@ -330,26 +330,33 @@ main {
 }
 .cat-bot,
 .cat-empty {
-  padding: 5px 0;
+  padding: 3px 0;
 }
-.cat-bot + .cat-bot,
-.cat-empty {
-  border-top: 1px solid var(--line);
+.cat-bot:has(.cat-group[aria-expanded='true']) {
+  padding-bottom: 7px;
 }
-.cat-group,
-.cat-item {
-  color: var(--fg);
-  width: 100%;
-  padding: 8px;
-  background: transparent;
+.cat-list button {
   text-align: left;
   border-color: transparent;
+  background: transparent;
+}
+.cat-group,
+.cat-item,
+.cat-history {
+  width: 100%;
+  color: var(--fg);
 }
 .cat-list button:hover:enabled {
   background: var(--field);
   border-color: transparent;
 }
-.cat-group::before {
+.cat-group {
+  padding: 6px 5px;
+  gap: 8px;
+}
+.cat-group::before,
+.cat-history::before,
+.cat-tab[aria-expanded]::before {
   content: '';
   flex: none;
   width: 6px;
@@ -357,33 +364,155 @@ main {
   transform: rotate(-45deg);
   border: solid var(--muted);
   border-width: 0 1.5px 1.5px 0;
-  margin: 0 4px 0 1px;
+  margin: 0 3px 0 1px;
 }
-.cat-group[aria-expanded='true']::before {
+.cat-group[aria-expanded='true']::before,
+.cat-history[aria-expanded='true']::before,
+.cat-tab[aria-expanded='true']::before {
   transform: translateY(-2px) rotate(45deg);
 }
-.cat-group strong {
-  flex: 1;
-}
-.cat-total,
-.cat-active {
+.cat-list .avatar {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  overflow: hidden;
+  border-radius: 10px;
   color: var(--muted);
   background: var(--field);
+  font: normal 20px/1 'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
+}
+.cat-list .avatar::after {
+  content: attr(data-emoji);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--photo);
+}
+.cat-list svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.cat-list .avatar svg {
+  width: 18px;
+  height: 18px;
+}
+.cat-identity {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  flex: 1;
+  line-height: 18px;
+}
+.cat-identity strong {
+  font-weight: 550;
+}
+.cat-identity small,
+.cat-pending,
+.cat-window small,
+.cat-other,
+.cat-section,
+.cat-list .cat-history {
+  color: var(--muted);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
-  border-radius: 6px;
-  padding: 0 6px;
 }
-.cat-active {
-  color: var(--green);
-  background: color-mix(in srgb, var(--green) 9%, var(--card));
+.cat-pending {
+  flex: none;
+  padding: 0 6px;
+  color: var(--amber);
+  background: color-mix(in srgb, var(--amber) 11%, var(--sheet));
+  border-radius: 6px;
+}
+.cat-session {
+  margin: 2px 0 2px 14px;
+}
+.cat-window,
+.cat-tab,
+.cat-no-work,
+.cat-history,
+.cat-section {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.cat-window {
+  gap: 0;
+  border-radius: 7px;
+}
+.cat-window.current {
+  background: var(--widget);
+}
+.cat-list .cat-tab {
+  flex: 1;
+  min-height: 32px;
+  color: var(--fg);
+  padding: 4px;
+}
+.cat-tab .cut {
+  flex: 1;
+}
+.cat-tab:not([aria-expanded]) {
+  padding-left: 22px;
+}
+.cat-tab svg,
+.cat-go {
+  color: var(--muted);
+}
+.cat-tab small {
+  color: var(--blue);
+}
+.cat-go {
+  width: 26px;
+  padding: 4px;
+  line-height: 20px;
+}
+.cat-list .cat-go {
+  text-align: center;
+}
+.cat-go:hover,
+.cat-tab:hover .cat-go {
+  color: var(--blue);
+}
+.cat-no-work {
+  padding: 6px 5px 6px 25px;
+  gap: 8px;
+}
+.cat-records {
+  margin: 1px 0 5px 12px;
+  border-left: 1px solid var(--line);
+  padding-left: 6px;
+}
+.cat-section,
+.cat-other {
+  padding: 5px 7px 2px;
+  font-weight: 500;
+}
+.cat-other {
+  padding: 7px 12px 2px;
+}
+.cat-list .cat-history {
+  padding: 5px 7px;
+}
+.cat-section span,
+.cat-history span {
+  font-weight: 400;
 }
 .cat-item {
   display: grid;
   grid-template-columns: 7px auto minmax(0, 1fr);
   align-items: center;
   gap: 3px 7px;
-  padding: 8px 10px;
+  padding: 5px 7px;
   margin-bottom: 2px;
 }
 .cat-item.active,
@@ -452,9 +581,6 @@ main {
 }
 .cat-meta {
   grid-column: 2 / -1;
-}
-.cat-empty .cut {
-  padding: 6px 27px;
 }
 @media (width < 860px) {
   .catalog {

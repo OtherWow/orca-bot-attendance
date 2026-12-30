@@ -31,6 +31,99 @@ export type Bot = {
   // A revisioned local reference or emoji. Image bytes never enter the book.
   avatar?: string
 }
+
+// The dashboard and workflow each keep a small thumbnail per visible Bot.
+// Assets come from the worker by local Bot ID and revision, never from a URL.
+type PortraitBot = Pick<Bot, 'id' | 'avatar'> & Partial<Pick<Bot, 'agent' | 'host'>>
+export function createBotAvatars(
+  read: (input: { botId: string; avatar: string; index: number }) => Promise<{ data: string; more: boolean } | null>
+) {
+  const robot = '<svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3"/></svg>'
+  type Portrait = { botId: string; ref: string; variable: string; failed?: boolean }
+  const portraits = new Map<string, Portrait>()
+  const pendingPortraits: Portrait[] = []
+  let portraitId = 0
+  let loadingPortraits = 0
+
+  async function loadPortrait(job: Portrait) {
+    const { botId, ref, variable } = job
+    const mime = ref.startsWith('mascot:') ? 'image/svg+xml' : 'image/png'
+    let base64 = ''
+    for (let index = 0; index < 4; index++) {
+      if (portraits.get(botId) !== job) return
+      const part = await read({ botId, avatar: ref, index })
+      if (!part || typeof part.data !== 'string' || part.data.length > (AVATAR_CHUNK * 4) / 3)
+        throw Error('invalid avatar')
+      base64 += part.data
+      if (!part.more) break
+      if (index === 3) throw Error('oversized avatar')
+    }
+    const image = new Image()
+    image.src = 'data:' + mime + ';base64,' + base64
+    await image.decode()
+    if (portraits.get(botId) !== job) return
+    const canvas = document.createElement('canvas')
+    canvas.width = canvas.height = 80
+    const ctx = canvas.getContext('2d')!
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(image, 0, 0, 80, 80)
+    document.documentElement.style.setProperty(
+      variable,
+      `var(--panel, var(--sheet)) url("${canvas.toDataURL()}") center / cover no-repeat`
+    )
+  }
+  function pumpPortraits() {
+    while (loadingPortraits < 3 && pendingPortraits.length) {
+      const job = pendingPortraits.shift()!
+      if (portraits.get(job.botId) !== job) continue
+      loadingPortraits++
+      void loadPortrait(job)
+        .catch(() => {
+          job.failed = true
+        })
+        .finally(() => {
+          loadingPortraits--
+          pumpPortraits()
+        })
+    }
+  }
+  function retain(bots: readonly PortraitBot[], retry = false) {
+    const current = new Map(bots.map((bot) => [bot.id, bot.avatar]))
+    for (const [id, job] of portraits) {
+      if (current.get(id) === job.ref) {
+        if (retry && job.failed) {
+          job.failed = false
+          pendingPortraits.push(job)
+        }
+        continue
+      }
+      document.documentElement.style.removeProperty(job.variable)
+      portraits.delete(id)
+    }
+    pumpPortraits()
+  }
+  function avatar(bot?: PortraitBot) {
+    const agent = bot?.agent
+    const tint = agent === 'codex' || agent === 'claude' || agent === 'dsh' || agent === 'codebuddy' ? agent : ''
+    const ref = bot?.id.startsWith('local/') && (bot.host ?? 'local') === 'local' && typeof bot.avatar === 'string'
+      ? bot.avatar : ''
+    const emoji = isAvatarEmoji(ref) ? ref : ''
+    let photo = 'none'
+    if (bot && /^(?:mascot:[A-Z]\d|upload:[\w-]{1,64}(?::\d+)?)$/.test(ref)) {
+      let job = portraits.get(bot.id)
+      if (!job) {
+        job = { botId: bot.id, ref, variable: '--bot-avatar-' + ++portraitId }
+        portraits.set(bot.id, job)
+        pendingPortraits.push(job)
+        pumpPortraits()
+      }
+      photo = 'var(' + job.variable + ', none)'
+    }
+    return `<i class="avatar ${tint}" aria-hidden="true" data-emoji="${emoji}" style="--photo:${photo}">${emoji ? '' : robot}</i>`
+  }
+  return { avatar, retain }
+}
+
 export type BotFolder = {
   id: string
   name: string

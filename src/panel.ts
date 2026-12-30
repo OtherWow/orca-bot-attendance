@@ -13,7 +13,7 @@ import type { PluginPanelEvents, PluginRequests } from 'orca'
 import {
   activeNeeds,
   activity,
-  AVATAR_CHUNK,
+  createBotAvatars,
   botFoldersFor,
   canCloseTab,
   describe,
@@ -22,7 +22,6 @@ import {
   hostName,
   ignoredActiveNeeds,
   isCurrentWarning,
-  isAvatarEmoji,
   isFolderColor,
   isNeedActive,
   LOCAL_TTL,
@@ -65,7 +64,6 @@ import {
   type RecordPart
 } from './timeline.ts'
 const icons: Record<string, string> = {
-  bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
   topology: 'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3',
   worker: 'M6 7v10M6 15c0-6 12 0 12-8M9 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
   terminal: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M6 9l3 3-3 3m6 0h5',
@@ -513,89 +511,7 @@ function agentName(agent: string) {
   if (agent === 'codebuddy') return 'CodeBuddy'
   return agent === 'antigravity' ? 'AGY' : agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : agent
 }
-// Share one small thumbnail across the chart, overview, card and drawer. A CSS
-// variable keeps image bytes out of the HTML diff that runs on every clock tick.
-type Portrait = { botId: string; ref: string; variable: string; failed?: boolean }
-const portraits = new Map<string, Portrait>()
-const pendingPortraits: Portrait[] = []
-let portraitId = 0
-let loadingPortraits = 0
-
-async function loadPortrait(job: Portrait) {
-  const { botId, ref, variable } = job
-  const mime = ref.startsWith('mascot:') ? 'image/svg+xml' : 'image/png'
-  let base64 = ''
-  for (let index = 0; index < 4; index++) {
-    if (portraits.get(botId) !== job) return
-    const part = await orca.plugin.request('attendance.avatar', { botId, avatar: ref, index })
-    if (!part || typeof part.data !== 'string' || part.data.length > (AVATAR_CHUNK * 4) / 3)
-      throw Error('invalid avatar')
-    base64 += part.data
-    if (!part.more) break
-    if (index === 3) throw Error('oversized avatar')
-  }
-  const image = new Image()
-  image.src = 'data:' + mime + ';base64,' + base64
-  await image.decode()
-  if (portraits.get(botId) !== job) return
-  const canvas = document.createElement('canvas')
-  canvas.width = canvas.height = 80
-  const ctx = canvas.getContext('2d')!
-  ctx.imageSmoothingQuality = 'high'
-  ctx.drawImage(image, 0, 0, 80, 80)
-  document.documentElement.style.setProperty(
-    variable,
-    `var(--panel) url("${canvas.toDataURL()}") center / cover no-repeat`
-  )
-}
-function pumpPortraits() {
-  while (loadingPortraits < 3 && pendingPortraits.length) {
-    const job = pendingPortraits.shift()!
-    if (portraits.get(job.botId) !== job) continue
-    loadingPortraits++
-    void loadPortrait(job)
-      .catch(() => {
-        job.failed = true
-      })
-      .finally(() => {
-        loadingPortraits--
-        pumpPortraits()
-      })
-  }
-}
-function clearOldPortraits(retry: boolean) {
-  const current = new Map(book.bots.map((bot) => [bot.id, bot.avatar]))
-  for (const [id, job] of portraits) {
-    if (current.get(id) === job.ref) {
-      if (retry && job.failed) {
-        job.failed = false
-        pendingPortraits.push(job)
-      }
-      continue
-    }
-    document.documentElement.style.removeProperty(job.variable)
-    portraits.delete(id)
-  }
-  pumpPortraits()
-}
-function avatar(bot?: Bot) {
-  const agent = bot?.agent
-  const tint = agent === 'codex' || agent === 'claude' || agent === 'dsh' || agent === 'codebuddy' ? agent : ''
-  const ref = bot?.host === 'local' && typeof bot.avatar === 'string' ? bot.avatar : ''
-  const emoji = isAvatarEmoji(ref) ? ref : ''
-  let photo = 'none'
-  if (bot && /^(?:mascot:[A-Z]\d|upload:[\w-]{1,64}(?::\d+)?)$/.test(ref)) {
-    let job = portraits.get(bot.id)
-    if (!job) {
-      job = { botId: bot.id, ref, variable: '--bot-avatar-' + ++portraitId }
-      portraits.set(bot.id, job)
-      pendingPortraits.push(job)
-      pumpPortraits()
-    }
-    photo = 'var(' + job.variable + ', none)'
-  }
-  return `<i class="avatar ${tint}" aria-hidden="true" data-emoji="${esc(emoji)}" style="--photo:${photo}">${emoji ? '' : icon('bot')}</i>`
-}
+const { avatar, retain: retainAvatars } = createBotAvatars((input) => orca.plugin.request('attendance.avatar', input))
 function event(s: Span) {
   const when = (ms: number) => (ms ? day(ms) + ' ' + clock(ms) : t('unverified'))
   const end =
@@ -3656,7 +3572,7 @@ async function sync(manual = false, open = false) {
     )
     if (n !== revision) return
     book = next
-    clearOldPortraits(manual)
+    retainAvatars(book.bots, manual)
     failed = false
   } catch {
     // Do not disguise an offline copy as a live response.
@@ -3670,7 +3586,7 @@ async function sync(manual = false, open = false) {
       if (n === revision && saved.at >= book.at) {
         for (const bot of saved.bots) delete bot.avatar
         book = saved
-        clearOldPortraits(false)
+        retainAvatars(book.bots, false)
       }
     } catch {
       /* preserve last good view */

@@ -2,7 +2,7 @@ import { createI18n, english, newerLocale, resolveLocale, type LocaleReport } fr
 import { watchFile, unwatchFile } from 'node:fs'
 import { checkPulse, syncLocal, syncPeers, transition } from './native.ts'
 import { openCommand } from './entry.ts'
-import { workflowHandlers } from './workflow-worker.ts'
+import { workflowHandlers, type WorkflowSidebar } from './workflow-worker.ts'
 import { updater, type UpdateState } from './update.ts'
 import type { JsonValue, PluginRequests } from 'orca'
 import type { OrcaWorkerApi, PluginEvents } from 'orca/worker'
@@ -211,7 +211,7 @@ export function start(
   },
   readDirectory?: typeof botDirectory,
   reopenChat?: typeof reopenLocalBotChat,
-  setupWorkflow?: (jump: (req: JumpReq) => Promise<JumpResult>) => () => void,
+  setupWorkflow?: (jump: (req: JumpReq) => Promise<JumpResult>, sidebar: WorkflowSidebar) => () => void,
   focusPane: typeof focusLocalTerminal = focusLocalTerminal,
   closeOne: typeof closeLocalBotChat = closeLocalBotChat,
   focusPeer: typeof focusPairedTab = focusPairedTab
@@ -724,12 +724,13 @@ export function start(
   }
   const updates = typeof release === 'function' ? release({ onChange }) : release
   const releases = orca.panels.handle('attendance.release', ({ action }) => updates.request(action))
-  const avatars = orca.panels.handle('attendance.avatar', async (request) => {
+  const readAvatar: WorkflowSidebar['readAvatar'] = async (request) => {
     await ready
     const bot = roster?.find((r) => 'local/' + r.id === request?.botId)
     if (!bot || !bot.avatar || bot.avatar !== request.avatar || stopped) return null
     return avatarChunk(bot, request.index)
-  })
+  }
+  const avatars = orca.panels.handle('attendance.avatar', readAvatar)
   // Serialize a complete snapshot before crossing the JSON-only bridge:
   // omit undefined optional fields and avoid a large graph of nested objects.
   const packed = orca.panels.handle('attendance.snapshot', async (options) => {
@@ -1243,7 +1244,15 @@ export function start(
     return promise
   }
   const jump = orca.panels.handle('attendance.jump', (req, ctx) => requestJump(req, ctx?.signal))
-  const disposeWorkflow = setupWorkflow?.(requestJump)
+  const disposeWorkflow = setupWorkflow?.(requestJump, {
+    readAvatar,
+    async snapshot() {
+      await ready
+      const avatars = new Map<string, string>()
+      for (const r of roster ?? []) if (r.avatar) avatars.set('local/' + r.id, r.avatar)
+      return { avatars, tabs: book.openChats ?? [] }
+    }
+  })
   const subscription = orca.events.on('agent.status.changed', async (e) => {
     if (stopped) return
     const sid = sessionFromPane(e.paneKey)
@@ -1364,7 +1373,7 @@ export default function activate(orca: OrcaWorkerApi) {
     undefined,
     botDirectory,
     reopenLocalBotChat,
-    (jump) => workflowHandlers(orca, undefined, undefined, jump)
+    (jump, sidebar) => workflowHandlers(orca, undefined, undefined, jump, undefined, sidebar)
   )
 }
 export async function deactivate() {

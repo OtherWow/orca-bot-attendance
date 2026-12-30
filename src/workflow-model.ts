@@ -34,8 +34,17 @@ export type Candidate = {
   parent?: string
   retry?: string
 }
+export type WorkflowWindow = {
+  sid: string
+  title?: string
+  homeChat: boolean
+  current?: boolean
+  terminal?: boolean
+}
 export type WorkflowCatalogBot = {
   id: string
+  avatar?: string
+  windows?: WorkflowWindow[]
   name: string
   active: number
   total: number
@@ -72,7 +81,6 @@ export function buildWorkflowCatalog(
   }
   for (const group of groups.values()) {
     group.items.sort((a, b) => priority(a) - priority(b) || b.start - a.start)
-    group.items = group.items.slice(0, 60)
   }
   return {
     bots: [...groups.values()].sort(
@@ -92,6 +100,30 @@ export const newerWorkflowTarget = (next: WorkflowRevision, previous: WorkflowRe
   next.epoch !== previous.epoch || next.seq > previous.seq
 export type Period = { id: string; start: number; end: number; turn?: string }
 export const sessionId = (s = '') => s.replace(/^orca_session_id:/, '')
+
+// Scope session IDs to one Bot. A terminal tab ID is not a chat ID, and a
+// missing owner must never turn into a link to the first or focused chat.
+export function workflowSessions(bot: WorkflowCatalogBot) {
+  const groups: { tab: WorkflowWindow; items: Candidate[] }[] = []
+  const chats = new Map<string, Candidate[]>()
+  const seen = new Set<string>()
+  for (const tab of bot.windows ?? []) {
+    const sid = sessionId(tab.sid)
+    const key = (tab.terminal ? 'terminal:' : 'chat:') + sid
+    if (!sid || seen.has(key)) continue
+    seen.add(key)
+    const items: Candidate[] = []
+    groups.push({ tab, items })
+    if (!tab.terminal) chats.set(sid, items)
+  }
+  const other: Candidate[] = []
+  for (const item of bot.items) {
+    if (item.bot !== bot.id || item.dispatch) continue
+    const list = chats.get(sessionId(item.sid)) ?? other
+    list.push(item)
+  }
+  return { groups, other }
+}
 
 export function associate(all: Candidate[], t: Target, periods: Period[] = []): Match {
   const sid = sessionId(t.sid || t.chatId)

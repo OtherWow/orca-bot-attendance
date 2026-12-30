@@ -485,12 +485,17 @@ function syncPeerTabs(b: Book, page: Inputs['page']) {
         !page?.hosts.includes(row.host) || page.omitted.includes(row.host)) continue
     const owner = b.bots.find((bot) => bot.host === row.host && bot.workspace === row.id)
     if (!owner) continue
+    // Some paired hosts label the home chat with the Bot's own name.
+    // Only use a unique match inside its home workspace, never a task title.
+    const label = row.bot.trim().replace(/\s+/g, ' ')
+    const sameName = new Set(row.agents.filter((a) => a.tabTitle === label).map((a) => a.sid))
+    const namedHome = !!label && sameName.size === 1 && !row.agents.some((a) => a.tabTitle === 'Home')
     for (const { sid, tabTitle: title } of row.agents) {
       if (title === undefined) continue
       const key = owner.id + '/' + sid
       if (seen.has(key)) continue
       seen.add(key)
-      const homeChat = title === 'Home'
+      const homeChat = title === 'Home' || (namedHome && title === label)
       tabs.push({ bot: owner.id, sid, homeChat, ...(title && !homeChat ? { title } : {}) })
     }
   }
