@@ -1,4 +1,4 @@
-import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleReport } from './i18n.ts'
+import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleReport, type Message } from './i18n.ts'
 import {
   buildBotTopology,
   buildGlobalTopology,
@@ -139,6 +139,7 @@ let now = Date.now(),
   revision = 0
 const day = (n: number) => ui.date(n, false)
 const displayHost = (h: string) => hostName(h, book.hostNames, ui)
+const shortHost = (h: string) => hostName(h, book.hostNames, ui, true)
 const state = $<HTMLSelectElement>('state')
 const chart = $('chart'),
   viewport = $('viewport'),
@@ -1312,7 +1313,6 @@ async function jumpTo(payload: JumpTarget) {
     else if (res?.reason === 'cancelled') notify('jumpCancelled')
     else if (res?.reason === 'rate_limited') notify('jumpRateLimited')
     else if (res?.reason === 'remote') notify('remote')
-    else if (res?.reason === 'paired_failed') notify('pairedJumpFailed')
     else if (res?.reason === 'failed') notify('jumpFailed')
     else notify('notFound')
   } catch (err) {
@@ -1859,6 +1859,13 @@ function jumpAttrs(jump: Branch['jump']) {
     ? `type="button" data-jump-kind="group" data-jump-group="${esc(jump.groupId)}"`
     : `type="button" data-jump-kind="chat" data-jump-bot="${esc(jump.botId)}" data-jump-chat="${esc(jump.chatId)}"`
 }
+function pairedHost(node: Branch) {
+  return node.kind !== 'task' && node.host.startsWith('runtime:') ? node.host : ''
+}
+function branchAction(node: Branch) {
+  const host = pairedHost(node)
+  return host ? `type="button" data-peer-info="${esc(host)}"` : jumpAttrs(node.jump)
+}
 function branchTag(node: Branch) {
   if (node.kind === 'task') return '#' + node.number
   if (node.terminal) return t('topoTerminal')
@@ -1880,7 +1887,8 @@ function renderLiveList(topo: BotTopology, signature: string) {
   const live = topo.execs.filter(isLiveBranch)
   const all = [...topo.tasks.slice(0, 1), ...live, ...topo.tasks.slice(1)]
   const rows = all.slice(0, 3).map((node) => {
-    const tag = node.jump ? 'button' : 'div'
+    const action = branchAction(node)
+    const tag = action ? 'button' : 'div'
     const type = branchTag(node)
     const label = t(topoStatuses[node.status])
     const name = type === node.name ? label : node.name
@@ -1890,7 +1898,7 @@ function renderLiveList(topo: BotTopology, signature: string) {
         : node.name === type
           ? ''
           : `<span>${label}</span>`
-    return `<${tag} class="profile-live-row" ${jumpAttrs(node.jump)} data-status="${node.status}" title="${esc(node.name + ' · ' + label)}">
+    return `<${tag} class="profile-live-row" ${action} data-status="${node.status}" title="${esc(node.name + ' · ' + label)}">
       <b class="dot"></b><span class="live-tag">${esc(type)}</span><span class="live-name">${esc(name)}</span>${trailing}
     </${tag}>`
   })
@@ -1916,9 +1924,9 @@ function topoNode(node: PlacedNode, disclosure?: { count: number; open: boolean 
     : ''
   const action = root
     ? toggle
-    : !task && node.reply
+    : !task && node.host === 'local' && node.reply
       ? `type="button" ${jumpAttrsForReply(node.reply)}`
-      : jumpAttrs(node.jump)
+      : branchAction(node)
   const taskKey = task ? ` data-topo-task="${node.number}" data-item-uid="${esc(node.uid)}"` : ''
   const tab = node.kind === 'chat' && node.tab
   const tabLabel = tab ? t(tab === 'current' ? 'topoCurrentTab' : 'topoOpenTab') : ''
@@ -1950,12 +1958,14 @@ function topoNode(node: PlacedNode, disclosure?: { count: number; open: boolean 
   const badge =
     host === 'local'
       ? ''
-      : `<span class="topo-host" title="${esc(displayHost(host))}">${esc(hostName(host, book.hostNames, ui, true))}</span>`
+      : `<span class="topo-host" title="${esc(displayHost(host))}">${esc(shortHost(host))}</span>`
   const more =
     root && node.more ? `<span class="topo-more">${t('topoMore', { count: node.more })}</span>` : ''
   const hint = task
     ? t(node.jump ? 'topoItemChat' : 'topoMissingChat')
-    : !root && node.jump && t('topoJumpHint')
+    : !root && pairedHost(node)
+      ? t('pairedLocation', { host: shortHost(node.host) })
+      : !root && node.jump && t('topoJumpHint')
   const close = !root && !task && node.closable && node.jump?.kind === 'chat'
     ? `<button type="button" class="topo-close" aria-haspopup="dialog" data-close-bot="${esc(node.jump.botId)}"
         data-close-chat="${esc(node.jump.chatId)}" title="${esc(t('closeChatAction'))}"
@@ -2971,7 +2981,7 @@ confirmClose.onclick = async () => {
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-close-chat],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-tabs-for],[data-switch-view],[data-workflow],#workflowCurrent'
+    '[data-jump-kind],[data-peer-info],[data-close-chat],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-tabs-for],[data-switch-view],[data-workflow],#workflowCurrent'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
@@ -3017,6 +3027,10 @@ function handleInteractiveAction(e: MouseEvent) {
   // Recheck at activation, including assistive clicks without key events.
   // A real pointer can also hit a visible edge of a partly clipped button.
   if (!e.detail && !centerHit(el)) return true
+  if (el.dataset.peerInfo) {
+    toast('pairedLocation', 'jump', { host: shortHost(el.dataset.peerInfo) })
+    return true
+  }
   if (el.dataset.closeChat && topoView.contains(el)) {
     askClose(el)
     return true
@@ -3485,7 +3499,7 @@ state.onchange = () => updateFilters({ ...filters, state: state.value })
 sort.onchange = () => updateFilters({ ...filters, sort: sort.value })
 $('reset').onclick = () => updateFilters(defaultFilters())
 $('clearFilters').onclick = () => updateFilters(defaultFilters())
-let lastToast: { key: Key; target: HTMLElement; source?: 'jump'; timer: number } | undefined
+let lastToast: (Message & { target: HTMLElement; source?: 'jump'; timer: number }) | undefined
 // Sticky content covers part of the scrollport. Reserve its actual translated
 // height for keyboard navigation and uncover the action that raised the notice.
 const drawerStatus = $('drawerStatus')
@@ -3523,15 +3537,16 @@ function clearToast() {
   if (target === drawerStatus) syncDrawerStatus()
   else target.hidden = true
 }
-function toast(key: Key, source?: 'jump') {
+function toast(key: Key, source?: 'jump', values?: Message['values']) {
   const target = drawer.open ? drawerStatus : $('toast')
   clearTimeout(lastToast?.timer)
   const timer = window.setTimeout(() => {
     if (lastToast?.timer === timer) clearToast()
   }, 3000)
-  lastToast = { key, target, source, timer }
-  if (target === drawerStatus) syncDrawerStatus(t(key))
-  else target.textContent = t(key)
+  lastToast = { key, target, source, timer, values }
+  const text = ui.format(lastToast)
+  if (target === drawerStatus) syncDrawerStatus(text)
+  else target.textContent = text
   target.hidden = false
 }
 async function unpack(value: unknown): Promise<Book> {
@@ -3783,7 +3798,7 @@ function translateFrame() {
   $('zoom').setAttribute('aria-label', t(zoom >= 4 ? 'zoomOut' : 'zoom'))
   $('zoom').textContent = formatZoom(zoom)
   if (lastToast && !lastToast.target.hidden && lastToast.target.textContent)
-    lastToast.target.textContent = t(lastToast.key)
+    lastToast.target.textContent = ui.format(lastToast)
   if (drawer.open) {
     $('drawer-title').title = $('drawer-title').textContent = reviewedCluster
       ? reviewedCluster.name + ' · ' + t('merged')

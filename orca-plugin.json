@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "bot-attendance",
   "name": "Bot工作面板",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Bot 工作面板支持甘特图、会话拓扑和本机工作流画布，可查看待确认事项、待看回复，跳转到本机和配对主机的会话。",
   "license": "MIT",
   "author": {
