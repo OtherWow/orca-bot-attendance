@@ -329,15 +329,9 @@ function topologyColumns(graph: GlobalTopology) {
   return { widths, gap, pad, width }
 }
 
-// Use the actual card widths, so a two-column graph can stay horizontal in a smaller panel.
-export function topologyDirection(graph: GlobalTopology, containerWidth: number) {
-  return containerWidth >= topologyColumns(graph).width ? 'LR' : 'TB'
-}
-
+// Keep the same left-to-right lanes at every viewport size. The panel scrolls the canvas.
 export function layoutGlobalTopology(
   graph: GlobalTopology,
-  direction: 'LR' | 'TB',
-  containerWidth: number,
   roster?: { group: 'idle' | 'unknown'; expanded: ReadonlySet<string> }
 ) {
   // Folded sections use the same columns as the live lanes. Expanding a Bot
@@ -351,9 +345,7 @@ export function layoutGlobalTopology(
         overflowExecs: 0
       }))
     : graph.lanes
-  const vertical = direction === 'TB'
-  const { widths, gap, pad, width: horizontalWidth } = topologyColumns(graph)
-  const width = vertical ? Math.max(244, Math.min(520, containerWidth - 24)) : horizontalWidth
+  const { widths, gap, pad, width } = topologyColumns(graph)
   const columns = [pad, pad + widths[0] + gap, pad + widths[0] + widths[1] + gap * 2]
   const headers: Header[] = []
   const nodes: Placed[] = []
@@ -364,7 +356,7 @@ export function layoutGlobalTopology(
   const tiers: Tier[] = ['bot', 'exec']
   if (graph.tasks) tiers.push('tasks')
   let height = 0
-  if (!roster && !vertical && lanes.length) {
+  if (!roster && lanes.length) {
     tiers.forEach((tier, i) => headers.push({ tier, x: columns[i], y: 12, w: widths[i] }))
     height = 36
   }
@@ -379,9 +371,8 @@ export function layoutGlobalTopology(
     }
     previousCompact = compact
     if (compact) {
-      const x = vertical ? 0 : pad
       const rowHeight = 36
-      nodes.push({ ...bot, id: prefix + bot.id, x, y: height, w: width - 2 * x, h: rowHeight })
+      nodes.push({ ...bot, id: prefix + bot.id, x: pad, y: height, w: width - 2 * pad, h: rowHeight })
       height += rowHeight
       return
     }
@@ -406,47 +397,32 @@ export function layoutGlobalTopology(
       return { runs, items, size: Math.max(runs.length, items.length) }
     })
     const rows = branches.reduce((n, group) => n + group.size, unlinked.length)
-    const railGap = 6
-    const gutter = tasks.length ? (tasks.length + 1) * railGap : 0
     const place = (node: TopoNode, row: number) => {
       const tier = node.kind === 'bot' ? 'bot' : node.kind === 'task' ? 'tasks' : 'exec'
       const col = tiers.indexOf(tier)
-      const x = vertical ? (tier === 'bot' ? 0 : 24) : columns[col]
-      const w = vertical ? (tier === 'bot' ? width : width - x - gutter) : widths[col]
-      if (!roster && vertical && headers.at(-1)?.tier !== tier) {
-        headers.push({ tier, x, w, y: height + 6 })
-        height += 28
-      }
-      const y = vertical ? height : height + row * pitch
+      const x = columns[col]
+      const w = widths[col]
+      const y = height + row * pitch
       const link = node.kind === 'bot' ? { more: overflowTasks + overflowExecs } : {}
       const placed = { ...node, ...link, id: prefix + node.id, x, y, w, h }
       nodes.push(placed)
-      if (vertical) height += pitch
       return placed
     }
-    const connect = (from: Placed, to: Placed, track = 0) => {
+    const connect = (from: Placed, to: Placed) => {
       if (to.kind === 'bot') return
       const kind = to.kind === 'task' ? 'owns' : to.kind === 'chat' ? 'chat' : 'executes'
-      const down = vertical && from.kind === 'bot'
-      const x1 = from.x + (down ? 11 : from.w)
-      const y1 = from.y + (down ? h : h / 2)
+      const x1 = from.x + from.w
+      const y1 = from.y + from.h / 2
       const x2 = to.x
       const y2 = to.y + h / 2
       const start = `M ${x1} ${y1}`
       const dx = Math.round(gap * 0.52)
       let d: string
-      if (down) {
-        d = `${start} L ${x1} ${y2 - 7} Q ${x1} ${y2} ${x1 + 7} ${y2} L ${x2} ${y2}`
-      } else if (roster && rows > 4 && y2 > y1) {
+      if (roster && rows > 4 && y2 > y1) {
         // A single rail stays legible even with dozens of open tabs.
         const rail = x1 + Math.round(gap / 2)
         d = `${start} L ${rail - 7} ${y1} Q ${rail} ${y1} ${rail} ${y1 + 7}` +
           ` L ${rail} ${y2 - 7} Q ${rail} ${y2} ${rail + 7} ${y2} L ${x2} ${y2}`
-      } else if (vertical) {
-        const rail = x1 + 9 + track * railGap
-        d =
-          `${start} L ${rail - 6} ${y1} Q ${rail} ${y1} ${rail} ${y1 + 6}` +
-          ` L ${rail} ${y2 - 6} Q ${rail} ${y2} ${rail - 6} ${y2} L ${x2 + to.w} ${y2}`
       } else {
         d = `${start} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
       }
@@ -459,7 +435,7 @@ export function layoutGlobalTopology(
       connect(root, node)
       return node
     }
-    // Place the middle column before the items for keyboard and stacked layouts.
+    // Keep the session column before its items in keyboard order.
     let row = 0
     const targets = branches.flatMap(({ runs, items, size }) => {
       const start = row
@@ -472,11 +448,11 @@ export function layoutGlobalTopology(
       }))
     })
     for (const run of unlinked) placeRun(run, row++)
-    targets.forEach(({ task, at, sources }, i) => {
+    targets.forEach(({ task, at, sources }) => {
       const item = place(task, at)
-      for (const source of sources) connect(source, item, i)
+      for (const source of sources) connect(source, item)
     })
-    if (!vertical) height += rows * pitch
+    height += rows * pitch
     height -= pitch - h // No trailing gap inside a lane.
   })
   if (height) height += 12

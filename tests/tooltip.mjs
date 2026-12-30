@@ -495,7 +495,7 @@ try {
     assert.equal(await card.locator('.profile-live-row[data-jump-kind], .live-name input').count(), 0)
     await page.mouse.move(1, 1)
     await mode('topology').click()
-    assert.equal(await stage.getAttribute('data-direction'), width < 673 ? 'TB' : 'LR')
+    assert.equal(await stage.getAttribute('data-direction'), 'LR')
     const peerNodes = stage.locator('.topo-node.topo-worker')
     assert.deepEqual(await peerNodes.locator('.topo-name').allTextContents(), peerTitles)
     assert.equal(await stage.locator('.topo-edge-group.topo-executes').count(), 3)
@@ -611,10 +611,20 @@ try {
         sessions: [...globalLive.sessions, { ...branch('remote', 3660), bot: peer.id, worker: true }]
       })
     }
-    for (const dir of ['LR', 'TB']) {
-      const size = dir === 'TB' ? Math.min(width, 673) : Math.max(width, 825)
+    for (const size of [Math.max(width, 825), Math.min(width, 673)]) {
       await page.setViewportSize({ width: size, height: 880 })
-      await page.waitForSelector('.topo-stage[data-direction="' + dir + '"]')
+      assert.equal(await stage.getAttribute('data-direction'), 'LR')
+      assert.ok(await view.evaluate((el) => {
+        const canvas = el.querySelector('.topo-stage')
+        const viewport = el.getBoundingClientRect()
+        const overflow = canvas.offsetWidth > el.clientWidth
+        el.scrollLeft = el.scrollWidth
+        const right = canvas.querySelector('.topo-task').getBoundingClientRect().right
+        const scrolled = el.scrollLeft > 0
+        el.scrollLeft = 0
+        return scrolled === overflow && right <= viewport.left + el.clientWidth + 1 &&
+          canvas.querySelector('.topo-bot').getBoundingClientRect().left >= viewport.left
+      }), 'only the graph should scroll, with the item and Bot columns both reachable')
       for (const locale of width === 1080 || width === 280 ? ['en', 'zh-Hant', 'zh-Hans'] : ['zh-Hans']) {
         await page.evaluate((locale) => {
           window.orca.locale = locale
@@ -622,10 +632,7 @@ try {
         }, locale)
         const dict = dictionaries[locale]
         const tiers = [dict.topoTierBot, dict.topoTierExec, dict.topoTierTasks]
-        assert.deepEqual(
-          await stage.locator('.topo-tier').allTextContents(),
-          dir === 'LR' ? tiers : [...tiers, ...tiers, ...tiers.slice(0, 2)]
-        )
+        assert.deepEqual(await stage.locator('.topo-tier').allTextContents(), tiers)
         for (const [selector, label] of [
           ['[data-jump-chat="worker"]', dict.topoWorkerLive],
           ['.topo-chat[data-jump-chat="notes"]', dict.topoChatLive],
@@ -896,8 +903,8 @@ try {
       const firstChat = await list.locator('button.topo-chat').first().boundingBox()
       assert.equal(rootAfter.x, rootBefore.x)
       assert.equal(firstChat.x, activeChat.x)
-      if (width === 280) assert.ok(firstChat.y >= rootAfter.y + rootAfter.height)
-      else assert.ok(firstChat.x >= rootAfter.x + rootAfter.width)
+      assert.ok(firstChat.x >= rootAfter.x + rootAfter.width)
+      assert.equal(firstChat.y, rootAfter.y)
       assert.equal(await roster.locator('.topo-pulse,.topo-elapsed').count(), 0)
       await list.locator('button.topo-chat').first().hover()
       assert.equal(await roster.locator('.topo-node.is-topo-active').count(), 2)
@@ -967,12 +974,21 @@ try {
       ),
       ['topology', null]
     )
-    // Old direction choices must not lock the new layout on a small screen.
-    await page.evaluate(() => localStorage.setItem('panel.topoDir', JSON.stringify('LR')))
+    // Adding or removing the last item in a sidebar must never stack the columns.
+    await page.setViewportSize({ width: 704, height: 880 })
+    for (const items of [[], live.activeItems.slice(0, 1), []]) {
+      await load({ ...live, activeItems: items })
+      assert.equal(await stage.getAttribute('data-direction'), 'LR')
+      assert.equal(await stage.locator('.topo-tier').count(), items.length ? 3 : 2)
+      assert.equal(await view.evaluate((el) => el.scrollWidth > el.clientWidth), !!items.length)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 704)
+    }
+    // A legacy vertical preference must not change the layout on reload.
+    await page.evaluate(() => localStorage.setItem('panel.topoDir', JSON.stringify('TB')))
     await page.reload()
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
     await load(globalLive)
-    await page.waitForSelector('.topo-stage[data-direction="TB"]')
+    await page.waitForSelector('.topo-stage[data-direction="LR"]')
     await page.evaluate(() => localStorage.removeItem('panel.topoDir'))
     await page.setViewportSize({ width: 1080, height: 890 })
     await page.waitForSelector('.topo-stage[data-direction="LR"]')

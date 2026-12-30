@@ -139,7 +139,7 @@ async function createView(initial = {}) {
             if (name === 'attendance.release')
               return {
                 stage: 'installing',
-                current: '1.7.1',
+                current: '1.7.2',
                 version: '2.0.0',
                 message: { key: 'stale' },
                 notes: '',
@@ -232,7 +232,10 @@ try {
             const b = el.getBoundingClientRect()
             if (!b.width && !el.getClientRects().length) return []
             if (!b.width) return [s + ' zero width']
-            return el.scrollWidth > el.clientWidth + 1 || b.left < -1 || b.right > innerWidth + 1
+            // The topology has its own scrollport. Cards must fit the canvas, not the window.
+            const canvas = el.closest('.topo-canvas')?.getBoundingClientRect()
+            const clipped = el.id !== 'topoView' && el.scrollWidth > el.clientWidth + 1
+            return clipped || b.left < (canvas?.left ?? 0) - 1 || b.right > (canvas?.right ?? innerWidth) + 1
               ? [s + ' ' + el.scrollWidth + '/' + el.clientWidth]
               : []
           })
@@ -278,9 +281,8 @@ try {
         await page.waitForFunction((target) => {
           const view = document.getElementById('topoView')
           const stage = view.querySelector('.topo-stage')
-          const horizontal = view.clientWidth >= 524
-          return innerWidth === target && stage?.dataset.direction === (horizontal ? 'LR' : 'TB') &&
-            stage.offsetWidth === (horizontal ? 524 : Math.max(244, Math.min(520, view.clientWidth - 24)))
+          return innerWidth === target && stage?.dataset.direction === 'LR' &&
+            stage.offsetWidth === 524 && view.scrollWidth === Math.max(view.clientWidth, 524)
         }, width)
         await check(locale + ' ' + theme + ' topology ' + width, [
           'html',
@@ -411,7 +413,7 @@ try {
   await page.evaluate(() =>
     window.mock.release({
       stage: 'available',
-      current: '1.7.1',
+      current: '1.7.2',
       version: '2.0.0',
       message: { key: 'available', values: { version: '2.0.0' } },
       notes: { key: 'autoUpdate' }
