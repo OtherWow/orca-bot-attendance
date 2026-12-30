@@ -1524,6 +1524,12 @@ try {
         window.events = {}
         window.orca = {
           locale: 'zh-Hans',
+          document: location.pathname === '/workflow.html' ? {
+            onDidChange(fn) {
+              window.events.document = fn
+              fn()
+            }
+          } : undefined,
           on: (name, fn) => (window.events[name] = fn),
           plugin: {
             on: (name, fn) => (window.events[name] = fn),
@@ -1587,7 +1593,19 @@ try {
     await canvas.waitForSelector('.cat-item.active')
     await waitAvatar(canvas, 'studio')
     assert.equal(await canvas.locator('.cat-tab').count(), 4)
-    await canvas.click('#catalogToggle')
+    await canvas.locator('.cat-tab').first().click()
+    await canvas.waitForSelector('.flow-chat')
+    for (const [locale, title] of [['en', 'Direct chat'], ['zh-Hans', '主聊天']]) {
+      await canvas.evaluate(({ locale, theme }) => {
+        window.events.document({ get content() { throw Error('unexpected document read') } })
+        window.orca.locale = locale
+        window.events.theme({ colorScheme: theme })
+      }, { locale, theme })
+      assert.ok((await text('#subject')).includes(title))
+      assert.ok((await text('.flow-chat')).includes(title))
+      assert.equal(await canvas.locator('.flow-round').count(), 3)
+    }
+    if (await canvas.isVisible('#catalog')) await canvas.click('#catalogToggle')
     assert.ok(await canvas.isHidden('#catalog'))
     await panel.click('#workflowCurrent')
     await canvas.waitForSelector('#picker button')

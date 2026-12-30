@@ -625,11 +625,6 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
     const packed = await orca.plugin.request('attendance.workflowGraph', { id })
     const g = await unpackWorkflow<Graph>(packed)
     if (ticket !== generation) return
-    const root = g.nodes.find((n) => n.id === g.selected)
-    if (root?.sessionKind && g.log?.sessions[0]) {
-      root.title ||= t(root.sessionKind === 'home' ? 'topoDirectChat' : 'topoChatTag')
-      g.log.sessions[0].title = root.title
-    }
     g.origin ??= workflowOrigin(g, [g.line])
     if (!g.log) showItemContext(g)
     returnItem = parent
@@ -716,11 +711,14 @@ function toolbar() {
       ? 'session'
       : 'item'
   $('title').textContent = t('wfTitle')
-  $('subject').title = task(selected) + ' · ' + selected.title
+  const title = selected.title ||
+    (selected.sessionKind ? t(selected.sessionKind === 'home' ? 'topoDirectChat' : 'topoChatTag') : '')
+  if (selected.sessionKind && g.log?.sessions[0]) g.log.sessions[0].title = title
+  $('subject').title = task(selected) + ' · ' + title
   $('subject').innerHTML =
     pill(task(selected), workflowKind(selected) === 'chat' ? 'indigo' : 'blue') +
     '<span class="cut">' +
-    esc(selected.title) +
+    esc(title) +
     '</span>'
   const count = Object.values(filter).filter(Boolean).length
   const label = t(inspectorOpen ? 'wfHideInspector' : 'wfShowInspector')
@@ -3652,10 +3650,13 @@ document.addEventListener('keydown', (e) => {
   }
 })
 orca.plugin.on('attendance.workflowChanged', () => void readTarget().catch(() => notify()))
-// The sidebar and the details panel also resize the canvas without a window resize.
-new ResizeObserver(() => {
+// The blank editor hosts a live graph. Refit on attachment and pane resize
+// without consuming document contents or resetting the selected chat.
+function fitIfResized() {
   if (graph && (view.clientWidth !== fittedWidth || view.clientHeight !== fittedHeight)) fit(true)
-}).observe(view)
+}
+orca.document?.onDidChange(() => requestAnimationFrame(fitIfResized))
+new ResizeObserver(fitIfResized).observe(view)
 let narrow = innerWidth < 1100
 window.addEventListener('resize', () => {
   if (innerWidth < 1100 && !narrow && catalogOpen) setCatalogOpen(false)
