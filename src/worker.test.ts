@@ -3917,35 +3917,35 @@ test('folded Bots line up with live lanes and only draw the requested open chats
       : []
     const graph = buildGlobalTopology([first, other, active], book, '', t)
     assert.equal(graph.idle.length, 2)
-    for (const direction of ['LR', 'TB'] as const) {
-      const width = direction === 'LR' ? 800 : 260
-      const live = layoutGlobalTopology(graph, direction, width)
-      const layout = (...ids: string[]) =>
-        layoutGlobalTopology(graph, direction, width, { group: 'idle', expanded: new Set(ids) })
-      const closed = layout()
-      assert.equal(closed.nodes.length, 2)
-      assert.equal(closed.edges.length, 0)
-      const [a, b] = closed.nodes
-      assert.equal(a.x, b.x)
-      assert.ok(b.y > a.y + a.h)
-      const opened = layout(first.bot.id)
-      const [root, ...rest] = opened.nodes
-      assert.equal(opened.width, live.width)
-      assert.equal(root.x, live.nodes[0].x)
-      assert.equal(root.y, a.y)
-      assert.equal(rest.length, 39)
-      assert.equal(opened.edges.length, 38)
-      assert.ok(opened.edges.every((e, i) => e.from === root.id && e.to === rest[i].id &&
-        e.kind === 'chat' && e.status === 'idle'))
-      assert.ok(rest.slice(0, 38).every((n) => n.x === live.nodes[1].x &&
-        n.x + n.w <= opened.width && n.y + n.h <= opened.height))
-      assert.ok(rest.at(-1)!.y >= rest[37].y + rest[37].h)
-      assert.equal(layout(first.bot.id, other.bot.id).edges.length, 39)
-      assert.equal(layout(other.bot.id).edges.length, 1)
-      const all = [...live.nodes, ...opened.nodes]
-      assert.equal(new Set(all.map((n) => n.id)).size, all.length)
-      assert.equal(graph.execs, 0)
-    }
+    const live = layoutGlobalTopology(graph)
+    const layout = (...ids: string[]) =>
+      layoutGlobalTopology(graph, { group: 'idle', expanded: new Set(ids) })
+    const closed = layout()
+    assert.equal(closed.nodes.length, 2)
+    assert.equal(closed.edges.length, 0)
+    const [a, b] = closed.nodes
+    assert.equal(a.x, b.x)
+    assert.ok(b.y > a.y + a.h)
+    const opened = layout(first.bot.id)
+    const [root, ...rest] = opened.nodes
+    assert.equal(live.width, tasks ? 736 : 524)
+    assert.equal(opened.width, live.width)
+    assert.ok(root.x + root.w < rest[0].x)
+    assert.equal(root.y, rest[0].y)
+    assert.equal(root.x, live.nodes[0].x)
+    assert.equal(root.y, a.y)
+    assert.equal(rest.length, 39)
+    assert.equal(opened.edges.length, 38)
+    assert.ok(opened.edges.every((e, i) => e.from === root.id && e.to === rest[i].id &&
+      e.kind === 'chat' && e.status === 'idle'))
+    assert.ok(rest.slice(0, 38).every((n) => n.x === live.nodes[1].x &&
+      n.x + n.w <= opened.width && n.y + n.h <= opened.height))
+    assert.ok(rest.at(-1)!.y >= rest[37].y + rest[37].h)
+    assert.equal(layout(first.bot.id, other.bot.id).edges.length, 39)
+    assert.equal(layout(other.bot.id).edges.length, 1)
+    const all = [...live.nodes, ...opened.nodes]
+    assert.equal(new Set(all.map((n) => n.id)).size, all.length)
+    assert.equal(graph.execs, 0)
   }
 })
 
@@ -5108,7 +5108,7 @@ test('the release manifest matches Marketplace searches by name with or without 
 
 test('the fallback version, footer and update dialog agree before the worker responds', () => {
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.7.1')
+  assert.equal(VERSION, '1.7.2')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion"'))
   assert.equal(updater().request('status').current, VERSION)
@@ -5162,7 +5162,7 @@ test('Smart HTTP parses byte-counted packets, flushes and capabilities, ignoring
     '0000',
     packet(oid + ' refs/tags/v1.5.1\0object-format=sha1 agent=git/2.40.0\n'),
     tagPacket('v1.5.1^{}'),
-    tagPacket('v1.7.1-rc.1'),
+    tagPacket('v1.7.2-rc.1'),
     tagPacket('v02.0.0'),
     tagPacket('stable'),
     packet('not-a-hash refs/tags/v6.0.0\n'),
@@ -5586,14 +5586,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.7.2']) {
+    for (const after of [VERSION, '1.7.3']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.7.2')
+      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.7.3')
       assert.match(zh.format(result.notes), after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -5643,13 +5643,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.7.2' })
+  const partial = releaseFixture({ after: '1.7.3' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.7.2')
+  assert.equal(result.current, '1.7.3')
   assert.equal(result.version, '1.8.0')
-  assert.equal(zh.format(result.message), '已更新至 v1.7.2')
+  assert.equal(zh.format(result.message), '已更新至 v1.7.3')
   assert.match(zh.format(result.notes), /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
@@ -10423,7 +10423,7 @@ test('chat membership follows the item owner across working, idle and waiting tu
   assert.equal(missing.execs[0].jump, undefined)
   assert.equal(missing.tasks[0].jump, undefined)
   assert.deepEqual(missing.execs[0].taskIds, [missing.tasks[0].id])
-  const graph = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
+  const graph = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t))
   assert.ok(graph.edges.every((e) => e.kind !== 'owns' || !e.from.endsWith('-bot')))
 })
 
@@ -10447,31 +10447,24 @@ test('six open items share one owner even after the turn ends or a reply is unre
     assert.equal(graph.execs, status === 'working' ? 1 : 0)
     assert.equal(graph.lanes[0].bot.activeCount, graph.execs)
     assert.equal(graph.lanes[0].bot.waitingCount, 0)
-    for (const direction of ['LR', 'TB'] as const) {
-      const { headers, nodes, edges } = layoutGlobalTopology(graph, direction, 280)
-      assert.deepEqual(headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
-      const [root, owner, ...pending] = nodes
-      assert.ok(owner.kind === 'chat')
-      assert.equal(owner.status, status)
-      if (status !== 'working') {
-        assert.equal(owner.name, 'Review')
-        assert.equal(owner.since, 0)
-      }
-      assert.deepEqual(owner.jump, { kind: 'chat', botId: a.bot, chatId: solo })
-      assert.equal(pending.length, 6)
-      assert.ok(pending.every((n) => n.kind === 'task' && edges.some((e) => e.from === owner.id && e.to === n.id)))
-      assert.equal(edges.length, 7)
-      assert.equal(edges[0].from, root.id)
-      assert.equal(edges[0].to, owner.id)
-      if (direction === 'LR') {
-        assert.equal(root.y, owner.y)
-        assert.equal(owner.y, (pending[0].y + pending[5].y) / 2)
-        assert.ok(root.x + root.w < owner.x && owner.x + owner.w < pending[0].x)
-      } else {
-        assert.ok(pending.every((n) => n.y > owner.y + owner.h))
-        assert.ok(edges.every((e) => e.d.includes(' Q ')))
-      }
+    const { headers, nodes, edges } = layoutGlobalTopology(graph)
+    assert.deepEqual(headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
+    const [root, owner, ...pending] = nodes
+    assert.ok(owner.kind === 'chat')
+    assert.equal(owner.status, status)
+    if (status !== 'working') {
+      assert.equal(owner.name, 'Review')
+      assert.equal(owner.since, 0)
     }
+    assert.deepEqual(owner.jump, { kind: 'chat', botId: a.bot, chatId: solo })
+    assert.equal(pending.length, 6)
+    assert.ok(pending.every((n) => n.kind === 'task' && edges.some((e) => e.from === owner.id && e.to === n.id)))
+    assert.equal(edges.length, 7)
+    assert.equal(edges[0].from, root.id)
+    assert.equal(edges[0].to, owner.id)
+    assert.equal(root.y, owner.y)
+    assert.equal(owner.y, (pending[0].y + pending[5].y) / 2)
+    assert.ok(root.x + root.w < owner.x && owner.x + owner.w < pending[0].x)
   }
   b.activeItems[0].chatId = testId(8)
   const reassigned = buildGlobalTopology([row(b, t)], b, '', t)
@@ -10499,7 +10492,7 @@ test('unread chats follow the filtered badge and quiet bots remain separate from
   assert.equal(build(t).idle.length, 2)
   assert.equal(buildGlobalTopology(rows, b, 'local/g', t).lanes.length, 0)
   assert.equal(buildGlobalTopology([peer], b, '', t).lanes.length, 0)
-  const { nodes, edges } = layoutGlobalTopology(unread, 'LR', 700)
+  const { nodes, edges } = layoutGlobalTopology(unread)
   assert.equal(nodes.length, 2)
   assert.equal(edges[0].status, 'unread')
   assert.equal(edges[0].kind, 'chat')
@@ -10511,8 +10504,8 @@ test('topology routes each live branch from its bot and converges on a shared it
   assert.equal(buildBotTopology(row(b, t), b, '', t), null)
   syncLocal(b, dispatchedInput(), t)
   const build = (group = '') => buildBotTopology(row(b, t, group), b, group, t)!
-  const layoutFor = (direction: 'LR' | 'TB', group = '') =>
-    layoutGlobalTopology(buildGlobalTopology([row(b, t, group)], b, group, t), direction, 280)
+  const layoutFor = (group = '') =>
+    layoutGlobalTopology(buildGlobalTopology([row(b, t, group)], b, group, t))
   const topo = build()
   assert.deepEqual(
     topo.tasks.map((task) => task.number),
@@ -10537,11 +10530,11 @@ test('topology routes each live branch from its bot and converges on a shared it
   delete worker.dispatch
   const orphan = workerNode()
   assert.deepEqual(orphan.taskIds, [])
-  const direct = layoutFor('LR').edges.find((e) => e.to === 'lane-0-' + orphan.id)!
+  const direct = layoutFor().edges.find((e) => e.to === 'lane-0-' + orphan.id)!
   assert.equal(direct.kind, 'executes')
   assert.ok(direct.d.includes(' C ') && !direct.d.includes(' L '))
   worker.itemUid = 'one'
-  const layout = layoutFor('LR')
+  const layout = layoutFor()
   assert.equal(layout.width, 736)
   assert.deepEqual(
     layout.headers.map((h) => h.tier),
@@ -10567,26 +10560,12 @@ test('topology routes each live branch from its bot and converges on a shared it
   const inactive = runs.find((n) => n.id === pending.from)!
   assert.ok(inactive.kind === 'chat' && inactive.grouped && inactive.status === 'idle')
   assert.deepEqual(inactive.jump, { kind: 'chat', botId: a.bot, chatId: other })
-  const vertical = layoutFor('TB')
-  assert.equal(vertical.width, 256)
-  assert.deepEqual(
-    vertical.headers.map((h) => h.tier),
-    ['bot', 'exec', 'tasks']
-  )
-  const endpoints = (e: { from: string; to: string }) => [e.from, e.to]
-  assert.deepEqual(vertical.edges.map(endpoints), layout.edges.map(endpoints))
-  assert.ok(vertical.edges.every((e) => e.d.includes(' Q ')))
-  assert.ok(
-    vertical.nodes.every(
-      (n, i, nodes) => n.x + n.w <= vertical.width && (!i || nodes[i - 1].y + nodes[i - 1].h < n.y)
-    )
-  )
-  const tasksOnly = layoutFor('LR', '?')
+  const tasksOnly = layoutFor('?')
   assert.deepEqual(tasksOnly.headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
   assert.equal(tasksOnly.width, 736)
   assert.deepEqual(tasksOnly.edges.map((e) => e.kind), ['chat', 'owns'])
   b.activeItems = []
-  const compact = layoutFor('LR')
+  const compact = layoutFor()
   assert.equal(compact.width, 524)
   assert.deepEqual(
     compact.headers.map((h) => h.tier),
@@ -10630,7 +10609,7 @@ test('topology caps, priority, session deduplication, unknown starts and paired 
   assert.equal(topo.overflowExecs, 1)
   assert.equal(topo.execs.length, 8)
   assert.equal(topo.execs[0].since, t - 6000)
-  const { nodes, edges } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
+  const { nodes, edges } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t))
   const parent = nodes.find((n) => n.id === 'lane-0-' + topo.tasks[0].id)!
   assert.equal(edges.filter((e) => e.to === parent.id).length, 8)
   assert.equal(edges.filter((e) => e.kind === 'owns').length, 13)
@@ -10653,7 +10632,7 @@ test('global topology sorts filtered swimlanes and isolates identical session ID
   const idle = row(b, t)
   const none = buildGlobalTopology([idle], b, '', t)
   assert.equal(none.lanes.length, 0)
-  assert.equal(layoutGlobalTopology(none, 'LR', 800).height, 0)
+  assert.equal(layoutGlobalTopology(none).height, 0)
   syncLocal(b, dispatchedInput(), t)
   const local = row(b, t)
   const peer = { ...local, bot: { ...local.bot, host: 'peer', id: 'peer/b', name: 'Peer' } }
@@ -10667,14 +10646,12 @@ test('global topology sorts filtered swimlanes and isolates identical session ID
   assert.equal(graph.tasks, 3)
   assert.equal(graph.execs, 6)
   assert.equal(buildGlobalTopology([pending], b, 'local/g', t).lanes.length, 0)
-  for (const direction of ['LR', 'TB'] as const) {
-    const { nodes, edges, dividers, width } = layoutGlobalTopology(graph, direction, 262)
-    assert.equal(new Set(nodes.map((n) => n.id)).size, nodes.length)
-    assert.equal(dividers.length, 2)
-    assert.ok(edges.every((e) => e.from.split('-')[1] === e.to.split('-')[1]))
-    assert.ok(nodes.every((n) => n.x + n.w <= width && dividers.every((y) => n.y > y || n.y + n.h < y)))
-    if (direction === 'TB') assert.equal(width, 244)
-  }
+  const { nodes, edges, dividers, width } = layoutGlobalTopology(graph)
+  assert.equal(new Set(nodes.map((n) => n.id)).size, nodes.length)
+  assert.equal(dividers.length, 2)
+  assert.ok(edges.every((e) => e.from.split('-')[1] === e.to.split('-')[1]))
+  assert.ok(nodes.every((n) => n.x + n.w <= width && dividers.every((y) => n.y > y || n.y + n.h < y)))
+  assert.equal(width, 736)
 })
 
 import { request as httpRequest } from 'node:http'

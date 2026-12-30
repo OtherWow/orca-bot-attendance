@@ -4,6 +4,10 @@
 
 See when bots worked, what they are doing and how much time they have logged today on local and paired Orca hosts. Each bot has one row covering its main chat, subchats, group chats and dispatched tasks whose ownership can be verified.
 
+## What’s new in v1.7.2
+
+**Topology stays horizontal** when you resize the sidebar or add or remove tracked items. Scroll horizontally inside the graph to see columns that extend beyond the panel.
+
 ## What’s new in v1.7.1
 
 **Workflow** shows each call, handoff and reply in a local chat as connected cards. Drag the canvas or jump to a call by number to inspect prompts, replies and overlapping work.
@@ -20,7 +24,7 @@ Review the new `workspace:read` permission in Orca when upgrading from v1.6.4 or
 
 ## Views and Overview
 
-Use **Gantt** to review today’s work history and **Topology** to see **Bot → Chats / Workers → Tracked items**. **Workflow** opens the current chat’s canvas separately and keeps your selected view. Each chat appears once and stays connected to its items even when idle. An unread chat matches the Unread badge. Click it to open the conversation. Idle background bots without items or unread replies are collapsed at the bottom. Bots with unverified status are grouped separately. The layout stacks the cards when the columns no longer fit.
+Use **Gantt** to review today’s work history and **Topology** to see **Bot → Chats / Workers → Tracked items**. **Workflow** opens the current chat’s canvas separately and keeps your selected view. Each chat appears once and stays connected to its items even when idle. An unread chat matches the Unread badge. Click it to open the conversation. Idle background bots without items or unread replies are collapsed at the bottom. Bots with unverified status are grouped separately. In narrow panels, scroll horizontally within the graph to reach chats and items on the right.
 
 Topology shows all open tabs for the current local bot and for bots with activity, tracked items or unread replies. On paired hosts, it includes the idle chats that Orca lists in each bot’s workspace. Only the selected tab in the foreground workspace is marked **Current**. Expand a group at the bottom to see one row per bot. Click a row with an **Open** count to show the connected chats. Click the bot again to collapse them. Custom tab names take precedence over conversation titles from the same workspace. An open tab alone adds no running time or activity. On this computer, click a chat to focus its tab or an item to open its current chat. The panel tries to reopen closed direct chats by ID and reports when it cannot locate the chat. Group chats open their group workspace.
 
@@ -56,17 +60,17 @@ The marketplace name and description, sidebar entry, editor title, command and i
 
 Requires Orca 1.4.311 or later on **macOS** or **Windows**. The plugin uses Node.js’s built-in `node:sqlite` for read-only queries and processes results in memory. No separate `sqlite3` or `jq` installation is needed.
 
-Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.7.1 from GitHub. Omit `@v1.7.1` to install the latest stable release.
+Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.7.2 from GitHub. Omit `@v1.7.2` to install the latest stable release.
 
 ```sh
-orca plugin install OtherWow/orca-bot-attendance@v1.7.1
+orca plugin install OtherWow/orca-bot-attendance@v1.7.2
 ```
 
 If Orca requests approval, read [Permissions and privacy](#permissions-and-privacy) and review the prompt.
 
 The current version is in the lower right. The plugin queries GitHub tags only when you choose **Check for updates** or **Check again**. There is no background polling for releases. For community marketplace or Git installations, choose **Update to v…** to let Orca update the plugin. The dialog shows the current step, elapsed time and progress during checks and installation. If the marketplace version still trails GitHub, the plugin refreshes the community catalog (about 30–60 seconds) and retries once.
 
-To update from v1.6.4 to v1.7.1, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
+To update from v1.6.4 to v1.7.2, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
 
 ```sh
 orca plugin list

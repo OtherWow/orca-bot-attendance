@@ -4,7 +4,6 @@ import {
   buildGlobalTopology,
   isLiveBranch,
   layoutGlobalTopology,
-  topologyDirection,
   type BotTopology,
   type TopoEdge,
   type TopoNode
@@ -1995,14 +1994,12 @@ function topoEdge(edge: TopoEdge, index: number) {
 const expandedTabs = new Set<string>()
 function topologySection(
   graph: ReturnType<typeof buildGlobalTopology>,
-  direction: 'LR' | 'TB',
-  containerWidth: number,
   group?: 'idle' | 'unknown'
 ) {
   const bots = group ? graph[group] : undefined
   if (!(bots ?? graph.lanes).length) return ''
   const { width, height, headers, nodes, edges, dividers } = layoutGlobalTopology(
-    graph, direction, containerWidth, group && { group, expanded: expandedTabs }
+    graph, group && { group, expanded: expandedTabs }
   )
   const labels = headers.map(
     ({ tier, x, y, w }) => `<span class="topo-tier" style="left:${x}px;top:${y}px;width:${w}px">${t(topoTiers[tier])}</span>`
@@ -2025,7 +2022,7 @@ function topologySection(
     : nodes.map((n) => topoNode(n)).join('')
   const marker = group ? '' : `<defs><marker id="topo-arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
     <path d="M0 0 L5 3 L0 6 Z" stroke="none" fill="currentColor"/></marker></defs>`
-  const canvas = `<div class="topo-canvas${group ? '' : ' topo-stage'}" data-direction="${direction}" style="width:${width}px;height:${height}px">
+  const canvas = `<div class="topo-canvas${group ? '' : ' topo-stage'}" data-direction="LR" style="width:${width}px;height:${height}px">
     ${labels.join('')}
     ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
     <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
@@ -2044,16 +2041,12 @@ function topologySection(
 }
 function renderTopology(rows: Row[]) {
   const graph = buildGlobalTopology(rows, book, group.value, now, ui, currentUnreadReplies)
-  const containerWidth = topoView.clientWidth
-  const direction = topologyDirection(graph, containerWidth)
   const signature = JSON.stringify([
     graph,
     [...expandedTabs],
     rows.map((r) => [r.bot.avatar, r.bot.agent]),
     ui.locale,
-    book.hostNames,
-    direction,
-    direction === 'TB' ? containerWidth : 0
+    book.hostNames
   ])
   if (topoView.dataset.topoSig === signature) return tickBranches(topoView)
   topoView.dataset.topoSig = signature
@@ -2065,9 +2058,7 @@ function renderTopology(rows: Row[]) {
   const focusable = 'button, summary, [data-topo-bot][tabindex]'
   const focused = topoView.querySelector<HTMLElement>(`:is(${focusable}):focus`)
   topoView.innerHTML =
-    topologySection(graph, direction, containerWidth) +
-    topologySection(graph, direction, containerWidth, 'unknown') +
-    topologySection(graph, direction, containerWidth, 'idle')
+    topologySection(graph) + topologySection(graph, 'unknown') + topologySection(graph, 'idle')
   if (focused) {
     // A chat and several item cards can all open the same window.
     const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'jumpPane', 'closeBot', 'closeChat', 'topoTask', 'roster', 'tabsFor']
@@ -3633,9 +3624,6 @@ orca.document?.onDidChange(scheduleLayout)
 new ResizeObserver(() => {
   if (showTimeline && viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
-new ResizeObserver(() => {
-  if (!topoView.hidden) renderTopology(visibleRows)
-}).observe(topoView)
 window.addEventListener('resize', () => {
   scheduleLayout()
   checkToggleResize()
