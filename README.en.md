@@ -4,13 +4,13 @@
 
 See when bots worked, what they are doing and how much time they have logged today on local and paired Orca hosts. Each bot has one row covering its main chat, subchats, group chats and dispatched tasks whose ownership can be verified.
 
-## What’s new in v1.7.0
+## What’s new in v1.7.1
 
 **Workflow** shows each call, handoff and reply in a local chat as connected cards. Drag the canvas or jump to a call by number to inspect prompts, replies and overlapping work.
 
-**Topology** lets you switch to open chats, workers and terminal panes on local and paired hosts. Select an item to open its linked chat. Select **×** on an eligible idle local chat and confirm to close it while keeping its history.
+**Topology** lets you switch to open chats, workers and terminal panes on your local host. Select an item to open its linked chat. Select **×** on an eligible idle local chat and confirm to close it while keeping its history.
 
-Review the new `workspace:read` permission in Orca when upgrading. The plugin uses it to identify the local workspace and selected tab when you open the current chat’s workflow.
+Review the new `workspace:read` permission in Orca when upgrading from v1.6.4 or earlier. The plugin uses it to identify the local workspace and selected tab when you open the current chat’s workflow.
 
 ## What’s new in v1.6.4
 
@@ -24,7 +24,7 @@ Use **Gantt** to review today’s work history and **Topology** to see **Bot →
 
 Topology shows all open tabs for the current local bot and for bots with activity, tracked items or unread replies. On paired hosts, it includes the idle chats that Orca lists in each bot’s workspace. Only the selected tab in the foreground workspace is marked **Current**. Expand a group at the bottom to see one row per bot. Click a row with an **Open** count to show the connected chats. Click the bot again to collapse them. Custom tab names take precedence over conversation titles from the same workspace. An open tab alone adds no running time or activity. On this computer, click a chat to focus its tab or an item to open its current chat. The panel tries to reopen closed direct chats by ID and reports when it cannot locate the chat. Group chats open their group workspace.
 
-**Paired hosts** support navigation from Topology. Click a chat, worker or terminal card to select its existing tab or pane in your local Orca window. If the host is offline or the tab has closed, the panel shows a message. It never reopens a chat or changes window focus on the other computer.
+**Paired hosts** still show chat, worker and terminal names, statuses and host labels. Select a remote activity in Topology or on a member profile to see the host name. Find that bot in the Orca sidebar to open its tab. The panel does not switch or close remote windows.
 
 **Standalone terminals** appear by workspace and pane. Click a local terminal card to focus its pane. Only confirmed live activity counts. Unknown status is marked as unverified. Terminal snapshots lack complete turn records, so the panel does not estimate historical hours.
 
@@ -56,17 +56,17 @@ The marketplace name and description, sidebar entry, editor title, command and i
 
 Requires Orca 1.4.311 or later on **macOS** or **Windows**. The plugin uses Node.js’s built-in `node:sqlite` for read-only queries and processes results in memory. No separate `sqlite3` or `jq` installation is needed.
 
-Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.7.0 from GitHub. Omit `@v1.7.0` to install the latest stable release.
+Open **Settings → Plugins → Marketplace** in Orca. Search for “Bot工作面板”, “Bot 工作面板” or “工作面板”. Check the publisher OtherWow and requested access before installing. You can also install v1.7.1 from GitHub. Omit `@v1.7.1` to install the latest stable release.
 
 ```sh
-orca plugin install OtherWow/orca-bot-attendance@v1.7.0
+orca plugin install OtherWow/orca-bot-attendance@v1.7.1
 ```
 
 If Orca requests approval, read [Permissions and privacy](#permissions-and-privacy) and review the prompt.
 
 The current version is in the lower right. The plugin queries GitHub tags only when you choose **Check for updates** or **Check again**. There is no background polling for releases. For community marketplace or Git installations, choose **Update to v…** to let Orca update the plugin. The dialog shows the current step, elapsed time and progress during checks and installation. If the marketplace version still trails GitHub, the plugin refreshes the community catalog (about 30–60 seconds) and retries once.
 
-To update from v1.6.4 to v1.7.0, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
+To update from v1.6.4 to v1.7.1, use the Plugins page or run these commands. Replace the example key `otherwow.bot-attendance` with the exact key and casing from the list. Check the version in the lower right of the panel after updating.
 
 ```sh
 orca plugin list
@@ -116,7 +116,7 @@ The status bar follows the saved host selection. Search, folder, group and statu
 | `workspace:read` | Identify the focused local workspace and its active tab when you click Current chat workflow. |
 | `agent:read` | Receives `agent.status.changed` and reads live workspace sessions to update status, timing and exact tab targeting. |
 | `storage:own` | Saves work records, filters, ignored items and display preferences in local plugin storage. |
-| `workspace:write` | The plugin calls `workspace.open` or `terminal.focus` to switch local windows only when you choose Go to or Open window, select a local task, worker or chat in Topology, or select a local activity on a member profile. If the full list of live sessions has no matching direct chat, the plugin may use the local chat ID to open or focus its tab. Direct chats and items in Topology target only the linked chat. Other entry points can fall back to the bot’s home workspace. For a paired card, the plugin verifies the chat or pane location and uses the client bundled with Orca to request `terminal.reveal` on the local desktop. Selecting a local terminal uses `orca terminal switch`. Only explicit confirmation after choosing **×** invokes `orca bot chats close` for a single local chat by bot and chat ID. |
+| `workspace:write` | The plugin calls `workspace.open` or `terminal.focus` to switch local windows only when you choose Go to or Open window, select a local task, worker or chat in Topology, or select a local activity on a member profile. If the full list of live sessions has no matching direct chat, the plugin may use the local chat ID to open or focus its tab. Direct chats and items in Topology target only the linked chat. Other entry points can fall back to the bot’s home workspace. Paired cards only show a location hint. Selecting a local terminal uses `orca terminal switch`. Only explicit confirmation after choosing **×** invokes `orca bot chats close` for a single local chat by bot and chat ID. |
 
 The plugin reads avatar information on demand from the local roster, the bot’s `avatar.png` and Orca’s built-in assets. Avatars stay in memory. The plugin never downloads external pictures or saves avatars or their file paths in work history.
 

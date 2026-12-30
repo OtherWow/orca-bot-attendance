@@ -830,26 +830,48 @@ try {
       assert.equal(await stage.locator('.topo-node[data-tab]').count(), 9)
       assert.equal(await stage.locator('.topo-elapsed').count(), 2)
       assert.equal(await stage.locator('.topo-close').count(), 0)
-      assert.equal(await stage.locator('[data-jump-kind]').count(), 10)
-      for (const { sid } of [peerTabs[2], peerTabs[4]]) {
-        await stage.locator('[data-jump-chat="' + sid + '"]').click()
-        assert.deepEqual(await page.evaluate(() => window.jump), {
-          kind: 'chat', botId: paired.id, chatId: sid, exact: true
-        })
+      assert.equal(await stage.locator('[data-jump-kind]').count(), 0)
+      const pairedCards = stage.locator('button[data-peer-info]')
+      assert.equal(await pairedCards.count(), 10)
+      await page.evaluate(() => { window.jump = null })
+      for (const target of [
+        stage.locator('.topo-chat[data-status="working"]'),
+        stage.locator('.topo-chat[data-status="idle"]').first(),
+        stage.locator('.topo-worker'),
+        stage.locator('.topo-chat').filter({ hasText: '独立终端' })
+      ]) {
+        assert.equal(await target.getAttribute('data-peer-info'), remoteHost)
+        assert.match(await target.getAttribute('title'), /Windows/)
+        await target.scrollIntoViewIfNeeded()
+        await page.locator('#toast').evaluate(el => { el.hidden = true })
+        if (await target.evaluate(el => el.classList.contains('topo-worker'))) await target.press('Enter')
+        else await target.click()
+        const hint = page.locator('#toast')
+        assert.equal(await hint.isVisible(), true)
+        assert.match(await hint.innerText(), /侧栏.*「Windows」/)
+        assert.equal(await page.evaluate(() => window.jump), null)
+        assert.equal(await page.evaluate(() => window.closeCalls.length), 0)
       }
-      await stage.locator('.topo-node.topo-worker').click()
-      assert.deepEqual(await page.evaluate(() => window.jump), {
-        kind: 'chat', botId: paired.id, chatId: remoteWorker.sid
+      const notice = await page.locator('#toast').boundingBox()
+      assert.ok(notice.x >= 0 && notice.x + notice.width <= width && notice.height < 95)
+      await page.screenshot({
+        path: '.dev/paired-hint-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
       })
-      await stage.locator('[data-jump-kind="terminal"]').press('Enter')
-      assert.deepEqual(await page.evaluate(() => window.jump), {
-        kind: 'terminal', botId: paired.id, paneKey: remotePane
-      })
-      await page.evaluate(() => { window.jumpResult = { ok: false, reason: 'paired_failed' } })
-      await stage.locator('[data-jump-chat="' + runningTab.sid + '"]').click()
-      assert.match(await page.locator('#toast').innerText(), /配对主机/)
-      await page.evaluate(() => { delete window.jumpResult })
       await checkTip(view)
+      await mode('gantt').click()
+      await member.hover()
+      const activity = card.locator('.profile-live-row[data-peer-info]')
+      await activity.first().waitFor()
+      assert.equal(await activity.count(), 2)
+      assert.equal(await card.locator('[data-jump-kind]').count(), 0)
+      await page.locator('#toast').evaluate(el => { el.hidden = true })
+      await activity.first().click()
+      assert.equal(await page.locator('#toast').isVisible(), true)
+      assert.match(await page.locator('#toast').innerText(), /侧栏.*Windows/)
+      assert.equal(await page.evaluate(() => window.jump), null)
+      await page.mouse.move(1, 1)
+      await mode('topology').click()
       // Each quiet Bot gets its own lane. The expanded chats align with the live graph.
       const quiet = { ...switched, sessions: [], activeItems: [] }
       await load(quiet)

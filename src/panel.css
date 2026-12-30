@@ -1014,6 +1014,8 @@ button:disabled {
   font-size: 11.5px;
 }
 #toast {
+  width: max-content;
+  max-width: min(420px, calc(100% - 16px));
   bottom: 12px;
   left: 50%;
   transform: translateX(-50%);

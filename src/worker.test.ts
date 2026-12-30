@@ -36,8 +36,6 @@ import {
   readActiveItems,
   readWorkerContexts,
   focusLocalTerminal,
-  focusPairedTab,
-  type PairedTab,
   closeLocalBotChat,
   type CloseChatStatus,
   type OrcaCliRunner,
@@ -3091,7 +3089,7 @@ test('paired workspace tabs include idle chats beside the active worker, across 
   assert.equal(top.lanes[0].execs.length, 9)
   assert.equal(top.lanes[0].execs.filter((n) => n.tab === 'open').length, 8)
   assert.equal(top.lanes[0].execs.filter((n) => n.kind === 'worker').length, 1)
-  assert.ok(top.lanes[0].execs.every((n) => n.jump?.kind === 'chat' && n.jump.botId === bot.id && !n.closable))
+  assert.ok(top.lanes[0].execs.every((n) => !n.jump && !n.closable))
   assert.equal(top.lanes[0].bot.activeCount, 1)
   assert.equal(persistable(b).openChats, undefined)
   syncLocal(b, { ...input(), openChats: [{ bot: a.bot, sid: solo, homeChat: true }] }, t + 20)
@@ -3102,7 +3100,6 @@ test('paired workspace tabs include idle chats beside the active worker, across 
   const sameTab = graph().lanes[0].execs.filter((n) => n.name === 'Renamed')
   assert.equal(sameTab.length, 1)
   assert.equal(sameTab[0].status, 'working')
-  assert.deepEqual(sameTab[0].jump, { kind: 'chat', botId: bot.id, chatId: testId(0) })
   assert.equal(sameTab[0].tab, 'open')
   assert.equal(buildGlobalTopology([describe(b, bot, 'other', b.at)], b, 'other', b.at).lanes.length, 0)
   homeRows.splice(0, 1)
@@ -3135,7 +3132,7 @@ test('paired Bot worktrees keep three distinct live tasks and their titles acros
     first.execs.map((e) => e.name),
     ['Review filters', 'Run checks', 'Verify UI']
   )
-  assert.ok(first.execs.every((e) => e.kind === 'worker' && e.since === t && e.jump?.kind === 'chat'))
+  assert.ok(first.execs.every((e) => e.kind === 'worker' && e.since === t && !e.jump))
   assert.equal(new Set(first.execs.map((e) => e.id)).size, 3)
   syncLocal(b, dispatchedInput(), t + 500)
   assert.deepEqual(topology().execs, first.execs)
@@ -3205,9 +3202,7 @@ test('peer task names cannot cross hosts even when Bot, workspace and session id
   assert.equal(lanes.length, 2)
   for (const lane of lanes) {
     assert.equal(lane.execs[0].name, lane.bot.host === remoteHost ? 'From A' : 'From B')
-    assert.deepEqual(lane.execs[0].jump, {
-      kind: 'chat', botId: lane.bot.host + '/folder:peer', chatId: testId(7)
-    })
+    assert.equal(lane.execs[0].jump, undefined)
   }
 })
 
@@ -4179,67 +4174,7 @@ test('project terminals honor an explicit Bot owner even across renames and host
   assert.equal(b.terminals, undefined)
 })
 
-test('paired navigation uses the exact open chat and a matching local desktop receipt', async () => {
-  const workspace = 'folder:' + testId(1)
-  const target = { host: remoteHost, kind: 'chat', workspace, sid: uid } as const
-  const place = { kind: 'chat', hostId: 'local', worktreeId: workspace, paneKey: chat(uid, 'done', t).pane,
-    orcaSessionId: uid, title: 'Duplicate', lastAssistantMessage: 'excluded' }
-  const good = { kind: 'chat', orcaSessionId: uid, places: [place] }
-  let result: Record<string, unknown> = good
-  let cancelled = false
-  const args: string[][] = []
-  const requests: unknown[] = []
-  const run: OrcaCliRunner = async (argv, project) => {
-    args.push(argv)
-    return project({ ok: true, result })
-  }
-  const jump = (tab: PairedTab, override: Record<string, unknown> = {}) =>
-    focusPairedTab(tab, () => cancelled, run, async (pane) => {
-      requests.push(pane)
-      return { ok: true, result: { reveal: { leafId: null, ...pane, navigated: true, ...override } } }
-    })
-  assert.equal(await jump(target), true)
-  assert.deepEqual(args[0], ['agent', 'show', 'orca_session_id:' + uid, '--environment', solo, '--json'])
-  assert.deepEqual(requests.slice(), [{ executionHostId: remoteHost, worktreeId: workspace,
-    tabId: 'agent-session:' + uid }])
-  assert.equal(await jump({ ...target, host: 'local' }), false)
-  assert.equal(await jump({ ...target, host: 'runtime:--help' }), false)
-  assert.equal(await jump({ ...target, sid: '--help' }), false)
-  assert.equal(args.length, 1)
-  for (const invalid of [
-    { kind: 'terminal' }, { orcaSessionId: solo }, { places: [] }, { places: [place, place] },
-    ...[{ hostId: remoteHost }, { orcaSessionId: solo }, { worktreeId: 'folder:' + testId(2) },
-      { paneKey: chat(solo, 'done', t).pane }, { kind: 'terminal' }].map((p) => ({ places: [{ ...place, ...p }] }))
-  ]) {
-    result = { ...good, ...invalid }
-    assert.equal(await jump(target), false)
-  }
-  result = good
-  assert.equal(await focusPairedTab(target, () => cancelled, async (argv, project) => {
-    cancelled = true
-    return run(argv, project)
-  }, async (pane) => { requests.push(pane) }), false)
-  cancelled = false
-  assert.equal(requests.length, 1)
-  for (const changed of [{ navigated: false }, { executionHostId: 'local' }, { tabId: 'wrong' },
-    { worktreeId: 'wrong' }, { leafId: 'wrong' }]) assert.equal(await jump(target, changed), false)
-  result = { ...good, places: [{ ...place, worktreeId: 'repo::project' }] }
-  assert.equal(await jump({ kind: 'worker', host: remoteHost, sid: uid }), true)
-  assert.deepEqual(requests.at(-1), { executionHostId: remoteHost, worktreeId: 'repo::project',
-    tabId: 'agent-session:' + uid })
-  const pane = testId(3) + ':' + testId(4)
-  const terminal = { kind: 'terminal', workspace, host: remoteHost, pane, sessionId: uid } as const
-  result = { truncated: false, agents: [{ ...place, kind: 'terminal', paneKey: pane }] }
-  assert.equal(await jump(terminal), true)
-  assert.deepEqual(args.at(-1), ['agent', 'list', '--worktree=' + workspace, '--environment', solo, '--json'])
-  assert.deepEqual(requests.at(-1), { executionHostId: remoteHost, worktreeId: workspace,
-    tabId: testId(3), leafId: testId(4) })
-  assert.equal(await jump({ ...terminal, sessionId: solo }), false)
-  result.truncated = true
-  assert.equal(await jump(terminal), false)
-})
-
-test('paired navigation checks the latest Bot inventory and never reopens, closes or redirects locally', async () => {
+test('paired cards reject stale jump requests without opening a local namesake or changing a tab', async () => {
   const ws = 'folder:' + testId(2), botId = remoteHost + '/' + ws
   const snapshot = peerWorktreeSample(remoteHost, ['Worker'])
   snapshot.rows[0].id = ws
@@ -4248,7 +4183,6 @@ test('paired navigation checks the latest Bot inventory and never reopens, close
   snapshot.rows[0].terminals = [{ workspace: ws, sid: paneKey, sessionId: uid, state: 'done', at: t }]
   const local = input()
   local.openChats = [{ bot: a.bot, sid: solo, homeChat: true }]
-  const seen: PairedTab[] = []
   const forbidden: string[] = []
   const host = mockHost({ results: {
     'workspace.open': () => { forbidden.push('open'); return { opened: true } },
@@ -4260,80 +4194,26 @@ test('paired navigation checks the latest Bot inventory and never reopens, close
     default(orca) {
       stop = start(orca, async () => local, () => t + 2000, 0, async () => snapshot,
         undefined, undefined, undefined, undefined, undefined,
-        async () => { forbidden.push('reopen'); return { ok: false } }, undefined, undefined,
-        async () => { forbidden.push('close'); return 'failed' },
-        async (tab, stale) => { seen.push(tab); return !stale() && seen.length !== 2 })
+        async () => { forbidden.push('reopen'); return { ok: false } }, undefined,
+        async () => { forbidden.push('terminal'); return false },
+        async () => { forbidden.push('close'); return 'failed' })
     }, deactivate: () => stop()
   }, { host })
   try {
     await mounted.request('attendance.refresh')
     const req = { kind: 'chat' as const, botId, chatId: solo, exact: true }
-    assert.deepEqual(await mounted.request('attendance.jump', req), { ok: true })
-    assert.deepEqual(seen[0], { kind: 'chat', host: remoteHost, workspace: ws, sid: solo })
-    assert.deepEqual(await mounted.request('attendance.jump', { ...req, chatId: testId(8) }),
-      { ok: false, reason: 'paired_failed' })
-    assert.deepEqual(await mounted.request('attendance.jump', { kind: 'chat', botId, chatId: uid }), { ok: true })
-    assert.deepEqual(seen[2], { kind: 'worker', host: remoteHost, sid: uid })
-    assert.deepEqual(await mounted.request('attendance.jump', { kind: 'terminal', botId, paneKey }), { ok: true })
-    assert.deepEqual(seen[3], { kind: 'terminal', host: remoteHost, workspace: ws, pane: paneKey, sessionId: uid })
-    for (const fields of [{ itemUid: 'fake' }, { botId: remoteHost + '/missing' }, { chatId: uid },
-      { chatId: testId(3) }, { chatId: '--help' }, { exact: false }])
-      assert.equal((await mounted.request('attendance.jump', { ...req, ...fields })).ok, false)
-    snapshot.rows[0].agents = []
-    await mounted.request('attendance.refresh')
-    assert.equal((await mounted.request('attendance.jump', req)).ok, false)
+    for (const target of [
+      req,
+      { ...req, chatId: testId(8) },
+      { kind: 'chat' as const, botId, chatId: uid },
+      { kind: 'terminal' as const, botId, paneKey },
+      { kind: 'bot' as const, botId }
+    ]) {
+      assert.deepEqual(await mounted.request('attendance.jump', target), { ok: false, reason: 'remote' })
+    }
     assert.equal(await mounted.request('attendance.closeChat', { botId, chatId: solo, confirmed: true }), 'changed')
-    assert.equal(seen.length, 4)
     assert.deepEqual(forbidden, [])
   } finally {
-    await mounted.deactivate()
-  }
-})
-
-test('paired navigation only reveals the newest permitted tab after the lookup', async () => {
-  const snapshot = peerWorktreeSample(remoteHost, [])
-  const ws = 'folder:' + testId(2)
-  snapshot.rows[0].id = ws
-  snapshot.rows[0].agents.push({ ...chat(uid, 'done', t), tabTitle: 'Other tab' })
-  const req = { kind: 'chat' as const, botId: remoteHost + '/' + ws, chatId: solo, exact: true }
-  const access = ['agent:read', 'storage:own']
-  const revealed: string[] = []
-  let lookups = 0
-  let started!: () => void, release!: () => void, stop!: () => Promise<void>
-  const checking = new Promise<void>((resolve) => { started = resolve })
-  const pending = new Promise<void>((resolve) => { release = resolve })
-  const mounted = await mountWorker({
-    default(orca) {
-      stop = start({ ...orca, grantedCapabilities: access }, async () => input(), () => t + 1000, 0,
-        async () => snapshot, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
-        undefined, undefined, async (tab, stale) => {
-          lookups++
-          if (tab.kind !== 'chat') throw Error('expected chat')
-          if (tab.sid === solo) {
-            started()
-            await pending
-          }
-          if (stale()) return false
-          revealed.push(tab.sid)
-          return true
-        })
-    }, deactivate: () => stop()
-  }, { host: mockHost() })
-  try {
-    await mounted.request('attendance.refresh')
-    assert.deepEqual(await mounted.request('attendance.jump', req), { ok: false, reason: 'permission' })
-    assert.equal(lookups, 0)
-    access.push('workspace:write')
-    const first = mounted.request('attendance.jump', req)
-    assert.equal(await Promise.race([checking.then(() => true), first.then(() => false)]), true)
-    const second = mounted.request('attendance.jump', { ...req, chatId: uid })
-    await delay(0)
-    release()
-    assert.deepEqual(await first, { ok: false, reason: 'superseded' })
-    assert.deepEqual(await second, { ok: true })
-    assert.deepEqual(revealed, [uid])
-  } finally {
-    release()
     await mounted.deactivate()
   }
 })
@@ -5170,7 +5050,7 @@ test('the release manifest matches Marketplace searches by name with or without 
 
 test('the fallback version, footer and update dialog agree before the worker responds', () => {
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.7.0')
+  assert.equal(VERSION, '1.7.1')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion"'))
   assert.equal(updater().request('status').current, VERSION)
@@ -5224,7 +5104,7 @@ test('Smart HTTP parses byte-counted packets, flushes and capabilities, ignoring
     '0000',
     packet(oid + ' refs/tags/v1.5.1\0object-format=sha1 agent=git/2.40.0\n'),
     tagPacket('v1.5.1^{}'),
-    tagPacket('v1.7.0-rc.1'),
+    tagPacket('v1.7.1-rc.1'),
     tagPacket('v02.0.0'),
     tagPacket('stable'),
     packet('not-a-hash refs/tags/v6.0.0\n'),
@@ -5648,14 +5528,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.7.1']) {
+    for (const after of [VERSION, '1.7.2']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.7.1')
+      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.7.2')
       assert.match(zh.format(result.notes), after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -5705,13 +5585,13 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.7.1' })
+  const partial = releaseFixture({ after: '1.7.2' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.7.1')
+  assert.equal(result.current, '1.7.2')
   assert.equal(result.version, '1.8.0')
-  assert.equal(zh.format(result.message), '已更新至 v1.7.1')
+  assert.equal(zh.format(result.message), '已更新至 v1.7.2')
   assert.match(zh.format(result.notes), /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()

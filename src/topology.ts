@@ -84,7 +84,6 @@ export function buildBotTopology(
   tabs: readonly OpenChat[] = []
 ): BotTopology | null {
   const local = row.bot.host === 'local'
-  const paired = row.bot.host.startsWith('runtime:')
   const items = local
     ? (book.activeItems ?? [])
         .filter((i) => i.bot === row.bot.id && (!groupFilter || i.group === groupFilter))
@@ -138,8 +137,7 @@ export function buildBotTopology(
       host: row.bot.host, grouped: false, status,
       since: terminal?.at && terminal.at <= now ? terminal.at : 0,
       tab: tab?.current && first ? 'current' : 'open',
-      ...(local || (paired && terminal)
-        ? { jump: { kind: 'terminal' as const, botId: row.bot.id, paneKey: pane } } : {})
+      ...(local ? { jump: { kind: 'terminal' as const, botId: row.bot.id, paneKey: pane } } : {})
     })
   }
   function add(s: Identity & Partial<Pick<Session, 'since' | 'at'>>, status: Exec['status']) {
@@ -187,8 +185,7 @@ export function buildBotTopology(
       ...(reply ? { reply } : {}),
       ...(tab && status === 'idle' && canCloseTab(book, tab, now) ? { closable: true } : {}),
       ...(tab ? { tab: tab.current ? 'current' : 'open' } : {}),
-      ...(local || (paired && !grouped && (tab || s.worker))
-        ? { jump: jump(s.group, s.sid) } : {})
+      ...(local ? { jump: jump(s.group, s.sid) } : {})
     })
   }
   for (const s of row.active) add(s, 'working')
