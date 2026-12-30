@@ -13,6 +13,7 @@ export type Target = {
   end?: number
 }
 export type Candidate = {
+  sessionKind?: 'home' | 'chat'
   kind?: 'item' | 'chat'
   purpose?: 'handoff' | 'question' | 'dispatch'
   role?: 'item' | 'chat' | 'worker' | 'peer'
@@ -35,6 +36,7 @@ export type Candidate = {
   retry?: string
 }
 export type WorkflowWindow = {
+  workflowId?: string
   sid: string
   title?: string
   homeChat: boolean

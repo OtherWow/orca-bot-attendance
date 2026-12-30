@@ -1038,6 +1038,46 @@ async function checkCatalog(page, theme) {
   assert.equal(await more.getAttribute('aria-expanded'), 'false')
   assert.match(await more.innerText(), /201/)
   await page.locator('#catalog').screenshot({ path: '.dev/workflow-sidebar-' + theme + '.png' })
+  const home = tabs.first().locator('.cat-tab')
+  const fold = tabs.first().locator('.cat-fold')
+  assert.equal(await home.getAttribute('aria-expanded'), null)
+  assert.match(await home.getAttribute('aria-label'), /主聊天.*完整工作流/)
+  for (const count of [1, 2]) {
+    await home.click()
+    await page.locator('#subject', { hasText: '主聊天' }).waitFor()
+    assert.match(await page.innerText('#subject'), /完整会话/)
+    assert.equal(await home.getAttribute('aria-current'), 'true')
+    assert.equal(await fold.getAttribute('aria-expanded'), 'true')
+    assert.equal(await more.getAttribute('aria-expanded'), 'false')
+    assert.ok(await item(edit.id).isVisible())
+    assert.ok(await page.isHidden('#picker'))
+    assert.equal(await page.locator('.flow-node.flow-round').count(), 3)
+    assert.equal(await page.locator('.flow-node.flow-item').count(), 0)
+    assert.match(await page.innerText('#inspector'), /主聊天/)
+    assert.match(await page.innerText('.flow-home'), /3 轮/)
+    if (count === 1) {
+      await page.mouse.move(280, 4)
+      await page.screenshot({ path: '.dev/workflow-home-' + theme + '.png' })
+      await checkContrast(page, theme, '#catalog')
+    }
+  }
+  await fold.click()
+  assert.equal(await fold.getAttribute('aria-expanded'), 'false')
+  assert.equal(await item(edit.id).count(), 0)
+  assert.equal(await page.locator('.flow-node.flow-round').count(), 3)
+  for (const [index, sid] of [[1, 'sound'], [2, 'thread']]) {
+    await tabs.nth(index).locator('.cat-tab').click()
+    await page.locator('.flow-chat code[title="' + sid + '"]').waitFor()
+    assert.equal(await page.locator('.flow-node.flow-round').count(), 1)
+    assert.equal(await tabs.nth(index).locator('.cat-tab').getAttribute('aria-current'), 'true')
+  }
+  await home.focus()
+  await page.keyboard.press('Enter')
+  await page.locator('#subject', { hasText: '主聊天' }).waitFor()
+  assert.equal(await fold.getAttribute('aria-expanded'), 'false')
+  await fold.click()
+  await select(edit.id, 9003)
+  console.log('PASS full home chat, separate disclosure and exact duplicate chat names', theme)
   await more.click()
   assert.ok(await item(prior.id).isVisible())
   assert.equal(await item('u7199').count(), 1)
@@ -1052,10 +1092,10 @@ async function checkCatalog(page, theme) {
   assert.ok(await item('u7199').isVisible())
   await search.fill('')
   assert.equal(await item('u7199').count(), 0)
-  await tabs.nth(1).locator('.cat-tab').click()
+  await tabs.nth(1).locator('.cat-fold').click()
   assert.equal(await item('u9004').count(), 0)
   assert.ok(await item('chain_demo').isVisible())
-  await tabs.nth(1).locator('.cat-tab').click()
+  await tabs.nth(1).locator('.cat-fold').click()
   assert.ok(!(await list.innerText()).includes('Archive'))
   await list.locator('[data-action=emptyBots]').click()
   assert.match(await list.innerText(), /Archive/)
@@ -1104,7 +1144,7 @@ async function checkCatalog(page, theme) {
   assert.equal(await page.locator('.node').count(), nodes.length)
   await checkChat(page, theme)
   await select(edit.id, 9003)
-  await tabs.nth(1).locator('.cat-tab').click()
+  await tabs.nth(1).locator('.cat-fold').click()
   const back = nextCatalog(page)
   const canvas = await page.locator('#world').getAttribute('style')
   profile.tabs.push({ bot, sid: 'new', homeChat: false, title: '新窗口' })
@@ -1116,13 +1156,20 @@ async function checkCatalog(page, theme) {
     assert.ok((await back).ok())
     await list.locator('.cat-tab', { hasText: '新窗口' }).waitFor()
     assert.equal(await studio.locator('.cat-identity small').innerText(), '5 个窗口')
-    assert.equal(await tabs.nth(1).locator('.cat-tab').getAttribute('aria-expanded'), 'false')
+    assert.equal(await tabs.nth(1).locator('.cat-fold').getAttribute('aria-expanded'), 'false')
     assert.equal(await item(edit.id).getAttribute('aria-current'), 'true')
     assert.equal(await page.locator('#world').getAttribute('style'), canvas)
+    const fresh = list.locator('.cat-tab', { hasText: '新窗口' })
+    await fresh.click()
+    await page.locator('#subject', { hasText: '新窗口' }).waitFor()
+    assert.match(await page.innerText('#inspector'), /还没有可查看的轮次/)
+    assert.equal(await page.locator('.flow-node.flow-chat').count(), 1)
+    assert.equal(await page.locator('.flow-node.flow-round').count(), 0)
+    await select(edit.id, 9003)
   } finally {
     profile.tabs.pop()
   }
-  await tabs.nth(1).locator('.cat-tab').click()
+  await tabs.nth(1).locator('.cat-fold').click()
   const refresh = nextCatalog(page)
   await page.click('#catalogRefresh')
   assert.ok((await refresh).ok())
@@ -1165,7 +1212,7 @@ async function checkEmptyChat(panel, page, theme) {
   const latest = page.locator('#picker [data-action="pick:u9003"]')
   assert.match(await latest.innerText(), /打开最近工作流/)
   assert.equal(await page.innerText('#picker h2'), '当前聊天未关联工作流')
-  assert.match(await page.innerText('#picker p'), /可直接在左侧/)
+  assert.match(await page.innerText('#picker p'), /会话名查看完整工作流/)
   await latest.click()
   await page.locator('#subject').filter({ hasText: '9003' }).waitFor()
   await page.setViewportSize({ width: 390, height: 720 })
@@ -1261,12 +1308,17 @@ async function checkBrowser(panel, canvas, theme, reads, jumps, store) {
   assert.equal(await page.evaluate(() => document.cookie), '')
   assert.equal(await page.evaluate(() => orca.shell), undefined)
   await checkCatalog(page, theme)
-  for (const target of [page.locator('.cat-session').nth(2).locator('button.cat-go'), page.locator('.cat-session').nth(3).locator('.cat-tab')]) {
+  for (const target of [
+    page.locator('.cat-session').first().locator('button.cat-go'),
+    page.locator('.cat-session').nth(2).locator('button.cat-go'),
+    page.locator('.cat-session').nth(3).locator('.cat-tab')
+  ]) {
     const jumped = page.waitForResponse((r) => r.url().endsWith('/api/rpc') && r.request().postDataJSON().name === 'attendance.jump')
     await target.click()
     assert.ok((await jumped).ok())
   }
   assert.deepEqual(jumps.slice(jumpCount), [
+    { kind: 'chat', botId: bot, chatId: 'studio', exact: true },
     { kind: 'chat', botId: bot, chatId: 'thread', exact: true },
     { kind: 'terminal', botId: bot, paneKey: 'term' }
   ])
@@ -1369,7 +1421,20 @@ try {
           ),
         match: async (targets) => targets.map((t) => associate([edit, prior, audio], t)),
         list: async () => directory,
-        graph: async (id) => {
+        graph: async (id, session) => {
+          if (session) {
+            const rounds = Array.from({ length: session.sid === 'new' ? 0 : session.sid === 'studio' ? 3 : 1 },
+              (_, i) => ({
+                start: start + i * 120000, end: start + i * 120000 + 45000, state: 'completed',
+                shared: false, events: [], items: i === 0 ? [9003] : [], received: 0
+              }))
+            return {
+              selected: id, line: id, origin: id, edges: [], messages: [], gaps: [], receiptDir: '',
+              nodes: [{ ...session, request: '', input: '', output: '', evidence: [], source: 'agent_session_records' }],
+              log: { sessions: [{ sid: session.sid, bot: session.bot, owner: session.owner, current: true,
+                creator: false, start, title: session.title, rounds }], calls: [] }
+            }
+          }
           if (id === chat.id)
             return {
               selected: id,

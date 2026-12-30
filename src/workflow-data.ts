@@ -21,7 +21,8 @@ import {
   type SessionHistory,
   type SessionRound,
   type Target,
-  type WorkflowCatalog
+  type WorkflowCatalog,
+  type WorkflowWindow
 } from './workflow-model.ts'
 
 type Context = { workspaceId?: string; hostId?: string; executionHostId?: string } | null
@@ -142,8 +143,8 @@ function itemTurn(turn: TurnRow, notes: ItemNote[], shared: boolean): ItemTurn {
   }
   return entry
 }
-// Join by the session, journal epoch and turn ID. Only project the selected
-// item's structured actions, never the text of a conversation or a note.
+// Join by session, journal epoch and turn ID. Project only structured actions
+// in the selected item or session, never the text of a conversation or note.
 export function indexTurns(
   rows: TurnRow[],
   items: Candidate[],
@@ -158,12 +159,14 @@ export function indexTurns(
     commands = new Map<string, Evidence[]>()
   const turns = new Map<string, TurnRow[]>()
   const known = new Map(items.map((i) => [i.id, i]))
+  const target = selected && known.get(selected)
+  const whole = target && target.sessionKind ? target.sid : ''
   const foreignTurns = new Set<string>()
   const outgoing = new Map<string, typeof requests>()
   for (const r of requests) if (r.root) append(outgoing, sessionId(r.root), r)
   for (const r of rows) {
     const key = JSON.stringify([r.sid, r.epoch, r.turn])
-    if (!r.turn) continue
+    if (!r.turn || (whole && r.sid !== whole)) continue
     if (!turns.has(key)) turns.set(key, [])
     turns.get(key)!.push(r)
   }
@@ -179,7 +182,7 @@ export function indexTurns(
       .flatMap((r): ItemNote[] => JSON.parse(r.value || '[]'))
     const ids = unique(notes.map((note) => note.uid))
     const inbox = turn ? JSON.parse(turn.value || '[]') : []
-    if (selected && (turn || ids.includes(selected))) {
+    if (selected && (turn || (whole ? ids.length : ids.includes(selected)))) {
       const row = turn || group.find((r) => r.kind === 'bot-item-note')!
       timeline.push({
         input: turn?.input || '',
@@ -190,15 +193,11 @@ export function indexTurns(
             .map((m: { messageId?: string }) => m?.messageId || '')
         ),
         items: ids,
-        round: itemTurn(
-          row,
-          notes.filter((n) => n.uid === selected),
-          ids.length > 1
-        ),
+        round: itemTurn(row, whole ? notes : notes.filter((n) => n.uid === selected), ids.length > 1),
         missing: !turn
       })
     }
-    if (!turn) continue
+    if (!turn || whole) continue
     if (selected && ids.length && !ids.includes(selected))
       foreignTurns.add(JSON.stringify([turn.sid, String(turn.epoch ?? ''), turn.turn]))
     // A turn can update several items. Its time and per-item actions are
@@ -289,6 +288,28 @@ type RequestRow = {
   recordedAt?: number
 }
 const hash20 = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 20)
+
+// Open chats have their own read-only graph. Keep them out of item counts and draft scopes.
+export function windowWorkflow(bot: { id: string; name: string }, tab: WorkflowWindow): Candidate | undefined {
+  const sid = sessionId(tab.sid)
+  if (!bot.id.startsWith('local/') || !sid || tab.terminal) return
+  return {
+    id: 'session:' + hash20(JSON.stringify([bot.id, sid])),
+    sessionKind: tab.homeChat ? 'home' : 'chat',
+    kind: 'chat',
+    role: 'chat',
+    bot: bot.id,
+    owner: bot.name,
+    sid,
+    title: tab.title || '',
+    uid: '',
+    number: 0,
+    start: 0,
+    end: 0,
+    status: 'unknown',
+    version: 0
+  }
+}
 
 // A handoff between chats of the same Bot changes items.chat_id. Only the
 // original, explicitly recorded creation session can supply older history.
@@ -1163,9 +1184,40 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
     return { selected, nodes, edges, messages, line: root.id, gaps, receiptDir }
   }
 
-  async function graph(selected: string): Promise<Graph> {
-    const data = await catalog()
+  async function graph(selected: string, session?: Candidate): Promise<Graph> {
+    const data = session ? await cachedCatalog() : await catalog()
     const { items, bots, gaps, history, workerRoots } = data
+    if (session) {
+      const owner = bots.find((b) => b.host === 'local' && b.workspace && 'local/' + b.id === session.bot)
+      if (!owner || !session.sessionKind || session.id !== selected || !session.sid || session.uid)
+        throw Error('Unavailable')
+      const root: NodeData = {
+        ...session,
+        owner: owner.name,
+        request: '',
+        input: '',
+        output: '',
+        source: 'agent_session_records',
+        evidence: []
+      }
+      const g: Graph = {
+        selected,
+        line: selected,
+        origin: selected,
+        nodes: [root],
+        edges: [],
+        messages: [],
+        gaps: [...gaps],
+        receiptDir: ''
+      }
+      await sessionLog(g, data, root)
+      const chat = g.log?.sessions[0]
+      if (!chat || chat.bot !== root.bot || chat.sid !== root.sid) throw Error('Unavailable')
+      root.start = chat.start
+      if (!root.title && root.sessionKind !== 'home') root.title = chat.title
+      chat.title = root.title
+      return g
+    }
     const byId = new Map<string, Candidate & { source?: string }>(items.map((i) => [i.id, i]))
     const current = byId.get(selected)
     if (!current) throw Error('Unavailable')

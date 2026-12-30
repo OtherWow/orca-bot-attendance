@@ -176,11 +176,13 @@ const workflowLabel = (n: Candidate) =>
   workflowKind(n) === 'chat' ? t(n.purpose ? edgeLabels[n.purpose] : 'wfChat') : '#' + n.number
 const tags = { worker: 'wfWorker', peer: 'wfPeer', chat: 'wfRoleChat', item: 'wfItem' } as const
 const task = (n: Candidate) =>
-  role(n) === 'item'
-    ? t('wfItem') + ' #' + n.number
-    : n.purpose
-      ? t('wfChat') + ' · ' + workflowLabel(n)
-      : t(tags[role(n)])
+  n.sessionKind
+    ? t('wfWholeSession')
+    : role(n) === 'item'
+      ? t('wfItem') + ' #' + n.number
+      : n.purpose
+        ? t('wfChat') + ' · ' + workflowLabel(n)
+        : t(tags[role(n)])
 const short = (value: string) => (value.length > 14 ? value.slice(0, 8) + '…' : value)
 function owner(n: Candidate) {
   if (role(n) === 'worker' && (n.owner === n.sid || n.owner === n.dispatch || !n.owner))
@@ -327,18 +329,22 @@ function catalogWindow(
   const label = windowTitle(tab)
   const jump = esc(ui.t('wfCatalogOpenWindow', { name: label }))
   const open = groupOpen(key, true)
-  const controls = rows.length
-    ? `data-action="branch:${esc(key)}" aria-expanded="${open}" title="${esc(label)}"`
-    : `data-action="window:${esc(key)}" title="${jump}" aria-label="${jump}"`
+  const analyze = !!tab.workflowId && !tab.terminal
+  const active = analyze && graph?.selected === tab.workflowId
+  const fold = esc(ui.t('wfCatalogToggleWindow', { name: label }))
+  const title = analyze ? esc(ui.t('wfCatalogAnalyzeWindow', { name: label })) : jump
+  const action = analyze ? 'pick:' + tab.workflowId : 'window:' + key
   return `<div class="cat-session">
     <div class="cat-window${tab.current ? ' current' : ''}">
-      <button class="cat-tab" type="button" ${controls}${tab.current ? ' aria-current="location"' : ''}>
+      ${rows.length ? `<button class="cat-fold" type="button" data-action="branch:${esc(key)}" aria-expanded="${open}" title="${fold}" aria-label="${fold}"></button>` : ''}
+      <button class="cat-tab${active ? ' active' : ''}" type="button" data-action="${esc(action)}"
+        title="${title}" aria-label="${title}"${active ? ' aria-current="true"' : ''}>
         <svg aria-hidden="true" viewBox="0 0 20 20"><path d="${windowIcons[kind]}"/></svg>
         <span class="cut">${esc(label)}</span>
         ${tab.current ? `<small>${t('topoCurrentTab')}</small>` : ''}
-        ${!rows.length ? '<span class="cat-go" aria-hidden="true">↗</span>' : ''}
+        ${!analyze ? '<span class="cat-go" aria-hidden="true">↗</span>' : ''}
       </button>
-      ${rows.length ? `<button class="cat-go" type="button" data-action="window:${esc(key)}" title="${jump}" aria-label="${jump}">↗</button>` : ''}
+      ${analyze ? `<button class="cat-go" type="button" data-action="window:${esc(key)}" title="${jump}" aria-label="${jump}">↗</button>` : ''}
     </div>
     ${rows.length && open ? catalogRecords(rows, key, selected, revealHistory) : ''}
   </div>`
@@ -483,13 +489,17 @@ function emptyPicker() {
   for (const bot of catalog?.bots ?? [])
     for (const item of bot.items) if (!latest || item.start > latest.start) latest = item
   const heading = '<h2>' + t('wfUnlinked') + '</h2>'
-  if (!latest) return heading + p(t('wfEmpty'))
+  const show = catalogOpen ? '' : btn('catalog', t('wfCatalogShow'))
+  if (!latest) {
+    const chats = catalog?.bots.some((b) => b.windows?.some((w) => w.workflowId))
+    return heading + p(t(chats ? 'wfCatalogPickHint' : 'wfEmpty')) + (chats ? show : '')
+  }
   const label = ui.t('wfCatalogOpenLatest', { task: workflowLabel(latest) + ' ' + latest.title })
   return (
     heading +
     p(t('wfCatalogPickHint')) +
     btn('pick:' + latest.id, label, 'class="accent"') +
-    (catalogOpen ? '' : btn('catalog', t('wfCatalogShow')))
+    show
   )
 }
 
@@ -615,6 +625,11 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
     const packed = await orca.plugin.request('attendance.workflowGraph', { id })
     const g = await unpackWorkflow<Graph>(packed)
     if (ticket !== generation) return
+    const root = g.nodes.find((n) => n.id === g.selected)
+    if (root?.sessionKind && g.log?.sessions[0]) {
+      root.title ||= t(root.sessionKind === 'home' ? 'topoDirectChat' : 'topoChatTag')
+      g.log.sessions[0].title = root.title
+    }
     g.origin ??= workflowOrigin(g, [g.line])
     if (!g.log) showItemContext(g)
     returnItem = parent
@@ -666,7 +681,7 @@ async function load(id: string, parent?: ReturnItem, ref?: string) {
     returnItem = parent
     $('picker').hidden = false
     $('picker').innerHTML =
-      t('wfError') +
+      t(id.startsWith('session:') ? 'wfSessionUnavailable' : 'wfError') +
       (parent ? btn('returnItem', ui.t('wfBackToItem', { number: parent.number })) : '') +
       btn('choose', t('wfChoose'))
   }
@@ -1547,7 +1562,7 @@ const logCount = () => {
   return count ? '<b>' + count + '</b>' : ''
 }
 const logSessionLabel = (s: SessionHistory) =>
-  t(s.creator ? 'wfCreator' : s.current ? 'wfChatNow' : 'wfChatElse')
+  t(node(graph!.selected).sessionKind ? 'wfWholeSession' : s.creator ? 'wfCreator' : s.current ? 'wfChatNow' : 'wfChatElse')
 const callFrom = (c: TraceEntry) =>
   c.parentWorker ? t('wfWorker') + ' ' + c.parentWorker : c.from || t('wfUnknown')
 const callTo = (c: TraceEntry) => (c.worker ? t('wfWorker') + ' ' + c.worker : c.to || t('wfUnknown'))
@@ -2202,11 +2217,12 @@ function sessionDetails(key: string, close: string) {
     ) +
     '<div class="row">' +
     btn('logJump:' + (upstream ? 'upstream' : i), t('wfJump') + ' ↗') +
-    btn('logEvent:made', node(graph!.selected).uid ? t('wfViewItem') : t('wfDetail')) +
+    (node(graph!.selected).sessionKind ? '' : btn('logEvent:made', node(graph!.selected).uid ? t('wfViewItem') : t('wfDetail'))) +
     '</div>' +
     '<div class="row flow-stats">' +
     (count ? pill(ui.t('wfAlongsideCount', { count }), 'indigo') : '') +
     pill(ui.t('wfRecordCalls', { count: connections.length }), 'blue') +
+    (node(graph!.selected).sessionKind && !rounds.length && !connections.length ? p(t('wfSessionEmpty')) : '') +
     '</div>' +
     (last >= 0
       ? '<div class="row">' +
@@ -2257,7 +2273,7 @@ function inspectLog(close: string) {
       ) +
       '<div class="row">' +
       btn('logJump:' + i, t('wfJump') + ' ↗') +
-      btn('logEvent:made', item.uid ? t('wfViewItem') : t('wfDetail')) +
+      btn('logEvent:made', item.uid ? t('wfViewItem') : item.sessionKind ? t('wfWholeSession') : t('wfDetail')) +
       '</div>' +
       (r.received ? p(ui.t('wfRoundInbox', { count: r.received })) : '') +
       (r.items.length ? p(r.items.map((id) => '#' + id).join(' · ')) : '') +
@@ -2312,7 +2328,7 @@ function inspectLog(close: string) {
         ]
       ])}
       <div class="row log-endpoints">${endpoint('source')}${endpoint('target')}
-        ${btn('logEvent:made', item.uid ? t('wfViewItem') + ' #' + item.number : t('wfDetail'))}</div>
+        ${btn('logEvent:made', item.uid ? t('wfViewItem') + ' #' + item.number : item.sessionKind ? t('wfWholeSession') : t('wfDetail'))}</div>
       ${c.scope === 'shared' ? p(t('wfSharedNote')) : c.scope === 'chat' && item.uid ? p(t('wfSessionCallHint')) : ''}
       ${c.batched ? p(t('wfBatchTiming')) : ''}
       ${c.parentCall != null ? section('wfFromCall', logCallLink(c.parentCall)) : ''}
@@ -2825,6 +2841,7 @@ function inspect() {
   const selected = edge()
   const close = btn('inspector', '×', `aria-label="${t('wfHideInspector')}"`)
   if (logOpen() && logFocus && tab === 'detail') return inspectLog(close)
+  if (logOpen() && n.sessionKind && tab === 'detail') return sessionDetails('chat:0', close)
   if (selectedTurn >= 0 && historyMode) return inspectTurn(graph.turns!, close)
   if (n.context) return inspectContext(n, close)
   if (selected && tab === 'detail') {

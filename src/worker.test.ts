@@ -3567,7 +3567,9 @@ test('avatar bridge requires a current local bot and revision and ignores panel-
       assert.equal(await portrait(query), null)
       const { output } = await (await rpc('attendance.workflowCatalog')).json()
       assert.equal(output.bots[0].avatar, query.avatar)
-      assert.deepEqual(output.bots[0].windows, [{ sid: solo, homeChat: true, current: true }])
+      const workflowId = output.bots[0].windows[0].workflowId
+      assert.match(workflowId, /^session:[a-f0-9]{20}$/)
+      assert.deepEqual(output.bots[0].windows, [{ sid: solo, homeChat: true, current: true, workflowId }])
       assert.ok(!JSON.stringify(output).includes('example'))
       assert.equal((await portrait(query)).data, png.toString('base64'))
       assert.equal(await portrait({ ...query, botId: 'peer/b' }), null)
@@ -8800,7 +8802,7 @@ import {
   type Candidate,
   type Evidence
 } from './workflow-model.ts'
-import { focusedChat, indexTurns, workflowData } from './workflow-data.ts'
+import { focusedChat, indexTurns, windowWorkflow, workflowData } from './workflow-data.ts'
 import { commandEvidence, letter, parseReceipt, receipts, redact, reported } from './workflow-evidence.ts'
 
 const wfRound = (number: number, start: number, end: number): Candidate => ({
@@ -9556,6 +9558,13 @@ test('workflow turns keep per-item activity in shared turns without sharing mess
     }
   ])
   assert.deepEqual(indexTurns(rows, [a, b]).history, [])
+  const chat = windowWorkflow({ id: a.bot, name: a.owner }, { sid: 'chat', homeChat: true })!
+  const session = indexTurns(rows, [chat], chat.id)
+  assert.equal(session.timeline.length, 4)
+  assert.deepEqual(session.timeline[0].round.events, ['made', 'edited', 'commented', 'status'])
+  assert.equal(session.timeline.filter((t) => t.missing).length, 1)
+  assert.equal(session.history.length + session.bindings.length + session.commands.size, 0)
+  assert.ok(!JSON.stringify(session.timeline).includes('OTHER_NOTE'))
 })
 test('workflow batches reuse the catalog and journal until a WAL commit or expiry', async () => {
   await withProfile(async (profile, file) => {
@@ -10975,6 +10984,58 @@ test('workflow catalog authorizes graph selection across both surfaces without g
   }
 })
 
+test('only a listed, still-open local chat can load a full session and it never grants draft access', async () => {
+  const bot = { id: 'a', name: 'Studio', host: 'local' }
+  const tab = { bot: 'local/a', sid: 'first', homeChat: true }
+  const profile = { tabs: [tab], avatars: new Map<string, string>() }
+  const session = windowWorkflow({ id: tab.bot, name: bot.name }, tab)!
+  const loaded: string[] = []
+  let dispose!: () => void
+  const worker = await mountWorker({
+    default(orca) {
+      dispose = workflowHandlers(
+        orca,
+        {
+          focus: async () => '',
+          match: async (targets) => targets.map((target) => associate([], target)),
+          list: async () => buildWorkflowCatalog([bot], []),
+          graph: async (id, selected) => {
+            assert.deepEqual(selected, session)
+            loaded.push(id)
+            return { selected: id, nodes: [selected], messages: [] } as unknown as Graph
+          },
+          message: async () => letter()
+        },
+        undefined, undefined, (rpc) => workflowServer(rpc, { port: 0 }),
+        { snapshot: async () => profile, readAvatar: async () => null }
+      )
+    }
+  })
+  try {
+    const { url } = await worker.request('attendance.workflowBrowser', { sid: 'unlinked' })
+    const { rpc } = await enterWorkflow(url)
+    const select = (id = session.id) => rpc('attendance.workflowGraph', { id })
+    assert.equal((await select()).status, 500)
+    const { output } = await (await rpc('attendance.workflowCatalog')).json()
+    assert.equal(output.bots[0].windows[0].workflowId, session.id)
+    assert.equal(output.bots[0].items.length, 0)
+    assert.equal((await select('session:first')).status, 500)
+    assert.equal((await select()).status, 200)
+    assert.equal((await rpc('attendance.workflowDraft', { scope: 'task', id: session.id })).status, 500)
+    await worker.request('attendance.workflowBrowser', { id: session.id, sid: tab.sid })
+    assert.equal((await worker.request('attendance.workflowTarget')).choices[0].id, session.id)
+    profile.tabs = [{ ...tab, bot: 'local/b' }]
+    assert.equal((await select()).status, 500)
+    profile.tabs = []
+    await worker.request('attendance.workflowCatalog')
+    assert.equal((await select()).status, 500)
+    assert.deepEqual(loaded, [session.id])
+  } finally {
+    dispose()
+    await worker.deactivate()
+  }
+})
+
 test('browser RPC shares graph scope, draft versions and the live worktree jump executor', async () => {
   const host = mockHost({
     results: {
@@ -11605,6 +11666,7 @@ test('session history follows the original chat, preserves every turn and repeat
           ('first','{"location":{"workspaceId":"folder:a"},"conversationName":"Planning"}'),
           ('now','{"location":{"workspaceId":"folder:a"},"conversationName":"Delivery"}'),
           ('separate','{"location":{"workspaceId":"folder:a"}}'),
+          ('blank','{"location":{"workspaceId":"folder:a"}}'),
           ('review','{"location":{"workspaceId":"folder:b"}}'),
           ('runner','{"location":{"workspaceId":"folder:worker"}}'),
           ('unowned','{"location":{"workspaceId":"folder:b"}}'),
@@ -11665,6 +11727,35 @@ test('session history follows the original chat, preserves every turn and repeat
       turn('runner', 'resume', 22, 27)
       turn('runner', 'after-dispatch', 40, 41)
       const data = workflowData(root)
+      const directory = await data.list()
+      const studio = directory.bots.find((b) => b.id === 'local/a')!
+      const home = windowWorkflow(studio, { sid: 'orca_session_id:first', homeChat: true })!
+      assert.equal(home.id, windowWorkflow(studio, { sid: 'first', homeChat: true })!.id)
+      assert.notEqual(home.id, windowWorkflow({ ...studio, id: 'local/b' }, { sid: 'first', homeChat: true })!.id)
+      assert.equal(windowWorkflow(studio, { sid: 'first', terminal: true, homeChat: false }), undefined)
+      assert.equal(windowWorkflow({ ...studio, id: 'peer/a' }, { sid: 'first', homeChat: true }), undefined)
+      assert.ok(!studio.items.some((c) => c.id === home.id))
+      const whole = await data.graph(home.id, home)
+      assert.deepEqual(whole.nodes.map((n) => [n.sessionKind, n.sid, n.uid]), [['home', 'first', '']])
+      assert.deepEqual(whole.log?.sessions.map((s) => [s.sid, s.rounds.length]), [['first', 3]])
+      assert.deepEqual(whole.log?.calls.map((c) => c.at - t0), [1000, 2000, 3000, 10000, 22000])
+      assert.equal(whole.log?.calls[2].parentCall, 0)
+      assert.equal(whole.log?.calls[3].kind, 'dispatch')
+      assert.ok(!/msg_|first prompt|second prompt|second reply|do not read|Task description|Verified/.test(JSON.stringify(whole)))
+      assert.equal((await sessionReaders(whole)!.get(whole.log!.calls[1].reply!)!()).body, 'second reply')
+      const callsOnly = windowWorkflow(studio, { sid: 'separate', homeChat: false })!
+      const partial = await data.graph(callsOnly.id, callsOnly)
+      assert.deepEqual(partial.log?.calls.map((c) => c.at - t0), [8000])
+      assert.equal(partial.log?.sessions[0].rounds.length, 0)
+      const standalone = windowWorkflow(studio, { sid: 'blank', homeChat: false, title: 'Empty chat' })!
+      const empty = await data.graph(standalone.id, standalone)
+      assert.deepEqual(empty.log?.sessions.map((s) => [s.title, s.rounds.length]), [['Empty chat', 0]])
+      assert.equal(empty.log?.calls.length, 0)
+      for (const sid of ['unowned', 'remote', 'absent']) {
+        const bad = windowWorkflow(studio, { sid, homeChat: false })!
+        await assert.rejects(data.graph(bad.id, bad), /Unavailable/)
+      }
+      await assert.rejects(data.graph(home.id, standalone), /Unavailable/)
       const graph = await data.graph('chosen'),
         log = graph.log!
       assert.deepEqual(

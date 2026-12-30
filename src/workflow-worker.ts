@@ -5,9 +5,10 @@ import { deflateRawSync } from 'node:zlib'
 import { boardFile, boardParentDir, openInOrca } from './entry.ts'
 import { WORKFLOW_LABEL_BATCH, type OpenChat } from './model.ts'
 import { workflowServer } from './workflow-server.ts'
-import { workflowData } from './workflow-data.ts'
+import { windowWorkflow, workflowData } from './workflow-data.ts'
 import { letter, redact } from './workflow-evidence.ts'
 import {
+  sessionId,
   snapshot,
   validChecks,
   type Check,
@@ -78,6 +79,7 @@ export function workflowHandlers(
   let prompts: ReturnType<typeof traceReaders>
   let sessionPrompts: ReturnType<typeof sessionReaders>
   let catalogIds = new Set<string>()
+  let catalogSessions = new Map<string, Candidate>()
   let links = new Set<string>()
   let lastGraph = ''
   let returnGraph = ''
@@ -104,12 +106,20 @@ export function workflowHandlers(
         ...(current ? { current } : {}) })
       tabs.set(bot, list)
     }
+    const sessions = new Map<string, Candidate>()
     const bots = (catalog?.bots ?? []).map((bot) => {
       const avatar = live?.avatars.get(bot.id)
+      for (const tab of tabs.get(bot.id) ?? []) {
+        const session = windowWorkflow(bot, tab)
+        if (!session) continue
+        tab.workflowId = session.id
+        sessions.set(session.id, session)
+      }
       return { ...bot, ...(avatar ? { avatar } : {}), ...(live ? { windows: tabs.get(bot.id) ?? [] } : {}),
         items: bot.items.map(publicCandidate) }
     })
     if (ticket === catalogSeq) {
+      catalogSessions = sessions
       catalogIds = new Set(bots.flatMap((bot) => bot.items.map((item) => item.id)))
       catalogAvatars.clear()
       for (const bot of bots) if (bot.avatar) catalogAvatars.set(bot.id, bot.avatar)
@@ -136,15 +146,20 @@ export function workflowHandlers(
     // A task selected in the editor can have no chat of its own.
     const explicit = input.sid || input.uid || input.id
     const sid = explicit ? input.sid : await focusedChat()
-    const result = Array.isArray(sid)
-      ? {
-          picker: true,
-          basis: 'session' as const,
-          choices: (await data.match(sid.map((s) => ({ sid: s })))).flatMap((m) => m.choices)
-        }
-      : sid || explicit
-        ? (await data.match([{ ...input, sid }]))[0]
-        : { basis: 'session' as const, choices: [] }
+    const session = input.id && catalogSessions.get(input.id)
+    if (input.id?.startsWith('session:') && (!session || input.uid ||
+      [input.sid, input.chatId].some((s) => s && sessionId(s) !== session.sid))) throw Error('scope')
+    const result = session
+      ? { basis: 'session' as const, choices: [session] }
+      : Array.isArray(sid)
+        ? {
+            picker: true,
+            basis: 'session' as const,
+            choices: (await data.match(sid.map((s) => ({ sid: s })))).flatMap((m) => m.choices)
+          }
+        : sid || explicit
+          ? (await data.match([{ ...input, sid }]))[0]
+          : { basis: 'session' as const, choices: [] }
     if (ticket !== seq) return
     target = { ...publicMatch(result), epoch, seq: ticket }
     graphSeq++
@@ -207,13 +222,23 @@ export function workflowHandlers(
     return history
   }
   const loadGraph = async ({ id }: { id: string }, browser = false) => {
-    if (!target.choices.some((c) => c.id === id) && !scopes.has(id) && !catalogIds.has(id) && !links.has(id))
-      throw Error('scope')
+    let session = catalogSessions.get(id)
+    const known = target.choices.some((c) => c.id === id) || scopes.has(id) || catalogIds.has(id) || links.has(id)
+    if (id.startsWith('session:') ? !session : !known) throw Error('scope')
     const ticket = ++graphSeq
     allowed.clear()
     prompts = undefined
     sessionPrompts = undefined
-    const graph = await data.graph(id)
+    // Only the catalog may issue a session target. Check that the same local tab is still open.
+    if (session) {
+      const { bot, sid, owner } = session
+      const live = await sidebar?.snapshot()
+      const tab = live?.tabs.find((t) => !t.terminal && t.bot === bot && sessionId(t.sid) === sid)
+      if (!tab || !catalogSessions.has(id)) throw Error('scope')
+      session = windowWorkflow({ id: bot, name: owner }, tab)
+      if (session?.id !== id) throw Error('scope')
+    }
+    const graph = await data.graph(id, session)
     if (ticket === graphSeq) {
       prompts = traceReaders(graph)
       sessionPrompts = sessionReaders(graph)
@@ -302,6 +327,7 @@ export function workflowHandlers(
     links.clear()
     catalogAvatars.clear()
     chunks.clear()
+    catalogSessions.clear()
     server.dispose()
     handlers.forEach((h) => h.dispose())
   }

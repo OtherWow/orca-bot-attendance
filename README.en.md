@@ -135,7 +135,7 @@ Edit or add a [local dictionary](src/locales.ts) against the English keys. Prese
 
 Open a workflow from a local segment card (Alt+↓) or **Workflow** next to **Topology**. Orca’s official `orca.shell.openExternal` API opens the canvas in your default browser. If the browser is unavailable, Orca opens its built-in editor. Cancelling the prompt stops the request. The Command Palette still opens the editor, where you can select **Open in browser ↗**.
 
-**Bots & workflows** shows each local bot’s avatar and name, open tab count and items that need your attention. Expand a bot to see its home chat, other conversations and standalone terminals. Click ↗ beside a tab to return to it in Orca.
+**Bots & workflows** shows each local bot’s avatar and name, open tab count and items that need your attention. Expand a bot to see its home chat, other conversations and standalone terminals. Select the home chat or another chat by name to see all its retained rounds and calls, even without an item. The left chevron toggles the records below it. Click ↗ to return to the tab in Orca. Standalone terminals open directly in Orca.
 
 Each chat groups its **Items** and **Collab** entries by session ID, so chats with the same title stay separate. Records without a matching open tab appear under **Outside open tabs**. **History** starts collapsed. Search by title or number to find older records. Unanswered requests without an explicit waiting flag move from **Open** to **History** after 24 hours.
 
