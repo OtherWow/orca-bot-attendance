@@ -18,6 +18,7 @@ node --no-warnings tests/pixels.mjs
 node --no-warnings tests/filters.mjs
 node --no-warnings tests/tooltip.mjs
 node --no-warnings tests/i18n.mjs
+node --no-warnings tests/workflow.mjs
 node tests/readme.mjs
 ```
 
@@ -37,6 +38,7 @@ node --no-warnings tests/pixels.mjs
 node --no-warnings tests/filters.mjs
 node --no-warnings tests/tooltip.mjs
 node --no-warnings tests/i18n.mjs
+node --no-warnings tests/workflow.mjs
 node tests/readme.mjs
 ```
 

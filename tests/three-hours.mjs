@@ -1,3 +1,4 @@
+import { refreshPanel } from './chrome.mjs'
 import assert from 'node:assert/strict'
 
 // Exercise the real panel. Use the time rail's inner edges, excluding the
@@ -99,7 +100,7 @@ export async function checkRolling(page, hours) {
     el.scrollLeft = 86
   })
   const panned = await metrics()
-  await page.click('#refresh')
+  await refreshPanel(page)
   await page.waitForTimeout(1150)
   assert.equal((await metrics()).scroll, 86)
   await page.setViewportSize({ width: 673, height: 890 })

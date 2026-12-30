@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
 import { empty } from '../src/model.ts'
 
@@ -76,6 +76,9 @@ try {
   page.setDefaultTimeout(3500)
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
+  page.on('console', (message) => {
+    if (message.type() === 'error') errors.push(message.text())
+  })
   await context.route('**/*', async (route) => {
     const f = new URL(route.request().url()).pathname.slice(1)
     if (!['panel.html', 'panel.css', 'panel.ts', 'model.ts', 'timeline.ts', 'topology.ts', 'i18n.ts', 'locales.ts'].includes(f))
@@ -97,7 +100,7 @@ try {
         releases: [],
         releaseCalls: [],
         releaseState(next) {
-          return { current: '1.6.4', version: '1.6.5', notes: '', ...next }
+          return { current: '1.7.0', version: '1.7.1', notes: '', ...next }
         },
         partial: mode === 'pending',
         hold(action) {
@@ -170,7 +173,7 @@ try {
     { full: pack(book), pending: pack(pending) }
   )
 
-  const rows = page.locator('button.member')
+  const rows = page.locator('.member[data-bot]')
   const ready = () => page.locator('#host option[value="peer"]').waitFor({ state: 'attached' })
   const saved = () => page.evaluate(() => JSON.parse(localStorage.getItem('panel.filters')))
   const change = (value) => page.evaluate((v) => window.mock.change(v), value)
@@ -185,7 +188,7 @@ try {
     assert.equal(await page.isVisible('#clearFilters'), selected)
   }
   async function checkTeam() {
-    await page.getByText('配对组 · 今日工作时段', { exact: true }).waitFor()
+    await page.locator('#board[aria-label="配对组 · 今日工作时段"]').waitFor()
     await check(team)
     assert.deepEqual(await rows.evaluateAll((els) => els.map((e) => e.dataset.bot)), [peer[1].id, peer[0].id])
     assert.deepEqual(await saved(), team)
@@ -296,7 +299,7 @@ try {
     console.log('PASS range persistence, sync, zoom preservation, validation, races and write recovery')
   }
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('footer #version'), 'v1.6.4')
+  assert.equal(await page.innerText('footer #version'), 'v1.7.0')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   assert.ok(await page.isHidden('#upgrade'))
   assert.deepEqual(await page.evaluate(() => window.mock.releaseCalls), [])
@@ -307,8 +310,25 @@ try {
     await page.evaluate((value) => {
       window.mock.payload = value
     }, payload)
-    await page.click('#refresh')
-    await page.locator('#refresh:enabled').waitFor()
+    await refreshPanel(page)
+  }
+  async function checkSync(expectedLate) {
+    assert.equal(await page.locator('#notice').count(), 0)
+    const wasOpen = await page.isVisible('#filters')
+    if (!wasOpen) await page.click('#filter')
+    const late = await page.locator('#localSync:visible, #peerSync:visible').evaluateAll((stamps) =>
+      Object.fromEntries(stamps.map((el) => [el.id, el.classList.contains('late')]))
+    )
+    assert.deepEqual(late, expectedLate)
+    if (!wasOpen) await page.click('#filter')
+    const { space, gap } = await page.evaluate(() => {
+      const rect = (s) => document.querySelector(s).getBoundingClientRect()
+      return {
+        space: rect('#board').top - rect('#overviewBoard').bottom,
+        gap: parseFloat(getComputedStyle(document.querySelector('main')).rowGap)
+      }
+    })
+    assert.equal(space, gap)
   }
   async function checkFolders() {
     const member = bot('local', 'Amber')
@@ -368,12 +388,12 @@ try {
     await select('first')
     await check({ ...defaults, folder: 'first' })
     assert.deepEqual(await ids(), [local.id, member.id])
-    assert.equal(await page.innerText('#heading'), first.name + ' · 今日工作时段')
+    assert.equal(await page.getAttribute('#board', 'aria-label'), first.name + ' · 今日工作时段')
     assert.ok(await page.isVisible('#needsPill'))
     assert.ok(await page.isVisible('#unreadPill'))
     await page.selectOption('#group', review.id)
     assert.deepEqual(await ids(), [member.id])
-    assert.equal(await page.innerText('#heading'), 'Review · 今日工作时段')
+    assert.equal(await page.getAttribute('#board', 'aria-label'), 'Review · 今日工作时段')
     await page.selectOption('#group', '')
     await page.selectOption('#host', 'local')
     assert.equal(await page.textContent('#folder option[value="second"]'), 'Atlas · 1 个 Bot')
@@ -386,7 +406,7 @@ try {
     await page.selectOption('#host', '')
     await select('__ungrouped__')
     assert.deepEqual(await ids(), [outside.id])
-    assert.equal(await page.innerText('#heading'), '未分组 · 今日工作时段')
+    assert.equal(await page.getAttribute('#board', 'aria-label'), '未分组 · 今日工作时段')
     await select('blank')
     assert.deepEqual(await ids(), [])
     assert.ok(await page.isVisible('#empty'))
@@ -398,9 +418,8 @@ try {
     await page.fill('#search', 'delta')
     assert.deepEqual(await ids(), [local.id, member.id])
     await rows.last().click()
-    assert.deepEqual(await page.locator('#detail .folder-tag').allTextContents(), [second.name, first.name])
-    assert.equal(await page.locator('#detail .folder-dot').count(), 2)
-    await page.click('#close')
+    assert.equal(await page.locator('dialog[open]').count(), 0)
+    assert.deepEqual(await ids(), [local.id, member.id])
     await page.click('#clearFilters')
     await select('first')
     await page.click('#groupByFolder')
@@ -481,7 +500,7 @@ try {
           const x = (el) => el.getBoundingClientRect().left
           const tracks = [...document.querySelectorAll('.folder-track')]
           const ticks = (track) => [...track.querySelectorAll('.grid')].map(x).join(',')
-          const bot = document.querySelector('button.member').parentElement
+          const bot = document.querySelector('.member[data-bot]').parentElement
           return tracks.every(
             (track) =>
               x(track.querySelector('.needle')) === x(bot.querySelector('.needle')) &&
@@ -523,13 +542,34 @@ try {
     )
   }
   await checkFolders()
-  const interrupted = '同步中断，显示上次记录'
+  const healthy = pack({ ...book, warnings: [], localWarnings: [], remoteWarnings: [] })
+  await refreshSnapshot(healthy)
+  await checkSync({ localSync: false, peerSync: false })
+  const lastGoodRows = await rows.evaluateAll((els) => els.map((el) => el.dataset.bot))
   const oversized = pack({ ...pending, padding: '大'.repeat(700_000) })
   assert.ok(oversized.length < 10_000)
   await refreshSnapshot(oversized)
-  assert.ok((await page.innerText('#notice')).includes(interrupted))
+  await checkSync({ localSync: true, peerSync: true })
   assert.equal(await rows.count(), book.bots.length, 'oversized snapshot must preserve the last good view')
+  assert.deepEqual(await rows.evaluateAll((els) => els.map((el) => el.dataset.bot)), lastGoodRows)
   assert.deepEqual(errors, [])
+
+  // An offline panel can read a pre-upgrade snapshot directly, bypassing the worker.
+  const cached = pack({
+    ...book,
+    localAt: now - 1000,
+    history: Array.from({ length: 1800 }, (_, i) => {
+      const end = now - i * 60000
+      return { bot: local.id, sid: 'h' + i, group: '', start: end - 30000, end, until: end, result: 'done' }
+    }),
+    warnings: ['本机轮次记录已截断', '仅保留最近 1,800 条记录']
+  })
+  await page.evaluate((v) => localStorage.setItem('attendance.v1', JSON.stringify(v)), cached)
+  await refreshSnapshot(oversized)
+  await checkSync({ localSync: true, peerSync: true })
+  assert.equal(await page.textContent('#updated'), '13:59:59', 'offline fallback must load the cached snapshot')
+  assert.equal(await rows.count(), book.bots.length)
+  await page.evaluate(() => localStorage.removeItem('attendance.v1'))
 
   const end = now - 600_000
   const unusual = {
@@ -541,13 +581,12 @@ try {
   unusual.padding = 'x'.repeat(2_000_000 - Buffer.byteLength(JSON.stringify(unusual)))
   await refreshSnapshot(pack(unusual))
   assert.equal(await rows.count(), 1, 'a snapshot exactly at the byte limit must load')
-  assert.ok(!(await page.innerText('#notice')).includes(interrupted))
-  for (const selector of ['button.member', '#incomplete']) {
-    await page.click(selector)
-    assert.equal(await page.locator('#detail .event-top').getByText('已结束', { exact: true }).count(), 1)
-    assert.doesNotMatch(await page.innerText('#detail'), /function Object|native code/)
-    await page.click('#close')
-  }
+  await checkSync({ localSync: false })
+  assert.equal(await page.innerText('#count'), '1 个 Bot')
+  await page.click('#incomplete')
+  assert.equal(await page.locator('#detail .event-top').getByText('已结束', { exact: true }).count(), 1)
+  assert.doesNotMatch(await page.innerText('#detail'), /function Object|native code/)
+  await page.click('#close')
   for (const invalid of [
     pack(book) + ' '.repeat(3_000_001),
     pack({ ...book, folders: {} }),
@@ -556,19 +595,24 @@ try {
     pack({ ...book, warnings: false })
   ]) {
     await refreshSnapshot(invalid)
-    assert.ok((await page.innerText('#notice')).includes(interrupted))
+    await checkSync({ localSync: true })
     assert.equal(await rows.count(), 1)
+    assert.equal(await rows.first().getAttribute('data-bot'), local.id)
   }
+  await refreshSnapshot(healthy)
+  await checkSync({ localSync: false, peerSync: false })
   await refreshSnapshot(pack(book))
+  await checkSync({ localSync: true, peerSync: true })
   assert.deepEqual(errors, [])
   assert.equal(await rows.count(), book.bots.length)
+  assert.equal(await page.innerText('#count'), book.bots.length + ' 个 Bot')
+  assert.ok(await page.isHidden('#empty'))
   console.log('PASS snapshot size and shape limits, recovery and safe record labels')
-  assert.equal(await page.innerText('#notice'), book.warnings.join(' · '))
   assert.equal(await page.textContent('#host option[value="peer"]'), '配对 · Orchid')
   await page.click('#filter')
   await page.fill('#search', 'orchid')
   assert.equal(await rows.count(), peer.length)
-  assert.equal(await page.locator('button.member[data-bot^="local/"]').count(), 0)
+  assert.equal(await page.locator('.member[data-bot^="local/"]').count(), 0)
   await page.click('#clearFilters')
   await check(defaults)
   assert.equal(await page.isVisible('#filters'), true)
@@ -674,7 +718,7 @@ try {
     await page.click('#updates')
     await dialog.waitFor()
     assert.ok(await page.isHidden('#probe'))
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.4')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.7.0')
     assert.equal(await page.innerText('#updateMessage'), '正在检查更新…')
     assert.ok(await page.isDisabled('#getRelease'))
     assert.ok(await page.isHidden('#applyRelease'))
@@ -691,12 +735,12 @@ try {
       step: gitStep
     })
     await checkProgress(68, gitStep, '已用 1 秒')
-    await push({ stage: 'available', message: '发现新版本 v1.6.5', notes: '通过 Orca 更新' })
+    await push({ stage: 'available', message: '发现新版本 v1.7.1', notes: '通过 Orca 更新' })
     await checkHidden()
     await resumeRelease()
-    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.6.5', 'ignore a stale check reply')
+    assert.equal(await page.innerText('#updateMessage'), '发现新版本 v1.7.1', 'ignore a stale check reply')
     await page.locator('#applyRelease').waitFor()
-    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.6.5')
+    assert.equal(await page.innerText('#applyRelease'), '更新至 v1.7.1')
     assert.equal(await page.innerText('#releaseNotes'), '通过 Orca 更新')
     assert.ok(await page.isEnabled('#getRelease'))
     await checkLayout(false)
@@ -733,13 +777,13 @@ try {
     }
     assert.ok(await page.isDisabled('#getRelease'))
     await page.clock.runFor(1000)
-    await push({ stage: 'updated', current: '1.6.5', message: '已更新至 v1.6.5，等待面板重新加载' })
+    await push({ stage: 'updated', current: '1.7.1', message: '已更新至 v1.7.1，等待面板重新加载' })
     await checkProgress(100, '更新已完成，等待 Orca 重载面板', '已用 1 分 01 秒', true)
     await page.locator('#getRelease:enabled').waitFor()
     assert.deepEqual(await calls(), ['check', 'install'])
-    assert.equal(await page.innerText('#version'), 'v1.6.5')
-    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.6.5')
-    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.6.5，等待面板重新加载')
+    assert.equal(await page.innerText('#version'), 'v1.7.1')
+    assert.equal(await page.innerText('#currentVersion'), '当前版本 v1.7.1')
+    assert.equal(await page.innerText('#updateMessage'), '已更新至 v1.7.1，等待面板重新加载')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 1 分 01 秒', 'completion freezes elapsed time')
     assert.deepEqual(await calls(), ['check', 'install'], 'settled events must stop polling')
@@ -749,7 +793,7 @@ try {
       ['latest', '当前已是最新版本', ''],
       ['failed', '检查更新失败，请检查网络后重试', '']
     ]) {
-      await queue({ stage, message, notes, current: '1.6.5' })
+      await queue({ stage, message, notes, current: '1.7.1' })
       await page.click('#getRelease')
       await checkHidden()
       assert.equal(await page.innerText('#updateMessage'), message)
@@ -782,7 +826,7 @@ try {
         })
       )
     )
-    assert.equal(await page.innerText('#version'), 'v1.6.4', 'ignore pushes while closed')
+    assert.equal(await page.innerText('#version'), 'v1.7.0', 'ignore pushes while closed')
     await page.clock.runFor(3000)
     assert.equal(await elapsed(), '已用 0 秒', 'closed dialog must stop the elapsed timer')
     assert.deepEqual(await calls(), before, 'closed dialog must stop polling')
@@ -823,8 +867,8 @@ try {
         const overflow = await page.evaluate(() =>
           [
             'html',
-            'header',
-            '.actions',
+            '.tools-right',
+            '.fresh',
             '.filter-group',
             '#filters',
             '#reset',
@@ -887,8 +931,9 @@ try {
   await page.click('#filter')
   await page.fill('#search', team.search)
   await page.selectOption('#host', team.host)
-  assert.equal(await page.innerText('#heading'), '配对 · Orchid · 今日工作时段')
-  assert.equal(await page.innerText('#notice'), '配对主机未覆盖 · 共同提示 · 同步异常，等待重试')
+  assert.equal(await page.getAttribute('#board', 'aria-label'), '配对 · Orchid · 今日工作时段')
+  await checkSync({ peerSync: true })
+  assert.equal(await page.innerText('#count'), '4 / 5 个 Bot')
   await page.selectOption('#group', team.group)
   await page.selectOption('#state', team.state)
   assert.deepEqual(await saved(), { ...team, sort: 'state' })
@@ -937,8 +982,7 @@ try {
       })
     }
   })
-  await page.click('#refresh')
-  await page.locator('#refresh:enabled').waitFor()
+  await refreshPanel(page)
   assert.deepEqual(await page.evaluate(() => window.mock.assignments), [])
 
   // Legacy saved state:'waiting' normalizes cleanly back to 'all'.
@@ -961,7 +1005,10 @@ try {
 
   await page.click('#filter')
   await page.selectOption('#host', 'local')
-  assert.equal(await page.innerText('#notice'), '本机群成员名册未同步 · 共同提示 · 同步异常，等待重试')
+  await checkSync({ localSync: true })
+  assert.equal(await page.getAttribute('#board', 'aria-label'), '本机 · 今日工作时段')
+  assert.equal(await page.innerText('#count'), '0 / 1 个 Bot')
+  assert.equal(await page.innerText('#empty'), '没有符合筛选条件的 Bot')
   const switched = { ...team, host: 'local', group: '' }
   assert.deepEqual(await saved(), switched)
   await reload()
@@ -971,12 +1018,18 @@ try {
   assert.equal(await rows.count(), book.bots.length)
   await page.click('#filter')
   await page.selectOption('#group', 'home')
-  assert.equal(await page.innerText('#notice'), '本机群成员名册未同步 · 共同提示 · 同步异常，等待重试')
+  await checkSync({ localSync: true })
+  assert.equal(await page.getAttribute('#board', 'aria-label'), '本机组 · 今日工作时段')
+  assert.equal(await page.innerText('#count'), '1 个 Bot')
+  assert.ok(await page.isHidden('#empty'))
   assert.deepEqual(await saved(), { ...defaults, group: 'home' })
   await page.selectOption('#host', 'local')
   assert.deepEqual(await saved(), { ...defaults, group: 'home', host: 'local' })
 
   await change({ ...team, host: '', group: 'partial' })
+  await checkSync({ peerSync: true })
+  assert.equal(await page.innerText('#count'), '名册待核实')
+  assert.match(await page.innerText('#empty'), /配对主机没有返回群成员名册。/)
   await page.locator('#empty').getByText('查看该主机全部 Bot').click()
   const allPeer = { ...defaults, host: 'peer', sort: 'name' }
   assert.deepEqual(await saved(), allPeer)
@@ -1081,7 +1134,7 @@ try {
   assert.equal(await page.innerText('#needsPill'), '等我确认 2')
   assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
   assert.match(await page.innerText('#active'), /进行中 ≥?5 · 6 并发/)
-  assert.equal(await page.locator('button.member[data-bot="local/Dev Local"].multi').getAttribute('data-concur'), '2')
+  assert.equal(await page.locator('.member[data-bot="local/Dev Local"].multi').getAttribute('data-concur'), '2')
   assert.ok((await page.locator('.depth.working.c2').count()) >= 1)
   // Concurrency depth toggle inside 「自定义」 (already open) persists, hides/restores depth shading, and syncs across panels
   if (await page.isHidden('#filters')) await page.click('#filter')
@@ -1156,7 +1209,7 @@ try {
       sessions: withSignals.sessions.filter((s) => s.sid !== 'local-concur-2')
     })
   )
-  assert.equal(await page.locator('button.member[data-bot="local/Dev Local"]').getAttribute('data-concur'), null)
+  assert.equal(await page.locator('.member[data-bot="local/Dev Local"]').getAttribute('data-concur'), null)
   await refreshSnapshot(pack(withSignals))
   assert.equal(await page.locator('.needs-you-track').count(), 1)
   assert.ok((await page.locator('.ny-seg.lvl-2').count()) >= 1)
@@ -1217,7 +1270,7 @@ try {
   const beforeDur = await page.locator('#tip .ny-seg-dur').innerText()
   await page.clock.setFixedTime(new Date(now + 2000))
   await page.evaluate(() => document.getElementById('refresh')?.dispatchEvent(new Event('click')))
-  await page.locator('#refresh:enabled').waitFor()
+  await page.locator('#refresh:enabled').waitFor({ state: 'attached' })
   assert.ok(await page.locator('#tip.interactive').isVisible(), 'pinned active .ny-target popover must survive time ticks')
   assert.notEqual(await page.locator('#tip .ny-seg-dur').innerText(), beforeDur)
   await page.clock.setFixedTime(new Date(now))
@@ -1313,7 +1366,7 @@ try {
     for (const width of [280, 320, 390, 673, 1080, 1440]) {
       await page.setViewportSize({ width, height: 800 })
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
+        ['html', '.tools-right', '#overviewBoard', '#tools', 'footer'].filter((s) => {
           const el = document.querySelector(s)
           return el.scrollWidth > el.clientWidth + 1
         })
@@ -1329,8 +1382,8 @@ try {
   await page.evaluate(() => document.documentElement.classList.remove('light'))
   await page.setViewportSize({ width: 1080, height: 800 })
   // Header never contains a duplicate .signal pill row; anchored #overviewBoard starts collapsed as slim pill strip
-  assert.equal(await page.locator('header .signal').count(), 0)
-  assert.equal(await page.locator('header #active, header #needsPill, header #unreadPill').count(), 0)
+  assert.equal(await page.locator('header, #heading, #day, #topoSummary, #topoDirBtn').count(), 0)
+  assert.equal(await page.locator('main > #overviewBoard:first-child').count(), 1)
   assert.ok(await page.isVisible('#overviewBoard.is-collapsed'))
   assert.ok(await page.isHidden('#ovWorkingList'))
   assert.ok(await page.isHidden('#ovNeedsList'))
@@ -1410,14 +1463,19 @@ try {
   const remoteWorkingRow = colWorking.locator('.pop-row', { hasText: 'Dev Z' })
   assert.match(await remoteWorkingRow.locator('.ov-host').innerText(), /配对 · Orchid/)
   assert.equal(await remoteWorkingRow.locator('[data-jump-kind]').count(), 0, 'remote Bot must not show local jump button')
-  // Local working Bot jump & Bot detail drawer trigger work via overview board delegation
+  // Only the explicit jump button should navigate. Bot names and avatars are labels.
   const jumpsBefore = await page.evaluate(() => window.mock.jumpCalls.length)
   await localWorkingRow.locator('[data-jump-kind="bot"]').click()
   assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 1)
   assert.deepEqual(await page.evaluate(() => window.mock.jumpCalls.at(-1)), { kind: 'bot', botId: local.id })
-  await localWorkingRow.locator('[data-open-bot]').click()
-  await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
-  await page.click('#close')
+  for (const row of [localWorkingRow, remoteWorkingRow]) {
+    const label = row.locator('.pop-bot')
+    assert.equal(await label.evaluate((el) => el.tabIndex), -1)
+    await label.locator('.avatar').click()
+    await label.locator('span').click()
+    assert.equal(await page.locator('dialog[open]').count(), 0)
+    assert.equal(await page.evaluate(() => window.mock.jumpCalls.length), jumpsBefore + 1)
+  }
 
   // Expanded pills are non-interactive (out of Tab order) and do not open redundant popovers on hover/click
   assert.equal(await page.locator('#needsPill').evaluate((el) => el.tabIndex), -1)
@@ -1665,7 +1723,7 @@ try {
         assert.ok(boxes[0].top < boxes[1].top && boxes[1].top < boxes[2].top)
       }
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '#overviewBoard', 'footer', ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)].filter((s) => {
+        ['html', '.tools-right', '#overviewBoard', 'footer', ...Array.from(document.querySelectorAll('.ov-col')).map((_, i) => `.ov-col:nth-child(${i + 1})`)].filter((s) => {
           const el = document.querySelector(s)
           return el && el.scrollWidth > el.clientWidth + 1
         })
@@ -1735,7 +1793,7 @@ try {
       ])
       assert.ok(Math.abs(r1 - r2) <= 1, 'collapsed toggle buttons misaligned at ' + width + 'px: ' + r1 + ' vs ' + r2)
       const overflow = await page.evaluate(() =>
-        ['html', 'header', '#overviewBoard', '#tools', 'footer'].filter((s) => {
+        ['html', '.tools-right', '#overviewBoard', '#tools', 'footer'].filter((s) => {
           const el = document.querySelector(s)
           return el && el.scrollWidth > el.clientWidth + 1
         })
@@ -1757,7 +1815,7 @@ try {
   assert.equal(await page.getAttribute('#toggleTimeline', 'aria-checked'), 'true')
   assert.equal(await page.getAttribute('#toggleTimelineBar', 'aria-expanded'), 'true')
   assert.equal(await page.innerText('#toggleTimelineBar'), '收起')
-  assert.equal(await page.locator('button.member').count(), withSignals.bots.length)
+  assert.equal(await page.locator('.member[data-bot]').count(), withSignals.bots.length)
   assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('panel.showTimeline'))), true)
   // Verify collapsing back preserves exact vertical position and restores pill click popovers
   const pillTopsCollapsedAgain = await page.evaluate(() =>
@@ -1872,8 +1930,8 @@ try {
   // Regression 2: Live per-second timer refresh preserves exact DOM nodes (===), keyboard focus, and held mouse clicks
   await page.setViewportSize({ width: 1080, height: 800 })
   await refreshSnapshot(pack(withSignals))
-  // Focus working Bot name, advance live clock + wait across a real 1s tick, assert exact node identity (===)
-  const workingBotLink = page.locator('#ovWorkingList .ov-bot-link').first()
+  // The working row's jump button keeps focus across a real 1s tick.
+  const workingBotLink = page.locator('#ovWorkingList [data-jump-kind="bot"]').first()
   await workingBotLink.focus()
   const workingMetaBefore = await page.locator('#ovWorkingList .pop-meta').first().innerText()
   await page.evaluate(() => {
@@ -1886,7 +1944,7 @@ try {
   assert.equal(
     await page.evaluate(() => document.activeElement === window.__focusedNode),
     true,
-    'focus on working Bot name must survive live 1s refresh with exact DOM node identity'
+    'focus on working Bot jump button must survive live 1s refresh with exact DOM node identity'
   )
   // Focus buttons in needs & unread columns across a minute rollover so waitAge changes in place (staying within LOCAL_TTL)
   for (const [idx, selector] of ['#ovNeedsList [data-ignore-need]', '#ovUnreadList [data-dismiss-reply]'].entries()) {
@@ -1991,7 +2049,7 @@ try {
   await page.waitForTimeout(1250)
   assert.ok(await page.isVisible('#tip.interactive.pinned'), 'pinned 0-count unread popover must stay open across refresh & tick')
   assert.match(await page.locator('#tip').innerText(), /暂无已答复待看会话/)
-  await page.click('#heading')
+  await page.click('#active')
   assert.ok(await page.isHidden('#tip'))
   await page.clock.setFixedTime(new Date(now))
   console.log('PASS regression 4: pinned 0-count empty popovers stay open across refresh & live ticks and dismiss cleanly')
@@ -2273,12 +2331,12 @@ try {
     assert.equal(await page.locator('#unreadPill').evaluate((el) => el.tabIndex), -1)
     assert.equal(await page.getAttribute('#needsPill', 'aria-disabled'), 'true')
     assert.equal(await page.getAttribute('#unreadPill', 'aria-disabled'), 'true')
-    await page.focus('#refresh')
-    await page.keyboard.press('Tab')
+    await page.focus('#toggleOverviewBar')
+    await page.keyboard.press('Shift+Tab')
     const nextTabId = await page.evaluate(() => document.activeElement?.id || document.activeElement?.className || '')
     assert.ok(
       nextTabId !== 'needsPill' && nextTabId !== 'unreadPill',
-      locale + ' Tab from #refresh must skip non-interactive expanded pills, landed on: ' + nextTabId
+      locale + ' Shift+Tab from the overview toggle must skip non-interactive expanded pills, landed on: ' + nextTabId
     )
     // Collapse timeline -> verify expandTimeline aria-label
     await page.click('#toggleTimelineBar')
@@ -2300,7 +2358,7 @@ try {
       const checkAlign = await page.evaluate(() => {
         const overflow = [
           'html',
-          'header',
+          '.tools-right',
           '#overviewBoard',
           '#tools',
           '.range',
@@ -2403,7 +2461,7 @@ try {
     )
   }
   async function tabTo(id, panel = page) {
-    if (id === 'toggleOverviewBar') await panel.focus('#refresh')
+    if (id === 'toggleOverviewBar') await panel.focus('#unreadPill')
     for (let i = 0; i < 100; i++) {
       await page.keyboard.press('Tab')
       if (await panel.evaluate(() => document.activeElement.id) === id) return
@@ -2566,8 +2624,11 @@ try {
               assert.deepEqual(await overviewToggle.boundingBox(), top)
             }
           } else {
-            await page.focus('#refresh')
-            for (const id of ['needsPill', 'unreadPill', 'toggleOverviewBar']) {
+            await page.focus('#toggleOverviewBar')
+            await page.keyboard.press('Shift+Tab')
+            await page.keyboard.press('Shift+Tab')
+            assert.equal(await page.evaluate(() => document.activeElement.id), 'needsPill', scenario)
+            for (const id of ['unreadPill', 'toggleOverviewBar']) {
               await page.keyboard.press('Tab')
               assert.equal(await page.evaluate(() => document.activeElement.id), id, scenario)
             }
@@ -2655,7 +2716,8 @@ try {
   for (const input of ['pointer', 'move', 'scroll']) {
     const timeline = input === 'scroll'
     const id = timeline ? 'toggleTimelineBar' : 'toggleOverviewBar'
-    await page.setViewportSize({ width: 390, height: timeline ? 370 : 600 })
+    // The overview now starts at the top. Keep the timeline toggle below the fold for the scroll case.
+    await page.setViewportSize({ width: 390, height: timeline ? 300 : 600 })
     await preparePreference('en', timeline, timeline, true)
     if (input === 'pointer') {
       await overviewToggle.hover()

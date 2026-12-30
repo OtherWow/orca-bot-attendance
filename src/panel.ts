@@ -2,22 +2,26 @@ import { createI18n, message, newerLocale, resolveLocale, type Key, type LocaleR
 import {
   buildBotTopology,
   buildGlobalTopology,
+  isLiveBranch,
   layoutGlobalTopology,
+  topologyDirection,
   type BotTopology,
   type TopoEdge,
   type TopoNode
 } from './topology.ts'
-import type { PluginPanelEvents } from 'orca'
+import type { PluginPanelEvents, PluginRequests } from 'orca'
 import {
   activeNeeds,
   activity,
   AVATAR_CHUNK,
   botFoldersFor,
+  canCloseTab,
   describe,
   empty,
   folderMemberIds,
   hostName,
   ignoredActiveNeeds,
+  isCurrentWarning,
   isAvatarEmoji,
   isFolderColor,
   isNeedActive,
@@ -30,6 +34,7 @@ import {
   SNAPSHOT_BYTES,
   total,
   UNREAD_WINDOW,
+  WORKFLOW_LABEL_BATCH,
   type Book,
   type Bot,
   type BotFolder,
@@ -54,6 +59,7 @@ import {
   rolling,
   timeAt,
   probeTime,
+  workflowTipLabels,
   type NeedSegment,
   type Period,
   type RecordPart
@@ -62,6 +68,7 @@ const icons: Record<string, string> = {
   bot: 'M12 7V3H9M7 7h10a3 3 0 0 1 3 3v7a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-7a3 3 0 0 1 3-3M1 12v3M23 12v3M9 12v3M15 12v3',
   topology: 'M3 9h6v6H3zM15 3h6v6h-6zM15 15h6v6h-6zM9 12h3M15 6h-3v12h3',
   worker: 'M6 7v10M6 15c0-6 12 0 12-8M9 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0M9 20a3 3 0 1 1-6 0 3 3 0 0 1 6 0M21 4a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+  terminal: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2M6 9l3 3-3 3m6 0h5',
   chat: 'M6 4h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H9l-5 3v-4a3 3 0 0 1-1-2V7a3 3 0 0 1 3-3M8 9h8M8 13h5',
   search: 'M17 17l5 5M19 11a8 8 0 1 1-16 0 8 8 0 0 1 16 0',
   down: 'M7 10l5 5 5-5',
@@ -128,8 +135,7 @@ type TimelineRange = 'day' | 'work' | '3' | '6'
 let book: Book = empty(),
   range: TimelineRange = 'day',
   zoom = 1,
-  selected = '',
-  limit = 30,
+  limit = 60,
   failed = false
 let now = Date.now(),
   revision = 0
@@ -396,7 +402,7 @@ function renderOverviewBoard(
         : ''
     return {
       key: 'w:' + r.bot.id,
-      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><button type="button" class="ov-bot-link" data-open-bot="${esc(r.bot.id)}" title="${esc(r.bot.name)}">${avatar(r.bot)}<span>${esc(r.bot.name)}</span></button>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
+      structHtml: `<div class="pop-row"><div class="pop-info"><div class="pop-title"><span class="pop-bot" title="${esc(r.bot.name)}">${avatar(r.bot)}<span>${esc(r.bot.name)}</span></span>${concurBadge}${remoteHost}${groupBadge}</div><div class="pop-meta"></div></div>${jumpBtn ? '<div class="pop-actions">' + jumpBtn + '</div>' : ''}</div>`,
       meta: metaParts.join(' · ') || t('working')
     }
   })
@@ -491,7 +497,6 @@ function openNeedsDrawer() {
   dismiss()
   reviewedCluster = undefined
   reviewing = false
-  selected = ''
   viewingNeeds = true
   renderNeedsDrawer()
   openDrawer(t('needs'))
@@ -591,18 +596,6 @@ function avatar(bot?: Bot) {
   }
   return `<i class="avatar ${tint}" aria-hidden="true" data-emoji="${esc(emoji)}" style="--photo:${photo}">${emoji ? '' : icon('bot')}</i>`
 }
-function identity(r: Row) {
-  const { name, host, agent } = r.bot
-  const sub = [displayHost(host), agentName(agent)].filter(Boolean).join(' · ')
-  return `<div class="identity">${avatar(r.bot)}<div><span class="name" title="${esc(name)}">${esc(name)}</span><span class="sub" title="${esc(sub)}">${esc(sub)}</span></div></div>`
-}
-function status(r: Row) {
-  const label =
-    r.state === 'waiting' && r.waiting.some((s) => s.state === 'blocked')
-      ? t('waitConfirm')
-      : labelText(r.state)
-  return `<span class="state ${r.state}"><b class="dot"></b>${label}${r.active.length > 1 ? ' ×' + ui.number(r.active.length) : ''}</span>`
-}
 function event(s: Span) {
   const when = (ms: number) => (ms ? day(ms) + ' ' + clock(ms) : t('unverified'))
   const end =
@@ -637,48 +630,6 @@ function folderDot(color?: string) {
   return isFolderColor(color)
     ? `<i aria-hidden="true" class="folder-dot" style="--folder-color:${color}"></i>`
     : ''
-}
-function detail(r: Row) {
-  const g = group.value
-  const memberships = book.groups.filter((x) => x.members.includes(r.bot.id))
-  const folderTags = botFoldersFor(book, r.bot)
-    .map((f) => `<span class="tag folder-tag" title="${esc(f.name)}">${folderDot(f.color)}${esc(f.name)}</span>`)
-    .join('')
-  const focus = g ? esc(t('inGroup', { group: source(g) })) : t('allSources')
-  const notes = r.waiting
-    .map(
-      (s) =>
-        '<p class="warn">' +
-        esc(source(s.group)) +
-        ' · ' +
-        t('pausedAt', { status: resultText(s.state, t('unknown')), time: clock(s.at) }) +
-        '</p>'
-    )
-    .join('')
-  const outside = r.elsewhere
-    .map((s) => '<p>' + t('elsewhere') + ' · ' + esc(source(s.group)) + '</p>')
-    .join('')
-  const records = [
-    ...r.spans,
-    ...r.pauses.map((p) => ({ ...p, result: p.result === 'blocked' ? 'paused' : 'awaiting' }))
-  ].sort((a, b) => b.until - a.until)
-  const remaining = records.length - limit
-  const jumpBtn =
-    r.bot.host === 'local'
-      ? `<button type="button" class="jump-bot-btn" data-jump-kind="bot" data-jump-bot="${esc(r.bot.id)}">${t('openWindow')} ↗</button>`
-      : ''
-  const html = `
-    <div class="summary">${identity(r)}${status(r)}${jumpBtn}</div>
-    <div class="caps"><small>${t('groups')}</small>${memberships.map((g) => tag(g.id)).join('') || '<small>' + (r.bot.host === 'local' ? t('noGroups') : t('membersMissing')) + '</small>'}</div>
-    ${folderTags ? `<div class="caps"><small>${t('folders')}</small>${folderTags}</div>` : ''}
-    <div class="stats"><div><small>${t('todayTime')}</small><time>${duration(r.today)}</time></div><div><small>${t('working')}</small><time>${r.timed.length ? duration(r.elapsed) : '—'}</time></div></div>
-    <p class="sub">${focus} · ${t('overlap')}</p>${notes}${outside}
-    ${r.unclocked.length ? `<p class="warn">${t('activeUntimed')}</p>` : ''}
-    ${r.unknown ? `<p class="warn">${t('unknownTime')}</p>` : ''}
-    <h3>${t('history')} <small>· ${t('lastMonth')}</small></h3>
-    ${records.slice(0, limit).map(event).join('') || `<div class="empty">${t('noHistory')}</div>`}
-    ${remaining > 0 ? '<button id="more">' + t('more', { records: recordsText(remaining) }) + '</button>' : ''}`
-  updateActions($('detail'), html)
 }
 type FilterPreference = { search: string; folder: string; group: string; host: string; state: string; sort: string }
 const filterPreference = 'panel.filters'
@@ -931,11 +882,11 @@ function renderPanel() {
   )
   $('filter').classList.toggle('selected', selectedFilter)
   $('clearFilters').hidden = !selectedFilter
-  $('heading').textContent = t('heading', {
+  const scopeLabel = t('heading', {
     scope: scope?.name || activeFolderLabel || (host.value ? displayHost(host.value) : t('allBots'))
   })
-  $('heading').title = $('heading').textContent || ''
-  $('day').textContent = ui.date(now)
+  $('board').setAttribute('aria-label', scopeLabel)
+  $('filter').title = [scopeLabel, t('beijing'), ui.date(now)].join(' · ')
   $('active').textContent = summary.label
   $('active').classList.toggle('live', !summary.uncertain || summary.active > 0)
   $('active').classList.toggle('unchecked', summary.uncertain && !summary.active)
@@ -963,19 +914,6 @@ function renderPanel() {
     t('localCheck') + ' · ' + (localStamp ? day(localStamp) + ' ' + clock(localStamp) : t('notYet'))
   for (const b of ranges) b.setAttribute('aria-pressed', String(b.dataset.range === range))
   const incomplete = scope && !scope.complete
-  const scopedWarnings = origin === 'local' ? book.localWarnings : book.remoteWarnings
-  const otherWarnings = origin === 'local' ? book.remoteWarnings : book.localWarnings
-  const info = book.warnings
-    .filter((w) => !book.native || !origin || !otherWarnings?.includes(w) || scopedWarnings?.includes(w))
-    .map(ui.warning)
-  if (book.dispatchIssue && (!origin || origin === 'local')) info.push(t('localOwnership'))
-  if (failed) info.push(t('interrupted'))
-  else if (showPeer && peerOld && !book.peerPending && !book.remoteWarnings?.length)
-    info.push(t('peerUnknown'))
-  if (!summary.active && summary.uncertain && summary.unverified && !info.length && !book.peerPending)
-    info.push(t('botStatuses', { bots: botsText(summary.unverified) }))
-  if (incomplete) info.push(scope.name + ' · ' + t('incompleteGroup'))
-  $('notice').textContent = info.join(' · ')
   $('count').textContent =
     incomplete && !list.length
       ? t('rosterUnverified')
@@ -999,8 +937,6 @@ function renderPanel() {
   topoControls.hidden = !topology
   for (const btn of viewButtons)
     btn.setAttribute('aria-pressed', String(btn.dataset.switchView === viewMode.value))
-  const flow = topoDir.value === 'LR' ? '⇄ ' + t('topoDirLR') : '⇅ ' + t('topoDirTB')
-  if (dirButton.textContent !== flow) dirButton.textContent = flow
   renderOverviewBoard(shown, localScope, summary)
   $('empty').hidden = !gantt || shown.length > 0
   if (gantt && !shown.length) {
@@ -1046,14 +982,7 @@ function renderPanel() {
       else dismiss()
     }
   }
-  if (viewingNeeds) {
-    if (drawer.open) renderNeedsDrawer()
-    return
-  }
-  if (reviewing) return
-  const current = book.bots.find((b) => b.id === selected)
-  if (current) detail(describe(book, current, group.value, now))
-  else if (drawer.open) drawer.close()
+  if (viewingNeeds && drawer.open) renderNeedsDrawer()
 }
 function makeButton(text: string, onclick: () => void) {
   const b = document.createElement('button')
@@ -1159,12 +1088,9 @@ function boardPreference<T extends string>(key: string, initial: T, alternate: T
   }
 }
 const ganttControls = Array.from(document.querySelectorAll<HTMLElement>('#tools .legend, #tools .range, .history-hint, .explain'))
-const topoControls = document.querySelector<HTMLElement>('.topo-bar-meta')!
-const viewButtons = Array.from($('viewSwitch').querySelectorAll('button'))
-const dirButton = $('topoDirBtn')
+const topoControls = document.querySelector<HTMLElement>('.topo-key')!
+const viewButtons = Array.from($('viewSwitch').querySelectorAll<HTMLButtonElement>('[data-switch-view]'))
 const viewMode = boardPreference('panel.viewMode', 'gantt', 'topology')
-const topoDir = boardPreference('panel.topoDir', 'LR', 'TB')
-dirButton.onclick = () => topoDir.set(topoDir.value === 'LR' ? 'TB' : 'LR')
 $('viewSwitch').onclick = (event) => {
   const next = (event.target as Element).closest('button')?.dataset.switchView
   if (next === 'gantt' || next === 'topology') viewMode.set(next)
@@ -1452,18 +1378,8 @@ function dismissAllReplies(version: string) {
   render()
 }
 let latestJump = 0
-async function jumpTo(req: {
-  kind: 'bot' | 'group' | 'chat'
-  botId?: string
-  groupId?: string
-  chatId?: string
-}) {
-  const payload: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
-    kind: req.kind
-  }
-  if (req.botId) payload.botId = req.botId
-  if (req.groupId) payload.groupId = req.groupId
-  if (req.chatId) payload.chatId = req.chatId
+type JumpTarget = PluginRequests['attendance.jump']['input']
+async function jumpTo(payload: JumpTarget) {
   const request = ++latestJump
   const notify = (key: Key) => toast(key, 'jump')
   try {
@@ -1473,13 +1389,14 @@ async function jumpTo(req: {
       dismiss()
       if (res.fallback === 'workspace') notify('jumpFallback')
       else if (lastToast?.source === 'jump') clearToast()
-      return
+      return res.fallback !== 'workspace'
     }
     if (res?.reason === 'superseded') return
     if (res?.reason === 'permission') notify('permission')
     else if (res?.reason === 'cancelled') notify('jumpCancelled')
     else if (res?.reason === 'rate_limited') notify('jumpRateLimited')
     else if (res?.reason === 'remote') notify('remote')
+    else if (res?.reason === 'paired_failed') notify('pairedJumpFailed')
     else if (res?.reason === 'failed') notify('jumpFailed')
     else notify('notFound')
   } catch (err) {
@@ -1496,9 +1413,10 @@ const tip = $('tip'),
   allParts = $('allParts'),
   tipResize = $('tipResize')
 let choices: string[] = []
-let hotMember: HTMLButtonElement | undefined
+let hotMember: HTMLElement | undefined
 let hot = '',
   pinned = false
+let restoringSegment: HTMLButtonElement | undefined
 let interactiveMode: '' | 'needs-pill' | 'unread-pill' | 'needs-seg' | 'member-card' = ''
 let activeNeedSegKey = ''
 let tipCloseTimer = 0
@@ -1508,12 +1426,16 @@ function cancelDismiss() {
     tipCloseTimer = 0
   }
 }
+function focusedSegmentTip() {
+  const focus = document.activeElement
+  return !!hot && (tip.contains(focus) || (focus instanceof HTMLButtonElement && focus.dataset.key === hot))
+}
 function scheduleDismiss() {
   cancelDismiss()
-  if (pinned || resizingPopover || !interactiveMode) return
+  if (pinned || resizingPopover || focusedSegmentTip() || (!interactiveMode && !hot)) return
   tipCloseTimer = window.setTimeout(() => {
     tipCloseTimer = 0
-    if (!pinned && !resizingPopover) dismiss()
+    if (!pinned && !resizingPopover && !focusedSegmentTip()) dismiss()
   }, 220)
 }
 tipResize.addEventListener('pointerdown', (e) => {
@@ -1590,7 +1512,7 @@ tipResize.addEventListener('dblclick', (e) => {
     tip.style.top = Math.max(6, Math.min(innerHeight - tip.offsetHeight - 6, rect.top)) + 'px'
   }
 })
-type PieceInfo = { part: RecordPart; start: number; end: number }
+type PieceInfo = { key: string; part: RecordPart; start: number; end: number }
 type TargetInfo = { name: string; host: string; piece: PieceInfo; cluster?: PieceInfo[] }
 let byKey = new Map<string, TargetInfo>()
 let overGap = false
@@ -1668,13 +1590,14 @@ function clearMember() {
   hotMember = undefined
   tip.classList.remove('member-card')
 }
-let cardTrigger: HTMLButtonElement | undefined
-function enterCard(trigger: HTMLButtonElement) {
+let cardTrigger: HTMLElement | undefined
+function enterCard(trigger: HTMLElement) {
   if (tip.hidden) return
   cardTrigger = trigger
   $('tipText').focus({ preventScroll: true })
 }
 function dismiss() {
+  cancelWorkflowLabels()
   const trigger = cardTrigger
   stopPopoverResize?.(false)
   cancelDismiss()
@@ -1731,6 +1654,7 @@ function placePopover(rect: DOMRect, keepLeft = false) {
   tip.style.top = top + 'px'
 }
 function setInteractiveHtml(html: string, fromTick: boolean, anchor?: DOMRect) {
+  cancelWorkflowLabels()
   $('tipText').setAttribute('role', 'group')
   $('tipText').setAttribute('aria-label', t(interactiveMode === 'unread-pill' ? 'unread' : 'needs'))
   updateActions($('tipText'), html)
@@ -1870,6 +1794,75 @@ function tipNotes(list: PieceInfo[]) {
   }
   return notes.size ? `<div class="tip-note">${esc([...notes].join(' · '))}</div>` : ''
 }
+async function openWorkflow(target = {}) {
+  if (orca.shell?.openExternal) {
+    try {
+      const { url } = await orca.plugin.request('attendance.workflowBrowser', {
+        ...target,
+        theme: document.documentElement.classList.contains('light') ? 'light' : 'dark',
+        locale: orca.locale
+      })
+      const out = await orca.shell.openExternal(url)
+      if (out?.opened === true || out?.reason === 'cancelled') return
+    } catch { /* The browser or worker may be unavailable. Try the built-in editor. */ }
+  }
+  try {
+    if (await orca.plugin.request('attendance.workflowOpen', target)) return
+  } catch { /* The installed worker may still be restarting. */ }
+  toast('openFailed')
+}
+$('workflowCurrent').onclick = () => void openWorkflow()
+// The chart key includes the turn and split interval, but not the advancing end time.
+// Resolve times from the latest draw for both lookups and clicks held across a tick.
+function workflowTarget(key: string) {
+  const { part, start, end } = byKey.get(key)!.piece
+  return { sid: part.span.sid, turn: part.span.uid || '', start, end }
+}
+const workflowLabels = workflowTipLabels()
+let labelTimer = 0
+function cancelWorkflowLabels() {
+  clearTimeout(labelTimer)
+  workflowLabels.cancel()
+}
+function labelWorkflows() {
+  const buttons = Array.from(tip.querySelectorAll<HTMLButtonElement>('[data-workflow]'))
+  if (!buttons.length) return cancelWorkflowLabels()
+  const keys = buttons.map((button) => button.dataset.workflow!)
+  const request = workflowLabels.begin(hot, keys, performance.now())
+  if (!request) return
+  clearTimeout(labelTimer)
+  const current = () =>
+    request.current() &&
+    !tip.hidden &&
+    buttons.every((button, i) =>
+      button.isConnected && button.dataset.workflow === keys[i] && byKey.has(keys[i])
+    )
+  labelTimer = window.setTimeout(async () => {
+    try {
+      if (!current()) return
+      // A single pixel can cover more intervals than one worker request permits.
+      const targets = keys.map(workflowTarget)
+      for (let i = 0; i < targets.length; i += WORKFLOW_LABEL_BATCH) {
+        const batch = targets.slice(i, i + WORKFLOW_LABEL_BATCH)
+        const result = await orca.plugin.request('attendance.workflowLabels', batch)
+        if (!current() || result.length !== batch.length) return
+        request.apply(i, result)
+        for (let j = i; j < i + result.length; j++) {
+          const label = buttons[j].previousElementSibling!
+          const text = workflowLabels.text(keys[j], ui)
+          if (label.textContent !== text) {
+            label.textContent = text
+            label.setAttribute('title', text)
+          }
+        }
+      }
+    } catch {
+      // Keep the last good title and the action usable if the index is unavailable.
+    } finally {
+      request.finish(performance.now())
+    }
+  }, 90)
+}
 function segmentTip(data: TargetInfo) {
   const hits = choices.map((key) => byKey.get(key)?.piece).filter((piece) => piece !== undefined)
   if (!hits.length) hits.push(data.piece)
@@ -1895,7 +1888,13 @@ function segmentTip(data: TargetInfo) {
   // Reserve space for every hit, even when the cursor is near the end of a long cluster.
   let remaining = MAX_TIP_PARTS - current.size
   const visible = data.cluster ? list.filter((piece) => current.has(piece) || remaining-- > 0) : list
-  const rows = visible.map((piece) => tipRow(piece, sharedGroup, count > 1 && current.has(piece)))
+  const rows = visible.map(piece => {
+    const row = tipRow(piece, sharedGroup, count > 1 && current.has(piece))
+    if (data.host !== 'local' || !piece.part.span.sid) return row
+    const label = esc(workflowLabels.text(piece.key, ui))
+    return row + `<div class="workflow-tip"><strong title="${label}">${label}</strong>
+      <button data-workflow="${esc(piece.key)}">${t('wfView')} ↗</button></div>`
+  })
   html += `<div class="tip-parts">${rows.join('')}</div>` + tipNotes(list)
   if (data.cluster && !pinned) {
     const hidden = count - visible.length
@@ -1924,7 +1923,10 @@ const topoStatuses = {
   working: 'topoStatusWorking',
   needs_you: 'topoStatusNeedsYou',
   waiting: 'topoStatusWaiting',
-  blocked: 'topoStatusBlocked'
+  blocked: 'topoStatusBlocked',
+  idle: 'idle',
+  unknown: 'unknown',
+  unread: 'unread'
 } as const
 const topoTiers = { bot: 'topoTierBot', tasks: 'topoTierTasks', exec: 'topoTierExec' } as const
 function branchTime(since: number) {
@@ -1935,16 +1937,19 @@ function branchTime(since: number) {
 type Branch = Exclude<TopoNode, { kind: 'bot' }>
 function jumpAttrs(jump: Branch['jump']) {
   if (!jump) return ''
+  if (jump.kind === 'terminal')
+    return `type="button" data-jump-kind="terminal" data-jump-bot="${esc(jump.botId)}" data-jump-pane="${esc(jump.paneKey)}"`
   return jump.kind === 'group'
     ? `type="button" data-jump-kind="group" data-jump-group="${esc(jump.groupId)}"`
     : `type="button" data-jump-kind="chat" data-jump-bot="${esc(jump.botId)}" data-jump-chat="${esc(jump.chatId)}"`
 }
 function branchTag(node: Branch) {
   if (node.kind === 'task') return '#' + node.number
+  if (node.terminal) return t('topoTerminal')
   return t(node.kind === 'worker' ? 'topoWorker' : node.grouped ? 'topoGroupChat' : 'topoChatTag')
 }
 function branchTimer(node: Branch) {
-  return node.kind === 'task'
+  return node.kind === 'task' || !isLiveBranch(node)
     ? ''
     : `<time class="topo-elapsed" data-topo-since="${node.since}">${branchTime(node.since)}</time>`
 }
@@ -1956,7 +1961,8 @@ function tickBranches(container: HTMLElement) {
 }
 function renderLiveList(topo: BotTopology, signature: string) {
   // Show a task and its running branches before filling spare rows with pending work.
-  const all = [...topo.tasks.slice(0, 1), ...topo.execs, ...topo.tasks.slice(1)]
+  const live = topo.execs.filter(isLiveBranch)
+  const all = [...topo.tasks.slice(0, 1), ...live, ...topo.tasks.slice(1)]
   const rows = all.slice(0, 3).map((node) => {
     const tag = node.jump ? 'button' : 'div'
     const type = branchTag(node)
@@ -1978,26 +1984,52 @@ function renderLiveList(topo: BotTopology, signature: string) {
     : ''
   return `<div class="profile-live-list" data-topo-sig="${esc(signature)}">${rows.join('')}${more}</div>`
 }
-function topoNode(node: TopoNode, style: string) {
+type PlacedNode = ReturnType<typeof layoutGlobalTopology>['nodes'][number]
+function topoNode(node: PlacedNode, disclosure?: { count: number; open: boolean }) {
+  const style = `left:${node.x}px;top:${node.y}px;width:${node.w}px;height:${node.h}px`
   const root = node.kind === 'bot'
   const task = node.kind === 'task'
   const status = root ? node.state : node.status
   const label = root ? labelText(status) : t(topoStatuses[node.status])
-  const attrs = root ? `type="button" data-open-bot="${esc(node.botId)}"` : jumpAttrs(node.jump)
-  const tag = attrs ? 'button' : 'div'
+  const toggle = root && disclosure?.count
+    ? `type="button" data-tabs-for="${esc(node.botId)}" aria-expanded="${disclosure.open}" aria-controls="${node.id}-tabs"`
+    : ''
+  const compact = disclosure && !disclosure.open ? ' topo-compact' : ''
+  const control = disclosure?.count
+    ? `<span class="topo-open-count">${esc(t('topoOpenCount', { count: disclosure.count }))}${icon('down')}</span>`
+    : ''
+  const action = root
+    ? toggle
+    : !task && node.reply
+      ? `type="button" ${jumpAttrsForReply(node.reply)}`
+      : jumpAttrs(node.jump)
+  const taskKey = task ? ` data-topo-task="${node.number}" data-item-uid="${esc(node.uid)}"` : ''
+  const tab = node.kind === 'chat' && node.tab
+  const tabLabel = tab ? t(tab === 'current' ? 'topoCurrentTab' : 'topoOpenTab') : ''
+  const tabAttrs = tab ? ` data-tab="${tab}"` + (tab === 'current' ? ' aria-current="true"' : '') : ''
+  const tabTag = tab ? `<span class="topo-tab">${esc(tabLabel)}</span>` : ''
+  const tag = action ? 'button' : 'div'
+  // Only lane roots receive keyboard focus. A folded Bot can have its own tab toggle.
+  const attrs = action || (!disclosure ? 'tabindex="0"' : '')
+  const botKey = root ? ` data-topo-bot="${esc(node.botId)}"` : ''
   const prefix = root
     ? avatar(book.bots.find((b) => b.id === node.botId))
     : task
       ? node.name === '#' + node.number
         ? ''
         : `<span class="topo-number">${esc(branchTag(node))}</span>`
-      : icon(node.kind)
+      : icon(node.terminal ? 'terminal' : node.kind)
+  const terminal = !root && !task && node.terminal
   const detail = root
     ? label + (node.activeCount > 1 ? ' ×' + ui.number(node.activeCount) : '')
-    : task || status !== 'working'
-      ? label
-      : branchTag(node)
+    : terminal
+      ? t('topoTerminal') + ' · ' + label
+      : task || status !== 'working'
+        ? label
+        : t(node.kind === 'worker' ? 'topoWorkerLive' : node.grouped ? 'topoGroupLive' : 'topoChatLive')
   const timer = root ? '' : branchTimer(node)
+  const pending = !root && !task && node.reply && isLiveBranch(node) ? t('unread') : ''
+  const replyTag = pending ? `<span class="topo-reply">${esc(pending)}</span>` : ''
   const host = task ? 'local' : node.host
   const badge =
     host === 'local'
@@ -2005,30 +2037,92 @@ function topoNode(node: TopoNode, style: string) {
       : `<span class="topo-host" title="${esc(displayHost(host))}">${esc(hostName(host, book.hostNames, ui, true))}</span>`
   const more =
     root && node.more ? `<span class="topo-more">${t('topoMore', { count: node.more })}</span>` : ''
-  const title = [node.name, label, !root && node.jump && t('topoJumpHint')].filter(Boolean).join(' · ')
-  return `<${tag} ${attrs || 'tabindex="0"'} class="topo-node topo-${node.kind}" data-topo-id="${node.id}"
+  const hint = task
+    ? t(node.jump ? 'topoItemChat' : 'topoMissingChat')
+    : !root && node.jump && t('topoJumpHint')
+  const close = !root && !task && node.closable && node.jump?.kind === 'chat'
+    ? `<button type="button" class="topo-close" aria-haspopup="dialog" data-close-bot="${esc(node.jump.botId)}"
+        data-close-chat="${esc(node.jump.chatId)}" title="${esc(t('closeChatAction'))}"
+        aria-label="${esc(t('closeChatAction') + ' · ' + node.name)}"
+        style="left:${node.x + node.w - 28}px;top:${node.y + node.h - 27}px">${icon('close')}</button>`
+    : ''
+  const title = [node.name, terminal ? detail : label, pending, tabLabel, hint].filter(Boolean).join(' · ')
+  return `<${tag} ${attrs} class="topo-node topo-${node.kind}${compact}" data-topo-id="${node.id}"${botKey}${taskKey}${tabAttrs}
     data-status="${esc(status)}" style="${style}" title="${esc(title)}">
     <span class="topo-name">${prefix}<span>${esc(node.name)}</span></span>
-    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${badge}${more}${timer}</span>
-  </${tag}>`
+    <span class="topo-detail"><b class="dot"></b><span>${esc(detail)}</span>${replyTag}${tabTag}${badge}${more}${timer}${control}</span>
+  </${tag}>${close}`
 }
 function topoEdge(edge: TopoEdge, index: number) {
-  const { from, to, d, kind, working, x1, y1 } = edge
-  const id = 'topo-path-' + index
+  const { from, to, d, kind, status, x1, y1 } = edge
+  const tone = status === 'idle' || status === 'unknown' ? ' idle'
+    : status === 'waiting' || status === 'blocked' ? ' paused' : ''
+  const id = 'topo-path-' + from + '-' + to
   const marker = kind === 'owns' ? ' marker-end="url(#topo-arrow)"' : ''
   const pulse =
-    working && (kind === 'chat' || kind === 'executes')
+    status === 'working' && kind !== 'owns'
       ? `<circle class="topo-pulse" r="2"><animateMotion dur="${kind === 'chat' ? 3.6 : 2.4}s" begin="-${index * 0.7}s" repeatCount="indefinite"><mpath href="#${id}"/></animateMotion></circle>`
       : ''
-  return `<g class="topo-edge-group topo-${kind}${working ? '' : ' paused'}" data-from="${from}" data-to="${to}">
+  return `<g class="topo-edge-group topo-${kind}${tone}" data-from="${from}" data-to="${to}">
     <path id="${id}" d="${d}"${marker}/><circle r="2" cx="${x1}" cy="${y1}"/>${pulse}</g>`
 }
+const expandedTabs = new Set<string>()
+function topologySection(
+  graph: ReturnType<typeof buildGlobalTopology>,
+  direction: 'LR' | 'TB',
+  containerWidth: number,
+  group?: 'idle' | 'unknown'
+) {
+  const bots = group ? graph[group] : undefined
+  if (!(bots ?? graph.lanes).length) return ''
+  const { width, height, headers, nodes, edges, dividers } = layoutGlobalTopology(
+    graph, direction, containerWidth, group && { group, expanded: expandedTabs }
+  )
+  const labels = headers.map(
+    ({ tier, x, y, w }) => `<span class="topo-tier" style="left:${x}px;top:${y}px;width:${w}px">${t(topoTiers[tier])}</span>`
+  )
+  // Each lane starts with its Bot. Keep the disclosure and its associated
+  // list adjacent in the keyboard order, including on narrow screens.
+  let cursor = 0
+  const cards = bots
+    ? bots.map((bot) => {
+        const root = nodes[cursor++]
+        const count = bot.openTabs?.length ?? 0
+        const open = !!count && expandedTabs.has(bot.botId)
+        const card = topoNode(root, { count, open })
+        if (!count) return card
+        const chats = open ? nodes.slice(cursor, cursor + count).map((n) => topoNode(n)).join('') : ''
+        if (open) cursor += count
+        return card +
+          `<div id="${root.id}-tabs" class="topo-open-list" role="group" aria-label="${esc(bot.name)}"${open ? '' : ' hidden'}>${chats}</div>`
+      }).join('')
+    : nodes.map((n) => topoNode(n)).join('')
+  const marker = group ? '' : `<defs><marker id="topo-arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
+    <path d="M0 0 L5 3 L0 6 Z" stroke="none" fill="currentColor"/></marker></defs>`
+  const canvas = `<div class="topo-canvas${group ? '' : ' topo-stage'}" data-direction="${direction}" style="width:${width}px;height:${height}px">
+    ${labels.join('')}
+    ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
+    <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
+      ${marker}
+      ${edges.map(topoEdge).join('')}
+    </svg>
+    ${cards}
+  </div>`
+  if (!group) return canvas
+  const expanded = topoView.querySelector<HTMLDetailsElement>(`details[data-group="${group}"]`)?.open
+  const title = t(group === 'idle' ? 'topoIdleBots' : 'topoUnknownBots', { count: graph[group].length })
+  return `<details class="topo-roster" data-group="${group}" style="width:${width}px"${expanded ? ' open' : ''}>
+    <summary data-roster="${group}">${icon('down')}${esc(title)}</summary>
+    ${canvas}
+  </details>`
+}
 function renderTopology(rows: Row[]) {
-  const graph = buildGlobalTopology(rows, book, group.value, now, ui)
-  const direction = topoDir.value
+  const graph = buildGlobalTopology(rows, book, group.value, now, ui, currentUnreadReplies)
   const containerWidth = topoView.clientWidth
+  const direction = topologyDirection(graph, containerWidth)
   const signature = JSON.stringify([
     graph,
+    [...expandedTabs],
     rows.map((r) => [r.bot.avatar, r.bot.agent]),
     ui.locale,
     book.hostNames,
@@ -2037,40 +2131,21 @@ function renderTopology(rows: Row[]) {
   ])
   if (topoView.dataset.topoSig === signature) return tickBranches(topoView)
   topoView.dataset.topoSig = signature
-  $('topoSummary').textContent = [
-    ui.count('topoSummaryBot', 'topoSummaryBots', graph.lanes.length),
-    ui.count('topoSummaryTask', 'topoSummaryTasks', graph.tasks),
-    t('topoSummaryExecs', { count: graph.execs })
-  ].join(' · ')
-  $('topoSummary').title = $('topoSummary').textContent || ''
-  if (!graph.lanes.length) {
+  if (!rows.length) {
     topoView.innerHTML = `<div class="topo-empty">${icon('topology')}<strong>${t('topoEmptyTitle')}</strong>
       <span>${t('topoEmptyHint')}</span><button type="button" data-switch-view="gantt">${t('topoSwitchToGantt')}</button></div>`
     return
   }
-  const { width, height, headers, nodes, edges, dividers } = layoutGlobalTopology(
-    graph,
-    direction,
-    containerWidth
-  )
-  const position = (x: number, y: number, w: number) => `left:${x}px;top:${y}px;width:${w}px`
-  const labels = headers.map(
-    ({ tier, x, y, w }) => `<span class="topo-tier" style="${position(x, y, w)}">${t(topoTiers[tier])}</span>`
-  )
-  const focused = topoView.querySelector<HTMLElement>('button:focus')
-  topoView.innerHTML = `<div class="topo-stage" data-direction="${direction}" style="width:${width}px;height:${height}px">
-    ${labels.join('')}
-    ${dividers.map((y) => `<div class="topo-divider" style="top:${y}px"></div>`).join('')}
-    <svg class="topo-svg" aria-hidden="true" viewBox="0 0 ${width} ${height}">
-      <defs><marker id="topo-arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto" markerUnits="userSpaceOnUse">
-        <path d="M0 0 L5 3 L0 6 Z" stroke="none" fill="currentColor"/></marker></defs>
-      ${edges.map(topoEdge).join('')}
-    </svg>
-    ${nodes.map((n) => topoNode(n, position(n.x, n.y, n.w) + ';height:' + n.h + 'px')).join('')}
-  </div>`
+  const focusable = 'button, summary, [data-topo-bot][tabindex]'
+  const focused = topoView.querySelector<HTMLElement>(`:is(${focusable}):focus`)
+  topoView.innerHTML =
+    topologySection(graph, direction, containerWidth) +
+    topologySection(graph, direction, containerWidth, 'unknown') +
+    topologySection(graph, direction, containerWidth, 'idle')
   if (focused) {
-    const keys = ['openBot', 'jumpBot', 'jumpGroup', 'jumpChat']
-    const replacement = Array.from(topoView.querySelectorAll('button')).find((el) =>
+    // A chat and several item cards can all open the same window.
+    const keys = ['topoBot', 'jumpBot', 'jumpGroup', 'jumpChat', 'jumpPane', 'closeBot', 'closeChat', 'topoTask', 'roster', 'tabsFor']
+    const replacement = Array.from(topoView.querySelectorAll<HTMLElement>(focusable)).find((el) =>
       keys.every((key) => el.dataset[key] === focused.dataset[key])
     )
     const next = replacement ?? topoView
@@ -2110,10 +2185,10 @@ function memberCard(r: Row, liveList: string) {
     ${liveList}
     <p class="profile-activity">${esc(notes.join(' · '))}</p>
     ${chips.length ? '<div class="profile-groups">' + chips.join('') + '</div>' : ''}
-    <div class="profile-foot"><small class="profile-hint">${t('historyPrompt')}</small>${jumpAction}</div>`
+    ${jumpAction ? `<div class="profile-foot">${jumpAction}</div>` : ''}`
 }
-function placeMemberCard(button: HTMLButtonElement) {
-  const rect = button.getBoundingClientRect()
+function placeMemberCard(member: HTMLElement) {
+  const rect = member.getBoundingClientRect()
   const right = rect.right + 8
   const width = tip.offsetWidth
   const beside = right + width <= innerWidth - 6
@@ -2127,25 +2202,25 @@ function placeMemberCard(button: HTMLButtonElement) {
   tip.style.left = Math.max(6, Math.min(beside ? right : rect.left, innerWidth - width - 6)) + 'px'
   tip.style.top = Math.max(6, Math.min(top, innerHeight - height - 6)) + 'px'
 }
-function showMemberCard(button: HTMLButtonElement, fromTick = false) {
-  const row = visibleRows.find((r) => r.bot.id === button.dataset.bot)
-  if (!row || !chart.contains(button) || drawer.open || upgrade.open) return dismiss()
-  if (fromTick && tipCloseTimer !== 0) return placeMemberCard(button)
+function showMemberCard(member: HTMLElement, fromTick = false) {
+  const row = visibleRows.find((r) => r.bot.id === member.dataset.bot)
+  if (!row || !chart.contains(member) || drawer.open || upgrade.open) return dismiss()
+  if (fromTick && tipCloseTimer !== 0) return placeMemberCard(member)
   if (!fromTick) cancelDismiss()
-  const changed = hotMember !== button
+  const changed = hotMember !== member
   if (changed) {
     dismiss()
     clearProbe()
-    hotMember = button
+    hotMember = member
     interactiveMode = 'member-card'
     tip.classList.remove('pinned', 'interactive')
     tip.classList.add('member-card')
     allParts.hidden = true
-    button.setAttribute('aria-describedby', 'tipText')
+    member.setAttribute('aria-describedby', 'tipText')
   }
   const topo = buildBotTopology(row, book, group.value, now, ui)
   const nextSig = topo ? JSON.stringify([topo, ui.locale]) : undefined
-  if (fromTick && !tip.hidden && hotMember === button) {
+  if (fromTick && !tip.hidden && hotMember === member) {
     const topoEl = tip.querySelector<HTMLElement>('.profile-live-list')
     const todayEl = tip.querySelector<HTMLElement>('.profile-today')
     const elapsedEl = tip.querySelector<HTMLElement>('.profile-elapsed')
@@ -2164,7 +2239,7 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
       if (topoEl) tickBranches(topoEl)
       if (todayEl.textContent !== nextToday) todayEl.textContent = nextToday
       if (elapsedEl.textContent !== nextElapsed) elapsedEl.textContent = nextElapsed
-      return placeMemberCard(button)
+      return placeMemberCard(member)
     }
   }
   $('tipText').setAttribute('role', 'group')
@@ -2173,7 +2248,7 @@ function showMemberCard(button: HTMLButtonElement, fromTick = false) {
   updateActions($('tipText'), memberCard(row, liveList))
   tip.hidden = false
   if (changed) $('tipText').scrollTop = 0
-  placeMemberCard(button)
+  placeMemberCard(member)
 }
 function showTip(button: HTMLElement) {
   cancelDismiss()
@@ -2195,14 +2270,15 @@ function showTip(button: HTMLElement) {
   }
   $('tipText').setAttribute('role', 'tooltip')
   $('tipText').removeAttribute('aria-label')
-  $('tipText').innerHTML = segmentTip(data)
+  updateActions($('tipText'), segmentTip(data))
+  labelWorkflows()
   tip.classList.toggle('pinned', pinned)
   tip.hidden = false
-  tip.style.left = '0px'
-  tip.style.top = '0px'
   const rect = button.getBoundingClientRect()
-  const width = tip.offsetWidth,
-    height = tip.offsetHeight
+  const room = Math.max(rect.top, innerHeight - rect.bottom) - 12
+  tip.style.setProperty('--segment-room', Math.max(80, room) + 'px')
+  // offsetHeight rounds up fractional room and can flip a tall card onto its trigger.
+  const { width, height } = tip.getBoundingClientRect()
   tip.style.left = Math.max(5, Math.min(innerWidth - width - 10, rect.x + rect.width / 2 - width / 2)) + 'px'
   tip.style.top =
     Math.max(5, rect.bottom + height + 12 > innerHeight ? rect.top - height - 6 : rect.bottom + 6) + 'px'
@@ -2287,6 +2363,7 @@ document.addEventListener('visibilitychange', clearProbe)
 let centeredView:
   | { width: number; visible: number; focus: number; applied: number; client: number }
   | undefined
+let layoutScroll: { left: number; top: number } | undefined
 // Measure text against the unobstructed viewport, keeping the tick and the
 // corresponding grid line in their true positions. Visibility retains size
 // for the next scroll event and does not move the ticks underneath.
@@ -2322,6 +2399,11 @@ function placeRolling(width: number, visible: number) {
   centeredView = { width, visible, focus, applied: viewport.scrollLeft, client: viewport.clientWidth }
 }
 viewport.addEventListener('scroll', () => {
+  // Scroll events arrive after layout. Only ignore the position actually set by
+  // the redraw, so a wheel or scrollbar movement in the same frame still wins.
+  const automatic = layoutScroll?.left === viewport.scrollLeft && layoutScroll.top === viewport.scrollTop
+  layoutScroll = undefined
+  if (!automatic) dismiss()
   if (viewport.hidden) return
   if (zoom > 1) clipLabels()
   updateProbe()
@@ -2363,6 +2445,7 @@ function folderTrack({ id, name, color, rows }: FolderSection, rail: string) {
 }
 function draw(rows: Row[]) {
   if (viewport.hidden) return
+  const { scrollLeft, scrollTop } = viewport
   const vw = viewport.clientWidth
   // Leave at least 175 px of unobscured rail at the 280 px sidebar minimum.
   const member = vw < 450 ? Math.max(78, Math.min(122, Math.round(vw * 0.36) - 18)) : vw < 850 ? 126 : 168
@@ -2610,7 +2693,7 @@ function draw(rows: Row[]) {
           ].join('|')
           const shape = clusterAt(target.a)
           const cluster = shape.entries
-          const piece = { part, start: target.start, end: target.end }
+          const piece = { key, part, start: target.start, end: target.end }
           cluster?.push(piece)
           byKey.set(key, { name: r.bot.name, host: r.bot.host, piece, cluster })
           const d = description(part, ui)
@@ -2645,7 +2728,7 @@ function draw(rows: Row[]) {
       return (
         '<div class="track" style="height:' +
         height +
-        'px"><button class="member ' +
+        'px"><div role="group" tabindex="0" class="member ' +
         r.state +
         (multi ? ' multi' : '') +
         '"' +
@@ -2660,7 +2743,7 @@ function draw(rows: Row[]) {
         name +
         '</span>' +
         (outside ? `<em>${t('outside')}</em>` : '') +
-        '</button><div class="rail">' +
+        '</div><div class="rail">' +
         grid +
         bars +
         buttons +
@@ -2706,23 +2789,36 @@ function draw(rows: Row[]) {
       }
     })
   }
-  patch(chart, next.content)
-  placeRolling(width, visible)
-  clipLabels()
-  updateProbe()
-  if (activeKey && !chart.contains(document.activeElement))
-    Array.from(chart.querySelectorAll('button'))
-      .find((b) => focusKey(b) === activeKey)
-      ?.focus({ preventScroll: true })
+  // Removing the focused bar fires focusout synchronously. Treat that and the
+  // replacement's focusin as one redraw, preserving open, pinned and dismissed tips.
+  restoringSegment = focus instanceof HTMLButtonElement && focus.dataset.key === hot && byKey.has(hot)
+    ? focus : undefined
+  try {
+    patch(chart, next.content)
+    placeRolling(width, visible)
+    clipLabels()
+    updateProbe()
+    if (activeKey && !chart.contains(document.activeElement)) {
+      const replacement = Array.from(chart.querySelectorAll<HTMLElement>('button, .member[data-bot]')).find(
+        (el) => focusKey(el) === activeKey
+      )
+      if (replacement instanceof HTMLButtonElement && replacement.dataset.key) restoringSegment = replacement
+      replacement?.focus({ preventScroll: true })
+    }
+  } finally {
+    restoringSegment = undefined
+  }
+  if (viewport.scrollLeft !== scrollLeft || viewport.scrollTop !== scrollTop)
+    layoutScroll = { left: viewport.scrollLeft, top: viewport.scrollTop }
   if (hotMember) showMemberCard(hotMember, !languageChanged)
   else if (hot) {
     const btn = Array.from(chart.querySelectorAll('button')).find((b) => b.dataset.key === hot)
-    if (btn) showTip(btn)
-    else dismiss()
+    if (!btn) dismiss()
+    else if (!tipCloseTimer) showTip(btn)
   }
 }
-function memberButton(e: Event) {
-  return (e.target as Element).closest<HTMLButtonElement>('button.member')
+function memberLabel(e: Event) {
+  return (e.target as Element).closest<HTMLElement>('.member[data-bot]')
 }
 function needSegment(e: Event) {
   return (e.target as Element).closest<HTMLButtonElement>('.ny-target')
@@ -2780,13 +2876,14 @@ function hit(e: MouseEvent): HTMLButtonElement | null {
 }
 function hover(e: PointerEvent) {
   if (pinned || resizingPopover || e.pointerType !== 'mouse') return
+  if (e.type === 'pointerover' && focusedSegmentTip()) return
   const ny = needSegment(e)
   if (ny) {
     cancelDismiss()
     if (interactiveMode !== 'needs-seg' || activeNeedSegKey !== ny.dataset.nyKey) showNeedSegmentTip(ny)
     return
   }
-  const member = memberButton(e)
+  const member = memberLabel(e)
   if (member) {
     cancelDismiss()
     if (hotMember !== member) showMemberCard(member)
@@ -2796,6 +2893,7 @@ function hover(e: PointerEvent) {
   const old = choices,
     wasGap = overGap
   const b = hit(e)
+  if (b) cancelDismiss()
   if (
     b &&
     (b.dataset.key !== hot ||
@@ -2805,14 +2903,17 @@ function hover(e: PointerEvent) {
   )
     showTip(b)
   else if (!b && (interactiveMode === 'needs-seg' || interactiveMode === 'member-card')) scheduleDismiss()
-  else if (!b && hot && !segmentFocused()) dismiss()
+  else if (!b && hot && !segmentFocused()) {
+    if (tip.querySelector('[data-workflow]')) scheduleDismiss()
+    else dismiss()
+  }
 }
 const segmentFocused = () => document.activeElement?.matches('.target:focus-visible')
 chart.addEventListener('pointerover', hover)
 chart.addEventListener('pointermove', hover)
 chart.addEventListener('pointerleave', () => {
   if (pinned || resizingPopover) return
-  if (interactiveMode === 'needs-seg' || interactiveMode === 'member-card') {
+  if (interactiveMode === 'needs-seg' || interactiveMode === 'member-card' || tip.querySelector('[data-workflow]')) {
     scheduleDismiss()
     return
   }
@@ -2820,13 +2921,18 @@ chart.addEventListener('pointerleave', () => {
 })
 tip.addEventListener('pointerenter', cancelDismiss)
 tip.addEventListener('pointerleave', () => {
-  if (!pinned && interactiveMode) scheduleDismiss()
+  if (!pinned && (interactiveMode || hot)) scheduleDismiss()
 })
 function highlightTopology(node: HTMLElement | null) {
-  const stage = topoView.querySelector<HTMLElement>('.topo-stage')
-  if (!stage) return
+  const stage = node?.classList.contains('topo-compact') ? null : node?.closest<HTMLElement>('.topo-canvas')
+  const previous = topoView.querySelector<HTMLElement>('.topo-canvas.has-topo-focus')
+  if (previous && previous !== stage) {
+    previous.classList.remove('has-topo-focus')
+    previous.querySelectorAll('.is-topo-active').forEach((el) => el.classList.remove('is-topo-active'))
+  }
+  if (!stage || !node) return
   const edges = Array.from(stage.querySelectorAll<SVGGElement>('.topo-edge-group'))
-  const id = node?.dataset.topoId
+  const id = node.dataset.topoId
   const active = new Set<string>()
   if (id) {
     // Traverse each direction separately so reaching the Bot never activates siblings.
@@ -2848,7 +2954,10 @@ function highlightTopology(node: HTMLElement | null) {
     edge.classList.toggle('is-topo-active', active.has(edge.dataset.from!) && active.has(edge.dataset.to!))
 }
 const topologyNode = (target: EventTarget | null) =>
-  target instanceof Element ? target.closest<HTMLElement>('.topo-node[data-topo-id]') : null
+  target instanceof Element
+    ? target.closest<HTMLElement>('.topo-node[data-topo-id]') ??
+      (target.closest('.topo-close')?.previousElementSibling as HTMLElement | null) ?? null
+    : null
 function topologyFocus(e: PointerEvent | FocusEvent) {
   const node = topologyNode(e.target)
   const related = topologyNode(e.relatedTarget)
@@ -2896,16 +3005,80 @@ unreadPillEl.onclick = (e) => {
     if (!e.detail) enterCard(unreadPillEl)
   }
 }
+const closeDialog = $<HTMLDialogElement>('closeChat')
+const confirmClose = $<HTMLButtonElement>('confirmChatClose')
+const cancelClose = $<HTMLButtonElement>('cancelChatClose')
+type ChatClose = PluginRequests['attendance.closeChat']
+const closeMessages: Record<ChatClose['output'], Key> = {
+  closed: 'closeChatDone', already: 'closeChatAlready', busy: 'closeChatBusy',
+  viewed: 'closeChatViewed', items: 'closeChatItems', linked: 'closeChatLinked',
+  protected: 'closeChatProtected', changed: 'closeChatChanged', permission: 'permission', failed: 'closeChatFailed'
+}
+let pendingClose: Pick<ChatClose['input'], 'botId' | 'chatId'> | undefined
+function askClose(el: HTMLElement) {
+  const { closeBot: botId, closeChat: chatId } = el.dataset
+  if (closeDialog.open || !botId || !chatId) return
+  const bot = book.bots.find((b) => b.id === botId)
+  const tab = book.openChats?.find((c) => c.bot === botId && !c.terminal && c.sid === chatId)
+  if (failed || !bot || !tab || !canCloseTab(book, tab, Date.now())) return toast('closeChatChanged')
+  pendingClose = { botId, chatId }
+  $('closeChatTarget').textContent = bot.name + ' · ' + (tab.title || t('topoChatTag'))
+  closeDialog.showModal()
+  cancelClose.focus()
+}
+cancelClose.onclick = () => closeDialog.close()
+closeDialog.oncancel = (e) => { if (confirmClose.disabled) e.preventDefault() }
+closeDialog.onclose = () => {
+  pendingClose = undefined
+  $('closeChatTarget').textContent = ''
+}
+confirmClose.onclick = async () => {
+  if (!closeDialog.open || !pendingClose || confirmClose.disabled) return
+  const target = pendingClose
+  confirmClose.disabled = cancelClose.disabled = true
+  confirmClose.textContent = t('closeChatPending')
+  let message: Key = 'closeChatFailed'
+  try {
+    const result = await orca.plugin.request('attendance.closeChat', { ...target, confirmed: true })
+    message = closeMessages[result] ?? message
+  } catch {
+    // A timeout can mean Orca already closed the chat. Never resend.
+  } finally {
+    closeDialog.close()
+    confirmClose.disabled = cancelClose.disabled = false
+    confirmClose.textContent = t('closeChatAction')
+    toast(message)
+    void sync()
+  }
+}
+
 function actionButton(e: Event) {
   if (!(e.target instanceof Element)) return null
   return e.target.closest<HTMLElement>(
-    '[data-jump-kind],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-open-bot],[data-switch-view]'
+    '[data-jump-kind],[data-close-chat],[data-ignore-need],[data-restore-need],[data-restore-all-needs],[data-dismiss-reply],[data-dismiss-all-replies],[data-open-needs-drawer],[data-tabs-for],[data-switch-view],[data-workflow],#workflowCurrent'
   )
 }
 // Native Space activation spans two events. Neither a replacement button
 // nor a button scrolled out of view may consume the pending key release.
 let spaceAction: HTMLElement | null = null
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'ArrowDown' && e.altKey) {
+    const trigger = segment(e)
+    const key = trigger?.dataset.key
+    if (!trigger || !key) return
+    const data = byKey.get(key)
+    if (data?.host !== 'local' || !data.piece.part.span.sid) return
+    e.preventDefault()
+    // Hover may have replaced the focused row in a truncated cluster. Reserve
+    // that row before choosing an action, even if another tip is showing.
+    choices = [key]
+    overGap = false
+    pinned = true
+    showTip(trigger)
+    const actions = Array.from(tip.querySelectorAll<HTMLButtonElement>('[data-workflow]'))
+    actions.find((button) => button.dataset.workflow === key)?.focus()
+    return
+  }
   if (e.key !== ' ' && e.key !== 'Enter') return
   if (e.key === ' ' && !e.repeat) spaceAction = null
   const button = actionButton(e)
@@ -2928,9 +3101,30 @@ function handleInteractiveAction(e: MouseEvent) {
   // Recheck at activation, including assistive clicks without key events.
   // A real pointer can also hit a visible edge of a partly clipped button.
   if (!e.detail && !centerHit(el)) return true
+  if (el.dataset.closeChat && topoView.contains(el)) {
+    askClose(el)
+    return true
+  }
   if (el.dataset.switchView === 'gantt' || el.dataset.switchView === 'topology') {
     viewMode.set(el.dataset.switchView)
     $('viewSwitch').querySelector<HTMLButtonElement>('[aria-pressed="true"]')?.focus()
+    return true
+  }
+  if (el.dataset.tabsFor) {
+    const bot = el.dataset.tabsFor
+    const opening = !expandedTabs.delete(bot)
+    if (opening) expandedTabs.add(bot)
+    const target = el.getAttribute('aria-controls')
+    renderTopology(visibleRows)
+    // Near the bottom, reveal the first connected chat without scrolling
+    // the rest of the panel or moving focus off the disclosure.
+    if (opening && target) {
+      const chat = document.getElementById(target)?.querySelector('.topo-chat')
+      if (chat) {
+        const bottom = chat.getBoundingClientRect().bottom - topoView.getBoundingClientRect().bottom
+        if (bottom > 0) topoView.scrollTop += bottom + 6
+      }
+    }
     return true
   }
   if (el.dataset.openNeedsDrawer) {
@@ -2954,17 +3148,27 @@ function handleInteractiveAction(e: MouseEvent) {
     return true
   }
   if (el.dataset.jumpKind) {
-    const kind = el.dataset.jumpKind as 'bot' | 'group' | 'chat'
-    if (el.dataset.dismissReply && el.dataset.dismissEnd) {
-      dismissReply(el.dataset.dismissReply, Number(el.dataset.dismissEnd))
-    }
-    const req: { kind: 'bot' | 'group' | 'chat'; botId?: string; groupId?: string; chatId?: string } = {
-      kind
-    }
+    const kind = el.dataset.jumpKind as JumpTarget['kind']
+    const fromGraph = topoView.contains(el)
+    const req: JumpTarget = { kind }
     if (el.dataset.jumpBot) req.botId = el.dataset.jumpBot
+    if (el.dataset.jumpPane) req.paneKey = el.dataset.jumpPane
     if (el.dataset.jumpGroup) req.groupId = el.dataset.jumpGroup
     if (el.dataset.jumpChat) req.chatId = el.dataset.jumpChat
-    void jumpTo(req)
+    if (fromGraph && kind === 'chat' && !el.classList.contains('topo-worker')) {
+      req.exact = true
+      if (el.dataset.itemUid) req.itemUid = el.dataset.itemUid
+    }
+    const ownerReply = req.itemUid
+      ? currentUnreadReplies.find((r) => r.bot === req.botId && r.sid === req.chatId)
+      : undefined
+    const key = el.dataset.dismissReply ?? ownerReply?.key
+    const end = Number(el.dataset.dismissEnd ?? ownerReply?.end)
+    if (key && end && !fromGraph) dismissReply(key, end)
+    // A failed jump or a workspace fallback does not show the unread chat.
+    void jumpTo(req).then((opened) => {
+      if (opened && fromGraph && key && end) dismissReply(key, end)
+    })
     return true
   }
   if (el.dataset.dismissReply && el.dataset.dismissEnd) {
@@ -2974,25 +3178,13 @@ function handleInteractiveAction(e: MouseEvent) {
   return false
 }
 tip.onclick = (e) => {
+  const key = (e.target as Element).closest<HTMLButtonElement>('[data-workflow]')?.dataset.workflow
+  if (key && byKey.has(key)) return void openWorkflow(workflowTarget(key))
   void handleInteractiveAction(e)
   if (cardTrigger && !tip.contains(document.activeElement)) enterCard(cardTrigger)
 }
-$('overviewBoard').onclick = openBoardAction
-topoView.onclick = openBoardAction
-function openBoardAction(e: MouseEvent) {
-  if (handleInteractiveAction(e)) return
-  const botBtn = (e.target as Element).closest<HTMLButtonElement>('[data-open-bot]')
-  if (botBtn?.dataset.openBot) {
-    if (!e.detail && !centerHit(botBtn)) return
-    dismiss()
-    viewingNeeds = false
-    reviewing = false
-    reviewedCluster = undefined
-    selected = botBtn.dataset.openBot
-    limit = 30
-    render()
-    openDrawer(t('details'))
-  }
+$('overviewBoard').onclick = topoView.onclick = (e) => {
+  handleInteractiveAction(e)
 }
 tip.addEventListener('keydown', (e) => {
   if (e.key !== 'Tab' || !cardTrigger) return
@@ -3008,10 +3200,10 @@ tip.addEventListener('keydown', (e) => {
 })
 let pressed = ''
 chart.addEventListener('focusin', (e) => {
-  if (e.target === cardTrigger) return // Returning focus must not reopen the card.
+  if (e.target === cardTrigger || e.target === restoringSegment) return
   const ny = needSegment(e)
   if (!pinned && ny?.matches(':focus-visible')) return showNeedSegmentTip(ny, false)
-  const member = memberButton(e)
+  const member = memberLabel(e)
   if (!pinned && member?.matches(':focus-visible')) return showMemberCard(member)
   const b = segment(e)
   if (b) {
@@ -3024,6 +3216,7 @@ chart.addEventListener('focusin', (e) => {
   }
 })
 chart.addEventListener('focusout', (e) => {
+  if (e.target === restoringSegment && !e.relatedTarget) return
   if (!pinned && !tip.contains(e.relatedTarget as Node | null)) dismiss()
 })
 document.addEventListener('pointerdown', (e) => {
@@ -3045,14 +3238,13 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault()
     showCluster(data)
   }
-  if (e.key === 'Escape' && !upgrade.open) {
+  if (e.key === 'Escape' && !upgrade.open && !closeDialog.open) {
     dismiss()
     if (!drawer.open) openFilters(false)
   }
 })
-viewport.addEventListener('scroll', dismiss)
 document.querySelectorAll<HTMLElement>('[data-i]').forEach((el) => (el.innerHTML = icon(el.dataset.i!)))
-function showMember(e: MouseEvent) {
+chart.onclick = (e) => {
   const id = (e.target as Element).closest<HTMLButtonElement>('[data-folder-toggle]')?.dataset.folderToggle
   if (id) {
     if (!collapsedFolders.delete(id)) collapsedFolders.add(id)
@@ -3075,37 +3267,23 @@ function showMember(e: MouseEvent) {
   }
   // Pointer focus can change the highlighted target between pointerdown and click.
   const previous = e.detail === 0 ? (pinned ? hot : '') : pressed
-  const btn = hit(e) ?? (e.target as Element).closest('button')
+  const btn = hit(e)
   pressed = ''
-  if (!btn) return
-  if (btn.dataset.key) {
-    if (previous === btn.dataset.key || choices.includes(previous)) dismiss()
-    else {
-      pinned = true
-      showTip(btn)
-    }
-  } else if (btn.dataset.bot) {
-    dismiss()
-    reviewing = false
-    reviewedCluster = undefined
-    viewingNeeds = false
-    selected = btn.dataset.bot
-    limit = 30
-    render()
-    openDrawer(t('details'))
+  if (!btn?.dataset.key) return
+  if (previous === btn.dataset.key || choices.includes(previous)) dismiss()
+  else {
+    pinned = true
+    showTip(btn)
   }
 }
-chart.onclick = showMember
 $('close').onclick = () => drawer.close()
 drawer.onclose = () => {
   if (drawer.open) return
   $('drawerStatus').textContent = ''
   reviewedCluster = undefined
-  const refreshReview = reviewing || viewingNeeds
   reviewing = false
   viewingNeeds = false
-  selected = ''
-  if (refreshReview) render()
+  render()
 }
 drawer.onclick = (e) => {
   if (e.clientX < drawer.getBoundingClientRect().left && e.target === drawer) drawer.close()
@@ -3272,8 +3450,7 @@ $('detail').onclick = (e) => {
     e.target.blur()
     const first = limit
     limit += 30
-    if (reviewing) review()
-    else render()
+    review()
     const record = $('detail').querySelectorAll<HTMLElement>('.event')[first]
     record?.focus({ preventScroll: true })
     record?.scrollIntoView({ block: 'nearest' })
@@ -3467,6 +3644,7 @@ async function unpack(value: unknown): Promise<Book> {
     ![data.bots, data.groups, data.history, data.sessions, data.warnings].every(Array.isArray)
   )
     throw Error('invalid snapshot')
+  data.warnings = data.warnings.filter(isCurrentWarning)
   return data
 }
 async function sync(manual = false, open = false) {
@@ -3485,7 +3663,10 @@ async function sync(manual = false, open = false) {
     try {
       const saved = await unpack(await orca.storage.get('attendance.v1'))
       delete saved.activeItems
+      delete saved.openChats
+      delete saved.terminals
       delete saved.sessionMeta
+      delete saved.peerWorkerTitles
       if (n === revision && saved.at >= book.at) {
         for (const bot of saved.bots) delete bot.avatar
         book = saved
@@ -3522,7 +3703,7 @@ new ResizeObserver(() => {
   if (showTimeline && viewport.clientWidth) draw(visibleRows)
 }).observe(viewport)
 new ResizeObserver(() => {
-  if (!topoView.hidden && topoDir.value === 'TB') renderTopology(visibleRows)
+  if (!topoView.hidden) renderTopology(visibleRows)
 }).observe(topoView)
 window.addEventListener('resize', () => {
   scheduleLayout()
@@ -3690,7 +3871,7 @@ function translateFrame() {
   if (drawer.open) {
     $('drawer-title').title = $('drawer-title').textContent = reviewedCluster
       ? reviewedCluster.name + ' · ' + t('merged')
-      : t(viewingNeeds ? 'needs' : reviewing ? 'incomplete' : 'details')
+      : t(viewingNeeds ? 'needs' : 'incomplete')
     if (reviewedCluster) renderCluster(reviewedCluster)
     else if (reviewing) review()
   }
@@ -3737,10 +3918,12 @@ function restoreVisibleAction(action: ReturnType<typeof visibleAction>) {
   if (rect.top !== action.rect.top || rect.bottom !== action.rect.bottom || !centerHit(active, rect))
     active.scrollIntoView({ block: 'nearest' })
 }
-function refreshLanguage() {
+function refreshLanguage(theme?: 'light' | 'dark') {
   const raw = orca.locale
   const locale = resolveLocale(raw)
   const changed = bridgeReady && typeof raw === 'string' && !!raw.trim() && observed !== locale
+  if (orca.shell?.openExternal && (theme || changed))
+    void orca.plugin.request('attendance.workflowAppearance', { theme, locale: raw }).catch(() => {})
   if (changed) {
     const localeAt = observed
       ? Math.max(Math.round((frameTime + performance.now()) * 1000), (latestLocale?.localeAt ?? 0) + 1)
@@ -3770,12 +3953,11 @@ function refreshLanguage() {
 applyPopoverWidth(DEFAULT_POPOVER_WIDTH)
 translateFrame()
 render()
-orca.on?.('theme', () => {
-  if (refreshLanguage()) void sync()
+orca.on?.('theme', (event) => {
+  if (refreshLanguage(event?.colorScheme)) void sync()
 })
 if (orca.storage) {
   void viewMode.read()
-  void topoDir.read()
   void readRange()
   void readFilters()
   void readShowOverview()
@@ -3789,7 +3971,6 @@ if (orca.storage) {
   orca.storage.onDidChange?.(({ key }) => {
     if (key === preference) void readPreference()
     if (key === viewMode.key) void viewMode.read()
-    if (key === topoDir.key) void topoDir.read()
     if (key === rangePreference) void readRange()
     if (key === filterPreference) void readFilters()
     if (key === showOverviewPreference) void readShowOverview()
@@ -3818,7 +3999,6 @@ document.addEventListener('visibilitychange', () => {
   if (orca.storage) {
     void readPreference()
     void viewMode.read()
-    void topoDir.read()
     void readRange()
     void readFilters()
     void readShowOverview()

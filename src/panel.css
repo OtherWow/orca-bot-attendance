@@ -86,6 +86,7 @@ button:hover {
   color: var(--text);
 }
 button:focus-visible,
+.member[data-bot]:focus-visible,
 .event:focus-visible,
 .search:focus-within,
 .picker:focus-within {
@@ -123,7 +124,6 @@ time,
     monospace;
   font-variant-numeric: tabular-nums;
 }
-header,
 #board,
 dialog {
   border: 1px solid var(--edge);
@@ -137,10 +137,8 @@ dialog {
 .picker,
 nav,
 footer,
-.identity,
 .tag,
 .state,
-.caps,
 .event-top,
 .indicator {
   display: flex;
@@ -149,21 +147,6 @@ footer,
 .line {
   padding: 0 14px;
   gap: 10px;
-}
-#notice:empty {
-  display: none;
-}
-#notice {
-  color: var(--gold);
-  margin: 12px 4px 0;
-  line-height: 1.7;
-}
-#board {
-  margin-top: 16px;
-}
-.identity {
-  gap: 10px;
-  min-width: 0;
 }
 .avatar {
   position: relative;
@@ -203,10 +186,6 @@ footer,
 .avatar.claude {
   color: var(--gold);
 }
-.identity > div {
-  min-width: 0;
-}
-.name,
 .sub,
 .clip,
 .tag {
@@ -214,11 +193,6 @@ footer,
   overflow: hidden;
   text-overflow: ellipsis;
   display: block;
-}
-.name {
-  font-weight: 550;
-  font-size: 13px;
-  color: var(--text);
 }
 .sub {
   margin-top: 3px;
@@ -344,29 +318,6 @@ dialog[aria-labelledby='drawer-title'] {
 #detail > p.sub {
   white-space: normal;
 }
-.summary {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 12px;
-}
-.summary .identity {
-  flex-basis: 100%;
-}
-.summary .name {
-  font-size: 16px;
-}
-.summary .avatar {
-  width: 40px;
-  height: 40px;
-}
-.caps {
-  gap: 7px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
-}
 .stats {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -427,9 +378,6 @@ h3 {
     width: 27px;
     height: 27px;
   }
-  .identity {
-    gap: 7px;
-  }
 }
 @media (max-width: 820px) {
   main {
@@ -485,16 +433,9 @@ main {
   flex-direction: column;
   gap: 9px;
 }
-header,
-#board,
-#overviewBoard {
-  border-radius: 12px;
-  box-shadow: 0 2px 5px #09142908;
+#board {
+  border-radius: 10px;
 }
-header,
-.overview,
-.signal,
-.actions,
 .toggle,
 .legend,
 .range,
@@ -507,45 +448,6 @@ header,
   display: flex;
   align-items: center;
   gap: 8px;
-}
-header {
-  flex: none;
-  flex-wrap: wrap;
-  padding: 8px 12px;
-  gap: 7px 10px;
-}
-.overview {
-  order: 1;
-  flex: 1 1 auto;
-  min-width: 0;
-  gap: 8px;
-}
-h1 {
-  font-size: 15px;
-  letter-spacing: -0.01em;
-  font-weight: 650;
-  margin: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: clamp(140px, 34vw, 340px);
-}
-.date {
-  padding: 0;
-  background: transparent;
-  border: none;
-  color: var(--soft);
-  font-size: 11px;
-  white-space: nowrap;
-}
-.light .date {
-  color: var(--soft);
-}
-.date time {
-  font-size: 11px;
-}
-.date time:before {
-  content: ' · ';
 }
 .pill {
   height: 22px;
@@ -577,16 +479,20 @@ h1 {
   border-color: color-mix(in srgb, var(--mint) 20%, transparent);
 }
 .fresh {
-  order: 2;
-  gap: 6px;
+  grid-column: 1 / -1;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--rule);
   color: var(--soft);
-  white-space: nowrap;
   font-size: 11px;
-  margin-left: auto;
-  flex: none;
+}
+.fresh > span {
+  white-space: nowrap;
 }
 .fresh time {
-  font-size: 11px;
+  font-size: inherit;
   color: var(--dim);
 }
 .pill.unchecked,
@@ -594,33 +500,8 @@ h1 {
 .fresh .late time {
   color: var(--gold);
 }
-.fresh > span {
-  white-space: nowrap;
-}
-@media (max-width: 559px) {
-  header .fresh {
-    order: 3;
-    flex: 1 0 100%;
-    margin-left: 0;
-    justify-content: space-between;
-  }
-}
-@media (max-width: 520px) {
-  .date {
-    display: none;
-  }
-}
-.actions {
-  order: 3;
-  margin-left: 0;
-  flex: none;
-  gap: 6px;
-}
-@media (max-width: 559px) {
-  .actions {
-    order: 2;
-    margin-left: auto;
-  }
+#refresh {
+  margin-left: auto;
 }
 .filter-group {
   display: inline-flex;
@@ -637,7 +518,7 @@ h1 {
   padding: 2px;
   gap: 1px;
 }
-.actions > button,
+#refresh,
 .filter-group > button,
 .toggle button,
 #zoom,
@@ -705,7 +586,7 @@ h1 {
 #filter i svg {
   width: 11px;
 }
-.actions button:hover,
+#refresh:hover,
 .range button:hover,
 #reset:hover,
 #empty button:hover {
@@ -763,10 +644,6 @@ button:disabled {
 }
 #filters label:focus-within {
   border-color: var(--blue);
-}
-#notice {
-  margin: 0 6px;
-  font-size: 11.5px;
 }
 #board {
   margin: 0;
@@ -886,42 +763,42 @@ button:disabled {
   text-overflow: ellipsis;
   overflow: hidden;
 }
-button.member {
+.member[data-bot] {
   --inset: 12px;
   --face: 21px;
   padding-left: var(--inset);
   gap: 8px;
   box-shadow: inset -1px -1px 0 var(--rule);
 }
-button.member .avatar {
+.member[data-bot] .avatar {
   width: var(--face);
   height: var(--face);
   border-radius: 7px;
   font-size: 14px;
 }
-button.member .avatar svg {
+.member[data-bot] .avatar svg {
   width: 13px;
   height: 13px;
 }
-button.member::before {
+.member[data-bot]::before {
   position: absolute;
   z-index: 1;
   left: calc(var(--inset) + var(--face) - 4px);
   top: calc(50% + var(--face) / 2 - 5px);
   box-shadow: 0 0 0 1.5px var(--surface);
 }
-button.member.working.multi::before {
+.member[data-bot].working.multi::before {
   left: calc(var(--inset) + var(--face) - 9px);
   top: calc(50% + var(--face) / 2 - 11px);
 }
 @media (max-width: 720px) {
-  button.member {
+  .member[data-bot] {
     --inset: 7px;
     --face: 18px;
     padding-right: 5px;
     gap: 8px;
   }
-  button.member .avatar {
+  .member[data-bot] .avatar {
     border-radius: 6px;
     font-size: 12px;
   }
@@ -941,9 +818,6 @@ button.member.working.multi::before {
   white-space: nowrap;
   font-style: normal;
   font-size: 10px;
-}
-button.member:hover {
-  color: var(--finished);
 }
 .scale {
   height: 46px;
@@ -1188,6 +1062,7 @@ footer {
   text-decoration: underline;
   text-underline-offset: 3px;
 }
+#closeChat,
 #upgrade {
   inset: 0;
   margin: auto;
@@ -1198,9 +1073,20 @@ footer {
   border-radius: 12px;
   box-shadow: 0 12px 36px #0003;
 }
+#closeChat section,
 #upgrade section {
   padding: 16px;
   overflow-wrap: anywhere;
+}
+#closeChatTitle {
+  font-size: 15px;
+}
+#closeChatTarget {
+  margin: 10px 0 6px;
+  font-weight: 550;
+}
+#closeChatNote {
+  color: var(--dim);
 }
 #currentVersion {
   font-size: 11px;
@@ -1295,6 +1181,7 @@ footer {
   color: var(--soft);
   opacity: 1;
 }
+#confirmChatClose,
 #applyRelease {
   background: var(--blue);
   border-color: var(--blue);
@@ -1306,17 +1193,6 @@ footer {
   border-color: currentColor;
 }
 @media (max-width: 1080px) {
-  header {
-    gap: 6px 8px;
-  }
-  .overview,
-  .signal {
-    gap: 6px;
-  }
-  h1 {
-    font-size: 13px;
-    max-width: 175px;
-  }
   .legend {
     gap: 10px;
   }
@@ -1329,25 +1205,15 @@ footer {
     padding: 6px 7px;
     gap: 6px;
   }
-  header {
-    padding: 6px 10px;
-  }
   #tools {
     padding: 6px 9px;
   }
-  header {
-    gap: 6px 8px;
-  }
-  .actions {
-    gap: 5px;
-  }
-  .actions > button,
+  #refresh,
   .filter-group > button,
   .toggle button {
     padding: 0 7px;
     font-size: 11px;
   }
-  .signal,
   .fresh {
     gap: 5px;
   }
@@ -1356,10 +1222,6 @@ footer {
     padding: 0 6px;
     font-size: 11px;
     line-height: 19px;
-  }
-  h1 {
-    max-width: 150px;
-    font-size: 13px;
   }
   .member {
     padding: 0 8px 0 10px;
@@ -1409,27 +1271,6 @@ footer {
   }
 }
 @media (max-width: 580px) {
-  header {
-    display: flex;
-    gap: 6px;
-    justify-content: space-between;
-  }
-  .overview {
-    order: 1;
-    flex: 1 1 auto;
-    min-width: 0;
-  }
-  .actions {
-    order: 2;
-    margin-left: auto;
-    flex: none;
-    justify-content: flex-end;
-  }
-  .signal {
-    order: 3;
-    flex: 1 0 100%;
-    justify-content: flex-start;
-  }
   .legend,
   .range {
     justify-content: space-between;
@@ -1453,7 +1294,7 @@ footer {
   .ticks time {
     font-size: 10px;
   }
-  .actions > button,
+  #refresh,
   .filter-group > button {
     padding-inline: 8px;
   }
@@ -1461,10 +1302,6 @@ footer {
 @media (max-width: 450px) {
   main {
     padding: 5px;
-  }
-  header {
-    padding: 6px 8px;
-    gap: 6px;
   }
   #tools {
     padding: 6px 9px;
@@ -1475,7 +1312,7 @@ footer {
     font-size: 11.5px;
     gap: 4px;
   }
-  .actions > button,
+  #refresh,
   .filter-group > button,
   .toggle button {
     font-size: 11px;
@@ -1485,30 +1322,20 @@ footer {
     font-size: 11px;
     gap: 4px;
   }
-  .signal {
-    flex-basis: 100%;
-  }
   .pill {
     padding: 0 5px;
   }
 }
 @media (max-width: 335px) {
-  .actions > button,
+  #refresh,
   .filter-group > button,
   .toggle button,
   .range .toggle button {
     padding: 0 5px;
     font-size: 10.5px;
   }
-  .actions {
-    gap: 4px;
-  }
   #filter i {
     display: none;
-  }
-  h1 {
-    max-width: 100%;
-    font-size: 12px;
   }
   .fresh time {
     font-size: 10px;
@@ -1527,43 +1354,13 @@ footer {
   }
 }
 @media (max-width: 304px) {
-  header {
-    padding-inline: 6px;
-  }
-  .actions > button,
+  #refresh,
   .filter-group > button,
   .toggle button {
     padding-inline: 4px;
   }
   .fresh {
     gap: 3px;
-  }
-  .signal {
-    gap: 4px;
-  }
-  .signal .pill {
-    padding-inline: 5px;
-    font-size: 10px;
-  }
-  .overview {
-    gap: 4px;
-  }
-}
-@media (min-width: 581px) and (max-width: 790px) {
-  .overview {
-    min-width: 0;
-  }
-  h1 {
-    max-width: 160px;
-    flex-shrink: 1;
-  }
-}
-@media (min-width: 360px) and (max-width: 580px) {
-  .overview {
-    min-width: 0;
-  }
-  h1 {
-    max-width: 100%;
   }
 }
 #tip {
@@ -1763,26 +1560,12 @@ footer {
   }
 }
 
-@media (max-width: 304px) {
-  h1 {
-    font-size: 11.5px;
-  }
-}
 @media (max-width: 720px) {
   .legend {
     gap: 6px;
   }
   .legend span {
     gap: 3px;
-  }
-}
-@media (max-width: 335px) {
-  .overview h1 {
-    max-width: 100%;
-    font-size: 11.5px;
-  }
-  .overview {
-    gap: 4px;
   }
 }
 
@@ -1801,8 +1584,7 @@ footer {
 
 /* The member remains visibly active even for a single-pixel run or an
    explicitly live session with no trustworthy start time. */
-button.member.working,
-button.member.working:hover {
+.member[data-bot].working {
   color: var(--mint);
   font-weight: 600;
 }
@@ -1988,15 +1770,9 @@ button.member.working:hover {
 }
 .profile-foot {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  justify-content: flex-end;
   border-top: 1px solid var(--rule);
   padding-top: 8px;
-}
-.profile-hint {
-  border-top: 0;
-  padding-top: 0;
 }
 @media (max-width: 360px) {
   #tip.member-card {
@@ -2170,14 +1946,6 @@ button.member.working:hover {
 .folder-count.active {
   color: var(--mint);
 }
-.folder-tag {
-  color: var(--dim);
-}
-.folder-tag .folder-dot {
-  margin-right: 5px;
-  vertical-align: 1px;
-}
-
 /* Pinned needs-you track directly beneath the time scale */
 .track.needs-you-track {
   position: sticky;
@@ -2382,27 +2150,30 @@ button.member.working:hover {
   color: var(--text);
   min-width: 0;
 }
-.pop-bot,
-.ov-bot-link {
+.pop-bot {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
   max-width: 100%;
 }
-.pop-bot > span,
-.ov-bot-link > span {
+.pop-bot > span {
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.pop-title .avatar,
-.topo-name .avatar {
+.pop-title .avatar {
   width: 17px;
   height: 17px;
   border-radius: 5px;
   font-size: 11px;
+}
+.topo-name .avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  font-size: 15px;
 }
 .pop-title .avatar svg,
 .topo-name .avatar svg {
@@ -2478,23 +2249,7 @@ button.member.working:hover {
   text-underline-offset: 2px;
 }
 
-/* Drawer jump button & needs-you drawer list */
-.jump-bot-btn {
-  height: 28px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 550;
-  border: 1px solid color-mix(in srgb, var(--unread) 40%, transparent);
-  background: color-mix(in srgb, var(--unread) 10%, var(--surface));
-  color: var(--unread);
-  white-space: nowrap;
-  flex: none;
-}
-.jump-bot-btn:hover {
-  background: color-mix(in srgb, var(--unread) 18%, var(--surface));
-  color: var(--unread);
-}
+/* Needs-you drawer list */
 .drawer-list {
   display: flex;
   flex-direction: column;
@@ -2790,20 +2545,6 @@ main.timeline-hidden .ov-list {
 #overviewBoard .pop-actions {
   margin-left: auto;
 }
-.ov-bot-link {
-  color: var(--text);
-  font-weight: 550;
-  font-size: 12px;
-  max-width: 100%;
-  justify-content: flex-start;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-}
-.ov-bot-link:hover {
-  color: var(--finished);
-}
 .ov-concur {
   font-size: 10.5px;
   line-height: 15px;
@@ -2877,7 +2618,6 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
   border-bottom: 0;
 }
 .tools-right,
-.topo-bar-meta,
 .topo-key {
   display: flex;
   align-items: center;
@@ -2905,6 +2645,14 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
 #viewSwitch button:hover,
 #filter:hover {
   color: var(--text);
+}
+@media (min-width: 1021px) and (max-width: 1180px) {
+  :lang(en) #tools .legend {
+    gap: 6px;
+  }
+  :lang(en) #tools button {
+    padding-inline: 5px;
+  }
 }
 @media (max-width: 1020px) {
   #tools .range {
@@ -2971,7 +2719,7 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
 }
 @media (max-width: 559px) {
   #tools .legend,
-  .topo-bar-meta {
+  .topo-key {
     flex: 1 0 100%;
     justify-content: space-between;
   }
@@ -3049,6 +2797,53 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
   }
 }
 
+#workflowCurrent {
+  gap: 3px;
+}
+#workflowCurrent svg {
+  width: 10px;
+  height: 10px;
+}
+#workflowCurrent:hover {
+  color: var(--blue);
+  background: var(--lift);
+}
+@media (max-width: 360px) {
+  #workflowCurrent svg {
+    display: none;
+  }
+}
+#tip:has(.workflow-tip) {pointer-events:auto; max-height:var(--segment-room)}
+.workflow-tip {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:6px;
+  margin: 1px 0 4px;
+  width:100%;
+  min-width:0;
+}
+.workflow-tip strong {
+  flex:1 1 0;
+  width:0;
+  min-width:0;
+  font-weight:500;
+  overflow:hidden;
+  white-space:nowrap;
+  text-overflow:ellipsis;
+  color:var(--text);
+}
+.workflow-tip button {
+  flex:none;
+  text-decoration:none;
+  color:var(--blue);
+  background:var(--lift);
+  border:1px solid var(--edge);
+  border-radius:5px;
+  padding:2px 6px;
+}
+.workflow-tip button:hover { border-color:var(--blue) }
+
 /* Shared live status palette for the board and member list */
 #board,
 #tip.member-card {
@@ -3058,7 +2853,7 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
   --green: #34d399;
   --amber: #f59e0b;
   --sky: #60a5fa;
-  --link: #747f91;
+  --link: #8a98ae;
   --caption: #aab4c4;
 }
 :root.light #board,
@@ -3069,10 +2864,11 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
   --green: #0e6849;
   --amber: #8a5300;
   --sky: #1d5fa7;
-  --link: #778498;
+  --link: #626f83;
   --caption: #535f70;
 }
 #topoView {
+  scrollbar-gutter: stable;
   flex: 1 1 0;
   height: 0;
   min-height: 0;
@@ -3091,43 +2887,98 @@ main.timeline-hidden #tools:has(+ #filters[hidden]) {
 main:has(#filters:not([hidden])) #topoView {
   min-height: 164px;
 }
-.topo-bar-meta {
-  container: topo-meta / inline-size;
-  min-width: 0;
-  gap: 12px;
+.topo-key {
+  flex-wrap: wrap;
+  gap: 5px 14px;
+  color: var(--caption);
   font-size: 11.5px;
-  font-variant-numeric: tabular-nums;
+}
+.topo-key > span {
+  display: inline-flex;
+  gap: 5px;
+  align-items: center;
   white-space: nowrap;
 }
-@media (min-width: 560px) {
-  .topo-bar-meta {
-    flex: 1 1 0;
+.topo-key svg {
+  flex: none;
+  width: 22px;
+  height: 14px;
+  color: var(--link);
+  stroke-width: 1.5;
+}
+@media (max-width: 790px) {
+  .topo-key {
+    gap: 5px 8px;
+    font-size: 11px;
+  }
+  .topo-key > span {
+    gap: 3px;
+  }
+  .topo-key svg {
+    width: 18px;
   }
 }
-#topoSummary {
-  overflow: hidden;
-  text-overflow: ellipsis;
+@media (max-width: 340px) {
+  .topo-key {
+    gap: 4px;
+    font-size: 10.5px;
+  }
+  .topo-key svg {
+    width: 16px;
+  }
 }
-.topo-key {
-  flex: none;
-  color: var(--caption);
-  font-size: 11px;
+/* Keep all link labels legible even with a selected filter and longer English controls. */
+@media (max-width: 860px) {
+  :lang(en) .topo-key {
+    gap: 5px 7px;
+    font-size: 11px;
+  }
+  :lang(en) .topo-key > span {
+    gap: 3px;
+  }
+  :lang(en) .topo-key svg {
+    width: 17px;
+  }
 }
-.topo-key span::before {
-  content: '';
-  display: inline-block;
-  width: 13px;
-  margin-right: 4px;
-  border-top: 2px solid var(--green);
-  vertical-align: middle;
+@media (max-width: 749px) {
+  :lang(en) #toggleTimelineBar .ov-toggle-label {
+    display: none;
+  }
+  :lang(en) #toggleTimelineBar {
+    width: 24px;
+  }
 }
-.topo-key span:nth-child(2)::before {
-  border-top: 2px dashed var(--sky);
+@media (max-width: 679px) {
+  :lang(en) .tools-right {
+    gap: 4px;
+  }
+  :lang(en) .tools-right button {
+    padding-inline: 3px;
+    font-size: 10.5px;
+  }
+  :lang(en) #workflowCurrent svg,
+  :lang(en) #filter i {
+    display: none;
+  }
+  :lang(en) .topo-key {
+    font-size: 10.5px;
+    gap: 4px;
+  }
+  :lang(en) .topo-key svg {
+    width: 15px;
+  }
 }
-.topo-key span:last-child::before {
-  border-color: var(--amber);
+@media (max-width: 304px) {
+  :lang(en) .tools-right {
+    gap: 2px;
+  }
+  :lang(en) .tools-right button {
+    padding-inline: 2px;
+  }
+  :lang(en) #toggleTimelineBar {
+    width: 20px;
+  }
 }
-#topoDirBtn,
 .topo-empty button {
   flex: none;
   padding: 0 8px;
@@ -3138,51 +2989,9 @@ main:has(#filters:not([hidden])) #topoView {
   border: 1px solid var(--edge);
   border-radius: 6px;
 }
-#topoDirBtn:hover,
 .topo-empty button:hover {
   background: var(--selected);
   color: var(--text);
-}
-@media (max-width: 810px) {
-  .topo-bar-meta {
-    gap: 6px;
-    font-size: 11px;
-  }
-}
-@container topo-meta (max-width: 420px) {
-  .topo-key {
-    font-size: 10.5px;
-    gap: 4px;
-  }
-  .topo-key span::before {
-    margin-right: 3px;
-    width: 9px;
-  }
-  #topoDirBtn {
-    padding-inline: 5px;
-  }
-}
-@container topo-meta (max-width: 378px) {
-  :lang(en) .topo-key {
-    font-size: 0;
-    gap: 3px;
-  }
-  :lang(en) .topo-key span::before {
-    margin-right: 0;
-  }
-}
-@container topo-meta (max-width: 323px) {
-  .topo-key {
-    font-size: 0;
-    gap: 3px;
-  }
-  .topo-key span::before {
-    margin-right: 0;
-  }
-  #topoDirBtn,
-  #topoSummary {
-    font-size: 10.5px;
-  }
 }
 .topo-empty {
   min-height: 100%;
@@ -3206,7 +3015,7 @@ main:has(#filters:not([hidden])) #topoView {
 .topo-empty button {
   margin-top: 4px;
 }
-.topo-stage {
+.topo-canvas {
   position: relative;
   margin-inline: auto;
   line-height: 1.3;
@@ -3245,13 +3054,19 @@ main:has(#filters:not([hidden])) #topoView {
 .topo-executes {
   color: var(--green);
 }
-.topo-edge-group.topo-chat {
+.topo-edge-group.topo-chat,
+.topo-key .topo-chat {
   color: var(--sky);
   stroke-dasharray: 4 3;
 }
 .topo-executes.paused,
-.topo-edge-group.topo-chat.paused {
+.topo-edge-group.topo-chat.paused,
+.topo-key .topo-chat.paused {
   color: var(--amber);
+}
+.topo-edge-group.topo-chat.idle,
+.topo-key .topo-chat.idle {
+  color: var(--link);
 }
 .topo-edge-group .topo-pulse {
   fill: color-mix(in srgb, currentColor 55%, var(--text));
@@ -3274,6 +3089,52 @@ main:has(#filters:not([hidden])) #topoView {
   border-radius: 7px;
   box-shadow: 0 1px 3px #0f172a0a;
   white-space: nowrap;
+}
+/* Keep close and jump separate buttons, with distinct keyboard targets. */
+.topo-close {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: var(--caption);
+  background: var(--node);
+}
+.topo-close svg {
+  width: 14px;
+  height: 14px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.topo-close:is(:hover, :focus-visible) {
+  background: var(--lift);
+  color: var(--text);
+  outline: 1px solid var(--edge);
+}
+.topo-close:focus-visible {
+  outline: 2px solid var(--blue);
+}
+@media (hover: hover) {
+  .topo-chat:not(:hover, :focus-visible) + .topo-close:not(:hover, :focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+.topo-node[aria-current='true'] {
+  border-color: var(--sky);
+}
+.topo-tab {
+  color: var(--caption);
+  font-size: 10.5px;
+}
+.topo-node[aria-current='true'] .topo-tab {
+  color: var(--sky);
+  font-weight: 600;
+}
+.topo-node[data-status='unread'] {
+  --accent: var(--sky);
+  border-color: color-mix(in srgb, var(--sky) 46%, var(--edge));
 }
 .topo-node[data-status='working'] {
   --accent: var(--green);
@@ -3318,7 +3179,8 @@ main:has(#filters:not([hidden])) #topoView {
   flex: none;
   color: var(--accent);
 }
-.topo-chat .topo-name svg {
+.topo-reply,
+.topo-chat:not([data-status='idle'], [data-status='unknown']) .topo-name svg {
   color: var(--sky);
 }
 .topo-bot .topo-name svg,
@@ -3341,6 +3203,9 @@ main:has(#filters:not([hidden])) #topoView {
   color: var(--accent);
   font-size: 11px;
 }
+.topo-detail > span:first-of-type {
+  flex-shrink: 0;
+}
 .topo-detail .dot {
   width: 5px;
   height: 5px;
@@ -3354,12 +3219,11 @@ main:has(#filters:not([hidden])) #topoView {
   line-height: inherit;
   color: var(--caption);
 }
-.has-topo-focus .topo-node:not(.is-topo-active) {
-  border-color: transparent;
-  background: var(--canvas);
+.has-topo-focus .topo-node:not(.is-topo-active, .topo-compact) {
+  opacity: 0.44;
 }
 .has-topo-focus .topo-edge-group:not(.is-topo-active) {
-  opacity: 0.22;
+  opacity: 0.28;
 }
 .topo-node.is-topo-active {
   border-color: color-mix(in srgb, var(--accent) 65%, var(--edge));
@@ -3367,6 +3231,85 @@ main:has(#filters:not([hidden])) #topoView {
 .topo-edge-group.is-topo-active {
   stroke-width: 2;
 }
+.topo-roster {
+  margin: 8px auto 12px;
+  border-top: 1px solid var(--edge);
+}
+.topo-roster summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  color: var(--caption);
+  cursor: pointer;
+  font-weight: 550;
+  list-style: none;
+}
+.topo-roster summary::-webkit-details-marker {
+  display: none;
+}
+.topo-roster summary svg {
+  width: 13px;
+  height: 13px;
+}
+.topo-roster:not([open]) summary svg {
+  transform: rotate(-90deg);
+}
+.topo-roster summary:hover {
+  color: var(--text);
+}
+.topo-bot.topo-compact {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 8px;
+  gap: 8px;
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+.topo-compact .topo-name > span:last-child {
+  display: block;
+  white-space: nowrap;
+}
+.topo-compact .topo-detail {
+  flex: none;
+  max-width: 46%;
+}
+.topo-compact .topo-detail > .dot,
+.topo-compact .topo-detail > span:first-of-type {
+  display: none;
+}
+.topo-compact .topo-host {
+  max-width: 100%;
+}
+.topo-bot[data-tabs-for]:hover {
+  background: var(--node);
+  border-color: var(--edge);
+}
+.topo-bot.topo-compact .topo-open-count {
+  color: var(--caption);
+  font-size: 11.5px;
+}
+.topo-bot.topo-compact:is(:hover, :focus-visible) .topo-open-count {
+  color: var(--sky);
+}
+.topo-open-count {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  gap: 3px;
+  color: var(--sky);
+  font-size: 10.5px;
+}
+.topo-open-count svg {
+  width: 12px;
+  height: 12px;
+}
+.topo-bot[aria-expanded='false'] .topo-open-count svg {
+  transform: rotate(-90deg);
+}
+.topo-roster summary:focus-visible,
 .topo-node:focus-visible,
 #topoView:focus-visible {
   outline: 2px solid var(--sky);

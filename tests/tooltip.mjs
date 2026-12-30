@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { deflateRawSync } from 'node:zlib'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { chromium } from '../.dev/node_modules/playwright-core/index.mjs'
-import { empty } from '../src/model.ts'
+import { dictionaries } from '../src/i18n.ts'
+import { empty, peerWorkerKey } from '../src/model.ts'
 
 // Use the real timeline projection and hit tests with isolated Beijing-time records.
 const at = (time) => (typeof time === 'number' ? time : Date.parse('2026-12-16T' + time + '+08:00'))
@@ -124,6 +125,24 @@ const live = {
   }
 }
 const peer = { ...book.bots[0], host: 'peer', id: 'peer/echo', name: 'Echo' }
+const peerTitles = [
+  '校对发布说明',
+  '检查 <input> 和按钮的键盘顺序',
+  '复核窄面板中的状态标签、长任务名、主机标识与一小时以上的运行计时'
+]
+const peerRuns = peerTitles.map((_, i) => ({
+  ...branch('worker-' + i, i ? 401 : 3660),
+  bot: peer.id,
+  worker: true
+}))
+const peerLive = {
+  ...empty(),
+  at: now,
+  bots: [peer],
+  hostNames: { peer: 'Windows' },
+  sessions: peerRuns,
+  peerWorkerTitles: Object.fromEntries(peerRuns.map((s, i) => [peerWorkerKey(s), peerTitles[i]]))
+}
 const local = { ...book.bots[0], id: 'local/iris', name: 'Iris' }
 const globalLive = {
   ...live,
@@ -132,7 +151,7 @@ const globalLive = {
   sessions: [
     ...live.sessions,
     { ...branch('build', 627), bot: local.id, worker: true },
-    { ...branch('notes', 134), bot: local.id },
+    { ...branch('notes', 3564), bot: local.id },
     { ...branch('worker', 90), bot: peer.id, worker: true, state: 'blocked' },
     { ...branch('direct', 60), bot: peer.id, state: 'waiting' }
   ],
@@ -141,11 +160,20 @@ const globalLive = {
     {
       bot: local.id,
       uid: 'c',
-      number: 129,
-      chatId: 'design',
+      number: 89,
+      chatId: 'notes',
       group: '',
       title: '检查深浅主题的文字对比度',
       status: 'working'
+    },
+    {
+      bot: local.id,
+      uid: 'd',
+      number: 85,
+      chatId: 'notes',
+      group: '',
+      title: '等待设计稿更新',
+      status: 'waiting'
     }
   ],
   sessionMeta: {
@@ -219,12 +247,19 @@ try {
     window.snapshot = snapshot
     window.orca = {
       locale: 'zh-Hans',
+      on(name, callback) {
+        if (name === 'theme') window.themeChanged = callback
+      },
       plugin: {
         on() {},
         async request(name, payload) {
+          if (name === 'attendance.closeChat') {
+            ;(window.closeCalls ??= []).push(payload)
+            return window.closeResult
+          }
           if (name === 'attendance.jump') {
             window.jump = payload
-            return { ok: true }
+            return window.jumpResult ?? { ok: true }
           }
           if (name !== 'attendance.snapshot') throw Error('unexpected request')
           return window.snapshot
@@ -279,7 +314,8 @@ try {
           ...(el.querySelector('[data-direction="LR"]') ? [] : [el]),
           ...el.querySelectorAll('#tipText, .tip-part, .tip-tags, .tip-summary, .profile-live-list, .profile-live-row, .topo-node')
         ].some((n) => n.scrollWidth > n.clientWidth),
-        singleLine: [...el.querySelectorAll('.tip-time')].every((t) => t.getBoundingClientRect().height < 24),
+        singleLine: [...el.querySelectorAll('.tip-time, .topo-tier, .topo-detail > span:first-of-type, .topo-elapsed')]
+          .every((t) => t.getBoundingClientRect().height < 24 && t.scrollWidth <= t.clientWidth),
         aligned: [...el.querySelectorAll('.tip-part')].every((row) => {
           const time = row.querySelector('.tip-time').getBoundingClientRect()
           const len = row.querySelector('.tip-len').getBoundingClientRect()
@@ -327,7 +363,7 @@ try {
     await page.click('#close')
   }
   async function checkMember(width) {
-    const member = page.locator('button.member')
+    const member = page.locator('.member[data-bot]')
     const card = page.locator('#tip.member-card')
     await member.hover()
     await card.waitFor()
@@ -346,7 +382,7 @@ try {
     await page.evaluate((value) => {
       window.snapshot = value
     }, pack(active))
-    await page.click('#refresh')
+    await refreshPanel(page)
     await target('live').waitFor()
     assert.equal(await member.getAttribute('title'), null)
     assert.ok((await member.getAttribute('aria-label')).includes(profile.name))
@@ -361,10 +397,11 @@ try {
       '已暂停',
       '当前：一组',
       '今日时长',
-      '当前进行中',
-      '点击查看近 30 天工作记录'
+      '当前进行中'
     ])
       assert.ok(text.includes(value), value)
+    assert.doesNotMatch(text, /点击查看近 30 天工作记录/)
+    assert.equal(await page.textContent('.history-hint'), '并发时段只计一次')
     assert.deepEqual(await card.locator('.stats time').allTextContents(), ['00:25:00', '00:05:00'])
     assert.deepEqual(await card.locator('.tag').allTextContents(), [
       ...active.groups.slice(0, 4).map((g) => g.name),
@@ -417,10 +454,9 @@ try {
     assert.ok(await tip.isHidden())
     await member.hover()
     await member.click()
-    await page.getByRole('dialog', { name: 'Bot 详情' }).waitFor()
     assert.ok(await tip.isHidden())
-    assert.match(await page.innerText('#detail'), /近 30 天/)
-    await page.click('#close')
+    assert.equal(await member.evaluate((el) => el.matches('button, [role="button"]')), false)
+    assert.equal(await page.locator('dialog[open]').count(), 0)
     if (width === 673) {
       await page.click('#filter')
       await page.selectOption('#group', 'two')
@@ -435,11 +471,11 @@ try {
     await page.evaluate((value) => {
       window.snapshot = value
     }, pack(book))
-    await page.click('#refresh')
+    await refreshPanel(page)
     await target('middle').waitFor()
   }
   async function checkTopology(width, light) {
-    const member = page.locator('button.member')
+    const member = page.locator('.member[data-bot]')
     const card = page.locator('#tip.member-card')
     const view = page.locator('#topoView')
     const stage = view.locator('.topo-stage')
@@ -450,9 +486,30 @@ try {
       await page.evaluate((value) => {
         window.snapshot = value
       }, pack(snapshot))
-      await page.click('#refresh')
-      await page.locator('#refresh:enabled').waitFor()
+      await refreshPanel(page)
     }
+    await load(peerLive)
+    await member.hover()
+    await card.locator('.profile-live-list').waitFor()
+    assert.deepEqual(await card.locator('.live-name').allTextContents(), peerTitles)
+    assert.equal(await card.locator('.profile-live-row[data-jump-kind], .live-name input').count(), 0)
+    await page.mouse.move(1, 1)
+    await mode('topology').click()
+    assert.equal(await stage.getAttribute('data-direction'), width < 673 ? 'TB' : 'LR')
+    const peerNodes = stage.locator('.topo-node.topo-worker')
+    assert.deepEqual(await peerNodes.locator('.topo-name').allTextContents(), peerTitles)
+    assert.equal(await stage.locator('.topo-edge-group.topo-executes').count(), 3)
+    assert.equal(await stage.locator('.topo-chat, .topo-name input, [data-jump-kind]').count(), 0)
+    assert.equal(await peerNodes.getByText('子任务 · 运行中', { exact: true }).count(), 3)
+    assert.equal(await peerNodes.last().getAttribute('title'), peerTitles[2] + ' · 运行中')
+    await checkTip(view)
+    if (width === 280 || width === 1080) {
+      await page.screenshot({
+        path: '.dev/peer-titles-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
+      })
+    }
+    await mode('gantt').click()
     await load(live)
     await member.hover()
     await card.locator('.profile-live-list').waitFor()
@@ -490,14 +547,53 @@ try {
     )
     await load(globalLive)
     assert.equal(await stage.locator('.topo-bot').count(), 3)
-    assert.equal(await stage.locator('.topo-node').count(), 13)
-    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 10)
+    assert.equal(await stage.locator('.topo-node').count(), 15)
+    assert.equal(await stage.locator('.topo-svg .topo-edge-group path').count(), 14)
     assert.equal(await stage.locator('.topo-pulse animateMotion mpath').count(), 5)
-    assert.equal(await stage.locator('div.topo-node .topo-host').count(), 2)
+    assert.equal(await stage.locator('div.topo-bot .topo-host').count(), 1)
+    assert.equal(await stage.locator('div.topo-node:not(.topo-bot) .topo-host').count(), 2)
     assert.equal(await stage.locator('.paused .topo-pulse').count(), 0)
     assert.equal(await stage.locator('div.topo-worker .topo-name').textContent(), '子任务')
     assert.match(await stage.locator('div.topo-worker .topo-detail').textContent(), /受阻/)
     assert.equal(await stage.locator('div.topo-node[data-jump-kind]').count(), 0)
+    const linkedChat = stage.locator('.topo-chat[data-jump-chat="notes"]')
+    assert.equal(await linkedChat.count(), 1)
+    assert.equal(await linkedChat.locator('.topo-reply').innerText(), '已答复待看')
+    const item = stage.locator('.topo-task').filter({ hasText: '#89' })
+    const targetItem = await item.getAttribute('data-topo-id')
+    const chatId = await linkedChat.getAttribute('data-topo-id')
+    const link = stage.locator(`.topo-edge-group.topo-owns[data-from="${chatId}"][data-to="${targetItem}"]`)
+    assert.equal(await stage.locator(`.topo-owns[data-to="${targetItem}"]`).count(), 2)
+    assert.equal(
+      await stage.locator(`.topo-chat[data-from$="-bot"][data-to="${chatId}"] .topo-pulse`).count(),
+      1
+    )
+    // Pending items stay on their owner chat. Linked workers retain their own arrows.
+    await page.setViewportSize({ width: 825, height: 880 })
+    await page.waitForSelector('.topo-stage[data-direction="LR"]')
+    assert.doesNotMatch(await link.locator('path').getAttribute('d'), / L /)
+    assert.equal(await stage.locator('.topo-chat[data-from$="-bot"] path[d*=" L "]').count(), 0)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"]').count(), 0)
+    assert.equal(await stage.locator('.topo-node[data-status="idle"].topo-chat').count(), 1)
+    // Compare rendered SVG strokes for all six cases in both themes.
+    const samples = await page.evaluate(() => {
+      const style = (el) => {
+        const { stroke, strokeDasharray } = getComputedStyle(el)
+        return [stroke, strokeDasharray]
+      }
+      return ['.topo-executes:not(.paused)', '.topo-chat:not(.paused):not(.idle)', '.topo-chat.idle', '.topo-executes.paused',
+        '.topo-chat.paused', '.topo-owns'].map((kind) => ({
+        sample: style(document.querySelector('.topo-key path' + kind)),
+        edges: [...document.querySelectorAll('.topo-edge-group' + kind + ' path')].map(style)
+      }))
+    })
+    assert.equal(new Set(samples.map((s) => s.sample.join('|'))).size, 6)
+    for (const { sample, edges } of samples) {
+      assert.ok(edges.length)
+      for (const edge of edges) assert.deepEqual(edge, sample)
+    }
+    assert.equal(await stage.locator('.topo-owns path:not([marker-end])').count(), 0)
+    assert.equal(await stage.locator('.topo-edge-group:not(.topo-owns) path[marker-end]').count(), 0)
     const amber = await stage
       .locator('.topo-executes.paused path')
       .evaluate((p) => getComputedStyle(p).stroke)
@@ -507,14 +603,51 @@ try {
         .evaluate((p) => getComputedStyle(p).stroke),
       amber
     )
+    if (width === 280) {
+      // A paired host badge must leave space for the full live label and an hour-long timer.
+      await load({
+        ...globalLive,
+        hostNames: { peer: 'Example workstation with a long label' },
+        sessions: [...globalLive.sessions, { ...branch('remote', 3660), bot: peer.id, worker: true }]
+      })
+    }
     for (const dir of ['LR', 'TB']) {
-      if (dir === 'TB') await page.click('#topoDirBtn')
+      const size = dir === 'TB' ? Math.min(width, 673) : Math.max(width, 825)
+      await page.setViewportSize({ width: size, height: 880 })
       await page.waitForSelector('.topo-stage[data-direction="' + dir + '"]')
-      await checkTip(view)
+      for (const locale of width === 1080 || width === 280 ? ['en', 'zh-Hant', 'zh-Hans'] : ['zh-Hans']) {
+        await page.evaluate((locale) => {
+          window.orca.locale = locale
+          window.themeChanged()
+        }, locale)
+        const dict = dictionaries[locale]
+        const tiers = [dict.topoTierBot, dict.topoTierExec, dict.topoTierTasks]
+        assert.deepEqual(
+          await stage.locator('.topo-tier').allTextContents(),
+          dir === 'LR' ? tiers : [...tiers, ...tiers, ...tiers.slice(0, 2)]
+        )
+        for (const [selector, label] of [
+          ['[data-jump-chat="worker"]', dict.topoWorkerLive],
+          ['.topo-chat[data-jump-chat="notes"]', dict.topoChatLive],
+          ['.topo-chat[data-jump-group]', dict.topoGroupLive]
+        ]) {
+          assert.equal(await stage.locator(selector + ' .topo-detail > span:first-of-type').textContent(), label)
+        }
+        await checkTip(view)
+      }
       assert.ok(
         await stage.evaluate((el) => {
           const rect = el.getBoundingClientRect()
           const nodes = [...el.querySelectorAll('.topo-node')].map((n) => n.getBoundingClientRect())
+          for (const path of el.querySelectorAll('.topo-edge-group path')) {
+            const length = path.getTotalLength()
+            for (let i = 1; i < length; i += 3) {
+              const p = path.getPointAtLength(i)
+              const x = rect.x + p.x,
+                y = rect.y + p.y
+              if (nodes.some((n) => x > n.left && x < n.right && y > n.top && y < n.bottom)) return false
+            }
+          }
           return nodes.every(
             (a, i) =>
               a.left >= rect.left &&
@@ -529,8 +662,280 @@ try {
         })
       )
     }
+    if (width === 280 || width === 1080) {
+      // Two labels can coincide. The tabs, their owning item and a live
+      // turn must converge on the right session without another running row.
+      const namesake = '同名会话 <input>'
+      const tabs = [
+        { bot, sid: 'home', homeChat: true },
+        { bot, sid: 'item', homeChat: false, title: namesake },
+        { bot, sid: 'direct', homeChat: false, title: namesake, current: true }
+      ]
+      const snapshot = {
+        ...live,
+        sessions: [branch('direct', 544)],
+        activeItems: [{ ...live.activeItems[0], status: 'needs_you' }],
+        openChats: tabs
+      }
+      const size = page.viewportSize()
+      await page.setViewportSize({ width: width === 280 ? 280 : 825, height: 800 })
+      await load(snapshot)
+      const current = stage.locator('.topo-chat[aria-current="true"]')
+      assert.equal(await stage.locator('button.topo-chat').count(), 3)
+      assert.equal(await stage.locator('.topo-chat[data-tab]').count(), 3)
+      assert.equal(await stage.locator('.topo-chat[data-status="idle"]').count(), 2)
+      assert.equal(await stage.locator('.topo-elapsed').count(), 1)
+      assert.equal(await stage.locator('.topo-chat input').count(), 0)
+      assert.equal(await current.getAttribute('data-jump-chat'), 'direct')
+      assert.equal(await current.locator('.topo-tab').innerText(), '当前')
+      assert.equal(await stage.locator('[data-tab="open"] .topo-tab').first().innerText(), '已打开')
+      await checkTip(view)
+      await stage.screenshot({
+        path: '.dev/topology-tabs-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
+      })
+      for (const { sid } of tabs) {
+        await stage.locator('.topo-chat[data-jump-chat="' + sid + '"]').click()
+        assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: sid, exact: true })
+      }
+      const task = stage.locator('.topo-task')
+      assert.match(await task.getAttribute('title'), /打开事项所属会话/)
+      await task.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'chat', botId: bot, chatId: 'item', exact: true, itemUid: 'a'
+      })
+      await load({
+        ...snapshot,
+        openChats: [{ ...tabs[0], current: true }, tabs[1]],
+        sessions: [],
+        activeItems: [{ ...snapshot.activeItems[0], chatId: 'home' }]
+      })
+      assert.equal(await current.getAttribute('data-jump-chat'), 'home')
+      assert.equal(await stage.locator('button.topo-chat').count(), 2)
+      await task.focus()
+      await page.keyboard.press('Enter')
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'chat', botId: bot, chatId: 'home', exact: true, itemUid: 'a'
+      })
+      // Switch to a different Bot with two open chats. The first Bot has
+      // four tabs and one running session. Only the foreground tab is current.
+      const primary = [
+        ...tabs.map((t) => ({ ...t, current: false })),
+        { bot, sid: 'fourth', homeChat: false, title: '检查账户额度' }
+      ]
+      const background = [
+        { bot: local.id, sid: 'second-home', homeChat: true },
+        { bot: local.id, sid: 'second', homeChat: false, title: namesake }
+      ]
+      const twoBots = {
+        ...snapshot, bots: [...live.bots, local],
+        openChats: [...primary.map((c) => ({ ...c, current: c.sid === 'fourth' })), ...background]
+      }
+      await load(twoBots)
+      assert.equal(await current.locator('.topo-name').textContent(), '检查账户额度')
+      assert.equal(await stage.locator('button.topo-chat').count(), 4)
+      const switched = {
+        ...twoBots, openChats: [...primary, background[0], { ...background[1], current: true }]
+      }
+      await load(switched)
+      const oldTabs = stage.locator('.topo-chat[data-jump-bot="' + bot + '"]')
+      assert.equal(await stage.locator('button.topo-chat').count(), 6)
+      assert.equal(await oldTabs.count(), 4)
+      assert.deepEqual(await oldTabs.locator('.topo-tab').allTextContents(), Array(4).fill('已打开'))
+      assert.equal(await current.getAttribute('data-jump-chat'), 'second')
+      assert.equal(await stage.locator('.topo-elapsed').count(), 1)
+      await stage.locator('[data-jump-chat="fourth"]').click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'fourth', exact: true })
+      await current.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: local.id, chatId: 'second', exact: true })
+      await view.evaluate((el) => { el.scrollTop = 0 })
+      await checkTip(view)
+      await page.mouse.move(1, 1)
+      await page.screenshot({ path: '.dev/switched-' + width + '-' + (light ? 'light' : 'dark') + '.png' })
+      // A running terminal is not a structured chat. An idle local chat
+      // next to it can be closed only by confirming its exact identity.
+      const terminalId = 'test-tab'
+      const paneKey = terminalId + ':pane'
+      const terminalTitle = 'Run project checks <input>'
+      const idleChat = { bot, sid: 'close-me', homeChat: false, title: namesake }
+      const mixed = {
+        ...snapshot, localAt: now,
+        openChats: [...tabs, idleChat, { bot, sid: terminalId, terminal: true, title: terminalTitle }],
+        terminals: [{ bot, group: '', sid: paneKey, workspace: 'test', state: 'working', at: now - 88000, seen: now }]
+      }
+      await load(mixed)
+      const terminal = stage.locator('[data-jump-kind="terminal"]')
+      assert.equal(await terminal.count(), 1)
+      assert.equal(await terminal.locator('.topo-name').innerText(), terminalTitle)
+      assert.match(await terminal.locator('.topo-detail').innerText(), /独立终端 · 运行中/)
+      assert.equal(await terminal.locator('.topo-elapsed').innerText(), '01:28')
+      assert.equal(await stage.locator('input').count(), 0)
+      await terminal.click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'terminal', botId: bot, paneKey })
+      const btn = stage.locator('.topo-close')
+      const dialog = page.locator('#closeChat')
+      assert.equal(await btn.count(), 1)
+      assert.equal(await btn.getAttribute('data-close-chat'), idleChat.sid)
+      await stage.locator('[data-jump-chat="close-me"]').hover()
+      await btn.click()
+      assert.equal(await dialog.isVisible(), true)
+      assert.match(await dialog.locator('#closeChatTarget').innerText(), /Atlas · 同名会话 <input>/)
+      assert.equal(await dialog.locator('input').count(), 0)
+      assert.equal(await page.evaluate(() => document.activeElement.id), 'cancelChatClose')
+      await page.keyboard.press('Escape')
+      assert.equal(await dialog.isVisible(), false)
+      assert.equal(await page.evaluate(() => window.closeCalls?.length ?? 0), 0)
+      await btn.focus()
+      await page.keyboard.press('Enter')
+      await dialog.locator('#cancelChatClose').click()
+      assert.equal(await page.evaluate(() => window.closeCalls?.length ?? 0), 0)
+      await stage.locator('[data-jump-chat="close-me"]').hover()
+      await btn.click()
+      await dialog.screenshot({
+        path: '.dev/close-chat-' + width + '-' + (light ? 'light' : 'dark') + '.png',
+        animations: 'disabled'
+      })
+      await page.evaluate(() => { window.closeResult = 'viewed' })
+      await dialog.locator('#confirmChatClose').click()
+      await dialog.waitFor({ state: 'hidden' })
+      assert.match(await page.locator('#toast').innerText(), /正在查看/)
+      assert.deepEqual(await page.evaluate(() => window.closeCalls), [{ botId: bot, chatId: 'close-me', confirmed: true }])
+      assert.equal(await btn.count(), 1)
+      await page.evaluate(() => { window.closeResult = 'closed' })
+      await stage.locator('[data-jump-chat="close-me"]').hover()
+      await btn.click()
+      await page.evaluate((snapshot) => { window.snapshot = snapshot }, pack({
+        ...mixed, openChats: mixed.openChats.filter((t) => t.sid !== idleChat.sid)
+      }))
+      await dialog.locator('#confirmChatClose').click()
+      await btn.waitFor({ state: 'detached' })
+      assert.match(await page.locator('#toast').innerText(), /记录已保留/)
+      assert.equal(await page.evaluate(() => window.closeCalls.length), 2)
+      assert.equal(await page.evaluate(() => window.jump.kind), 'terminal')
+      await page.evaluate(() => { window.closeCalls = [] })
+      const remoteHost = 'runtime:00000000-1111-2222-3333-444444444441'
+      const workspace = 'folder:00000000-1111-2222-3333-444444444442'
+      const paired = { ...peer, host: remoteHost, workspace, id: remoteHost + '/' + workspace }
+      const peerTabs = Array.from({ length: 8 }, (_, i) => ({
+        bot: paired.id, sid: '00000000-1111-2222-3333-55555555555' + i, title: namesake, homeChat: false
+      }))
+      const remoteWorker = { ...peerRuns[0], bot: paired.id, sid: '00000000-1111-2222-3333-555555555558' }
+      const runningTab = { ...remoteWorker, worker: false, sid: peerTabs[2].sid }
+      const remotePane = '00000000-1111-2222-3333-666666666666:00000000-1111-2222-3333-777777777777'
+      await load({ ...peerLive, bots: [paired], hostNames: { [remoteHost]: 'Windows' },
+        sessions: [remoteWorker, runningTab], openChats: peerTabs, terminals: [
+          { bot: paired.id, group: '', sid: remotePane, workspace, state: 'done', seen: now }
+        ] })
+      assert.equal(await stage.locator('.topo-worker').count(), 1)
+      assert.equal(await stage.locator('.topo-node[data-tab]').count(), 9)
+      assert.equal(await stage.locator('.topo-elapsed').count(), 2)
+      assert.equal(await stage.locator('.topo-close').count(), 0)
+      assert.equal(await stage.locator('[data-jump-kind]').count(), 10)
+      for (const { sid } of [peerTabs[2], peerTabs[4]]) {
+        await stage.locator('[data-jump-chat="' + sid + '"]').click()
+        assert.deepEqual(await page.evaluate(() => window.jump), {
+          kind: 'chat', botId: paired.id, chatId: sid, exact: true
+        })
+      }
+      await stage.locator('.topo-node.topo-worker').click()
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'chat', botId: paired.id, chatId: remoteWorker.sid
+      })
+      await stage.locator('[data-jump-kind="terminal"]').press('Enter')
+      assert.deepEqual(await page.evaluate(() => window.jump), {
+        kind: 'terminal', botId: paired.id, paneKey: remotePane
+      })
+      await page.evaluate(() => { window.jumpResult = { ok: false, reason: 'paired_failed' } })
+      await stage.locator('[data-jump-chat="' + runningTab.sid + '"]').click()
+      assert.match(await page.locator('#toast').innerText(), /配对主机/)
+      await page.evaluate(() => { delete window.jumpResult })
+      await checkTip(view)
+      // Each quiet Bot gets its own lane. The expanded chats align with the live graph.
+      const quiet = { ...switched, sessions: [], activeItems: [] }
+      await load(quiet)
+      const roster = view.locator('details[data-group="idle"]')
+      const more = roster.locator('[data-tabs-for="' + bot + '"]')
+      const list = roster.locator('.topo-open-list')
+      if (!(await roster.evaluate((el) => el.open))) await roster.locator('summary').click()
+      assert.equal(await more.getAttribute('aria-expanded'), 'false')
+      assert.equal(await list.locator('.topo-chat').count(), 0)
+      const idleRoot = roster.locator('.topo-bot')
+      const rootBefore = await idleRoot.boundingBox()
+      const activeRoot = await stage.locator('.topo-bot').boundingBox()
+      const activeChat = await stage.locator('button.topo-chat').first().boundingBox()
+      assert.equal(rootBefore.x, activeRoot.x)
+      await more.click()
+      assert.equal(await more.getAttribute('aria-expanded'), 'true')
+      assert.equal(await list.locator('.topo-chat').count(), 4)
+      assert.equal(await page.locator('dialog[open]').count(), 0)
+      const links = roster.locator('.topo-edge-group.topo-chat.idle')
+      assert.equal(await links.count(), 4)
+      const rootAfter = await idleRoot.boundingBox()
+      const firstChat = await list.locator('button.topo-chat').first().boundingBox()
+      assert.equal(rootAfter.x, rootBefore.x)
+      assert.equal(firstChat.x, activeChat.x)
+      if (width === 280) assert.ok(firstChat.y >= rootAfter.y + rootAfter.height)
+      else assert.ok(firstChat.x >= rootAfter.x + rootAfter.width)
+      assert.equal(await roster.locator('.topo-pulse,.topo-elapsed').count(), 0)
+      await list.locator('button.topo-chat').first().hover()
+      assert.equal(await roster.locator('.topo-node.is-topo-active').count(), 2)
+      assert.equal(await roster.locator('.topo-edge-group.is-topo-active').count(), 1)
+      assert.equal(await stage.locator('.is-topo-active').count(), 0)
+      assert.equal(await list.locator('input').count(), 0)
+      await list.locator('[data-jump-chat="fourth"]').click()
+      assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'fourth', exact: true })
+      await view.evaluate((el) => { el.scrollTop = 0 })
+      await page.mouse.move(1, 1)
+      await page.screenshot({ path: '.dev/background-tabs-' + width + '-' + (light ? 'light' : 'dark') + '.png' })
+      await load({ ...quiet, openChats: quiet.openChats.filter((c) => c.sid !== 'fourth') })
+      assert.equal(await list.locator('.topo-chat').count(), 3)
+      assert.equal(await view.locator('[data-jump-chat="fourth"]').count(), 0)
+      await more.press('Enter')
+      assert.equal(await more.getAttribute('aria-expanded'), 'false')
+      assert.ok(await more.evaluate((el) => el === document.activeElement))
+      // A full idle roster stays one row per Bot. Opening a large set at the
+      // end reveals the first chat and leaves the other controls unchanged.
+      const others = Array.from({ length: 12 }, (_, i) => ({
+        ...local, id: 'local/quiet-' + i, name: 'Example ' + i
+      }))
+      const manyTabs = others.flatMap((b, i) => Array.from({ length: i === 0 ? 38 : 1 }, (_, j) => ({
+        bot: b.id, sid: 'quiet-' + i + '-' + j, homeChat: !j, title: 'Example chat ' + j
+      })))
+      await load({ ...quiet, bots: [...quiet.bots, ...others], openChats: [...quiet.openChats, ...manyTabs] })
+      const controls = roster.locator('button[data-tabs-for]')
+      assert.equal(await controls.count(), 13)
+      assert.ok(await controls.evaluateAll((els) => {
+        const rows = els.map((e) => e.getBoundingClientRect())
+        return rows.every((r, i) => r.height > 0 && r.height <= 40 && r.left === rows[0].left &&
+          (!i || r.top >= rows[i - 1].bottom))
+      }))
+      const atEnd = controls.last()
+      await view.evaluate((el) => { el.scrollTop = el.scrollHeight })
+      await atEnd.click()
+      const firstVisible = roster.locator('button.topo-chat').first()
+      const bounds = await view.boundingBox()
+      const shown = await firstVisible.boundingBox()
+      assert.ok(shown.y >= bounds.y && shown.y + shown.height <= bounds.y + bounds.height)
+      assert.equal(await roster.locator('[aria-expanded="false"]').count(), 12)
+      await atEnd.click()
+      const largest = roster.locator('[data-tabs-for="local/quiet-0"]')
+      await largest.click()
+      assert.equal(await links.count(), 38)
+      assert.equal(await roster.locator('button.topo-chat').count(), 38)
+      await more.click()
+      assert.equal(await links.count(), 42)
+      await largest.click()
+      assert.equal(await links.count(), 4)
+      assert.equal(await more.getAttribute('aria-expanded'), 'true')
+      await more.click()
+      assert.equal(await links.count(), 0)
+      await roster.locator('summary').click()
+      await page.setViewportSize(size)
+      await load(globalLive)
+      await view.evaluate((el) => { el.scrollTop = 0 })
+    }
     if (width !== 1080) {
-      await page.click('#topoDirBtn')
+      await page.setViewportSize({ width, height: 740 })
       await mode('gantt').click()
       return
     }
@@ -538,13 +943,17 @@ try {
       await page.evaluate(() =>
         ['panel.viewMode', 'panel.topoDir'].map((k) => JSON.parse(localStorage.getItem(k)))
       ),
-      ['topology', 'TB']
+      ['topology', null]
     )
+    // Old direction choices must not lock the new layout on a small screen.
+    await page.evaluate(() => localStorage.setItem('panel.topoDir', JSON.stringify('LR')))
     await page.reload()
     await page.evaluate((on) => document.documentElement.classList.toggle('light', on), light)
     await load(globalLive)
     await page.waitForSelector('.topo-stage[data-direction="TB"]')
-    await page.click('#topoDirBtn')
+    await page.evaluate(() => localStorage.removeItem('panel.topoDir'))
+    await page.setViewportSize({ width: 1080, height: 890 })
+    await page.waitForSelector('.topo-stage[data-direction="LR"]')
     await page.click('#toggleTimelineBar')
     assert.ok(await view.isHidden())
     assert.ok(await page.isVisible('#timelineSummary'))
@@ -553,17 +962,26 @@ try {
     await page.click('#filter')
     await page.click('#toggleTimelineBar')
     await stage.waitFor()
-    await page.setViewportSize({ width: 860, height: 890 })
+    await page.setViewportSize({ width: 825, height: 880 })
     await page.mouse.move(1, 1)
     await page.screenshot({
       path: '.dev/v2-topology-' + (light ? 'light' : 'dark') + '.png',
       animations: 'disabled'
     })
     const worker = stage.locator('[data-jump-chat="worker"]')
+    const cardColors = () =>
+      linkedChat.evaluate((el) => {
+        const css = getComputedStyle(el)
+        return [css.backgroundColor, css.borderColor]
+      })
+    const colors = await cardColors()
     await worker.hover()
     assert.equal(await view.locator('.has-topo-focus .topo-node.is-topo-active').count(), 3)
     assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 2)
     assert.equal(await stage.locator('.topo-chat.is-topo-active').count(), 0)
+    assert.deepEqual(await cardColors(), colors)
+    assert.equal(await linkedChat.evaluate((el) => getComputedStyle(el).opacity), '0.44')
+    assert.equal(await link.evaluate((el) => getComputedStyle(el).opacity), '0.28')
     await stage.evaluate((el) => {
       window.svg = el.querySelector('svg')
     })
@@ -572,23 +990,54 @@ try {
     assert.ok(await stage.evaluate((el) => el.querySelector('svg') === window.svg))
     assert.equal(await stage.locator('.is-topo-active.topo-worker').count(), 1)
     await page.clock.setFixedTime(new Date(now))
+    await linkedChat.hover()
+    assert.equal(await link.evaluate((el) => el.classList.contains('is-topo-active')), true)
+    assert.deepEqual(await stage.locator('.is-topo-active .topo-number').allTextContents(), ['#89', '#85'])
+    await item.hover()
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 4)
+    assert.equal(await stage.locator('.topo-edge-group.is-topo-active').count(), 4)
     await page.mouse.move(1, 1)
-    await stage.locator('[data-open-bot="' + bot + '"]').focus()
+    const botNode = stage.locator('[data-topo-bot="' + bot + '"]')
+    await botNode.focus()
+    assert.equal(await botNode.evaluate((el) => el.matches(':focus.is-topo-active')), true)
     await page.keyboard.press('Tab')
-    assert.equal(await stage.locator('button.topo-task:focus.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('button.topo-worker:focus.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 1)
     assert.equal(await stage.locator('.topo-worker.is-topo-active').count(), 1)
+    const pending = stage.locator('[data-topo-task="85"]')
+    await pending.focus()
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 3)
+    assert.equal(await stage.locator('.topo-node.topo-chat.is-topo-active').count(), 1)
+    assert.equal(await stage.locator('.topo-worker.is-topo-active').count(), 0)
+    await page.evaluate(() => {
+      window.orca.locale = 'en'
+      window.themeChanged()
+    })
+    await stage.locator('[data-topo-task="85"]:focus').waitFor()
+    await page.evaluate(() => {
+      window.orca.locale = 'zh-Hans'
+      window.themeChanged()
+    })
     for (const [selector, expected] of [
       ['[data-jump-chat="worker"]', { kind: 'chat', botId: bot, chatId: 'worker' }],
-      ['[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item' }],
-      ['[data-jump-chat="direct"]', { kind: 'chat', botId: bot, chatId: 'direct' }],
+      ['.topo-task[data-jump-chat="item"]', { kind: 'chat', botId: bot, chatId: 'item', exact: true, itemUid: 'a' }],
+      ['[data-jump-chat="direct"]', { kind: 'chat', botId: bot, chatId: 'direct', exact: true }],
       ['.topo-chat[data-jump-group]', { kind: 'group', groupId: 'one' }]
     ]) {
       await stage.locator(selector).click()
       assert.deepEqual(await page.evaluate(() => window.jump), expected)
     }
-    await stage.locator('[data-open-bot="' + bot + '"]').click()
-    assert.equal(await page.innerText('#detail .name'), 'Atlas')
-    await page.click('#close')
+    async function checkBotLabel(node) {
+      await page.evaluate(() => { window.jump = null })
+      assert.equal(await node.evaluate((el) => el.matches('button, [role="button"], [data-jump-kind]')), false)
+      assert.notEqual(await node.evaluate((el) => getComputedStyle(el).cursor), 'pointer')
+      await node.locator('.avatar').click()
+      await node.locator('.topo-name > span').click()
+      if (await node.evaluate((el) => el.tabIndex === 0)) await node.press('Enter')
+      assert.equal(await page.locator('dialog[open]').count(), 0)
+      assert.equal(await page.evaluate(() => window.jump), null)
+    }
+    await checkBotLabel(botNode)
     await load({ ...live, activeItems: [] })
     assert.equal(await stage.locator('.topo-tier').count(), 2)
     assert.equal(await stage.locator('.topo-edge-group.topo-chat .topo-pulse').count(), 2)
@@ -596,6 +1045,98 @@ try {
     await page.emulateMedia({ reducedMotion: 'reduce' })
     assert.equal(await stage.locator('.topo-pulse:visible').count(), 0)
     await page.emulateMedia({ reducedMotion: 'no-preference' })
+    // A single chat owns all six pending items, including while idle.
+    const pendingBook = {
+      ...live,
+      sessions: [branch('home', 86)],
+      sessionMeta: { home: { title: 'Home' } },
+      activeItems: [
+        '确认验收范围',
+        '选择发布窗口',
+        '确认设计稿',
+        '复核测试结果',
+        '检查发布说明',
+        '确认后续安排'
+      ].map((title, i) => ({
+        bot,
+        uid: 'pending-' + i,
+        number: 106 - i,
+        chatId: 'home',
+        group: '',
+        title,
+        status: 'needs_you'
+      }))
+    }
+    await load(pendingBook)
+    const home = stage.locator('.topo-chat[data-jump-chat="home"]')
+    const root = stage.locator('.topo-bot')
+    assert.equal((await root.boundingBox()).y, (await home.boundingBox()).y)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-bot"]').count(), 0)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-exec-0"]').count(), 6)
+    await home.hover()
+    assert.equal(await stage.locator('.topo-node.is-topo-active').count(), 8)
+    assert.equal(await stage.locator('.topo-task.is-topo-active').count(), 6)
+    const quiet = {
+      ...pendingBook, sessions: [], sessionMeta: {},
+      bots: [...live.bots, local, peer, { ...peer, id: 'peer/offline', name: 'Offline', ok: false }]
+    }
+    await load(quiet)
+    assert.equal(await home.getAttribute('data-status'), 'idle')
+    assert.equal(await home.locator('.topo-name').innerText(), '主聊天')
+    assert.equal(await stage.locator('.topo-tier').nth(1).innerText(), '会话 / 子任务')
+    assert.equal(await stage.locator('.topo-pulse, .topo-elapsed').count(), 0)
+    assert.equal(await stage.locator('.topo-owns[data-from$="-exec-0"]').count(), 6)
+    const idle = view.locator('details[data-group="idle"]')
+    const inactive = idle.locator('summary')
+    assert.equal(await inactive.innerText(), '空闲 Bot（2）')
+    assert.equal(await view.locator('details[data-group="unknown"] summary').innerText(), '待核实 Bot（1）')
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 0)
+    await inactive.focus()
+    await page.keyboard.press('Enter')
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 2)
+    await page.mouse.move(1, 1)
+    await stage.screenshot({
+      path: '.dev/topology-pending-' + (light ? 'light' : 'dark') + '.png',
+      animations: 'disabled'
+    })
+    const entry = { bot, sid: 'home', group: '', key: 'local/home', end: now - 9000, ackAt: 0 }
+    const reply = { ...entry, bot: local.id, sid: 'followup', title: 'Review <input>', key: 'local/check' }
+    const withUnread = { ...quiet, unreadReplies: [entry, reply] }
+    await load(withUnread)
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 1)
+    assert.equal(await inactive.innerText(), '空闲 Bot（1）')
+    assert.equal(await stage.locator('.topo-node.topo-chat').count(), 2)
+    assert.equal(await stage.locator('.topo-node[data-status="unread"]').count(), 2)
+    assert.equal(await stage.locator('.topo-chat input, .topo-pulse, .topo-elapsed').count(), 0)
+    assert.equal(await home.locator('.topo-detail').innerText(), '已答复待看')
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+    await view.evaluate((el) => { el.scrollTop = 0 })
+    await checkTip(view)
+    await view.screenshot({
+      path: '.dev/topology-unread-' + (light ? 'light' : 'dark') + '.png',
+      animations: 'disabled'
+    })
+    for (const result of [{ ok: false, reason: 'failed' }, { ok: true, fallback: 'workspace' }]) {
+      await page.evaluate((r) => { window.jumpResult = r }, result)
+      await home.click()
+      await page.waitForSelector('#toast:visible')
+      assert.equal(await page.innerText('#unreadPill'), '已答复待看 2')
+    }
+    await page.evaluate(() => { delete window.jumpResult })
+    await home.click()
+    await stage.locator('.topo-chat[data-status="idle"]').waitFor()
+    assert.deepEqual(await page.evaluate(() => window.jump), { kind: 'chat', botId: bot, chatId: 'home', exact: true })
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 1')
+    assert.equal(await stage.locator('.topo-task').count(), 6)
+    await stage.locator('[data-jump-chat="followup"]').click()
+    await stage.locator('[data-jump-chat="followup"]').waitFor({ state: 'detached' })
+    assert.equal(await page.innerText('#unreadPill'), '已答复待看 0')
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 2)
+    await load({ ...quiet, activeItems: [] })
+    assert.equal(await stage.count(), 0)
+    assert.equal(await idle.locator('.topo-bot:visible').count(), 3)
+    assert.equal(await idle.locator('button, [tabindex]').count(), 0)
+    await checkBotLabel(idle.locator('[data-topo-bot="local/iris"]'))
     await load(globalLive)
     await page.click('#filter')
     await page.fill('#search', 'Iris')
@@ -713,7 +1254,7 @@ try {
       assert.ok(await tip.isHidden())
 
       await page.evaluate((value) => (window.snapshot = value), pack(example))
-      await page.click('#refresh')
+      await refreshPanel(page)
       await target('lost').waitFor()
       await hover('lost')
       assert.equal(await tip.locator('.tip-host').innerText(), 'Orchid')
@@ -756,7 +1297,7 @@ try {
       await checkTip()
 
       await page.evaluate((value) => (window.snapshot = value), pack(book))
-      await page.click('#refresh')
+      await refreshPanel(page)
       await target('split').first().waitFor()
       await page.click('#filter')
       await page.click('#merge')
@@ -778,7 +1319,7 @@ try {
       await page.clock.setFixedTime(new Date(tomorrow))
       await page.evaluate((value) => (window.snapshot = value), pack(cross))
       await page.click('[data-range="6"]')
-      await page.click('#refresh')
+      await refreshPanel(page)
       await target('night').waitFor()
       await hover('night')
       assert.deepEqual(await ranges(), ['12/16 23:45:00 – 00:20:00'])

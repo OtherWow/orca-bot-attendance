@@ -4,6 +4,7 @@ export const GAP = 32_000
 // The original threshold only applies to legacy observations. Native turns survive
 // a quiet event stream and are checked against the journal, independently of peers.
 export const LOCAL_TTL = 90_000
+export const TERMINAL_TTL = 60_000
 export const PEER_TTL = 155_000
 export const PEER_OFFLINE_TTL = 10 * 60_000
 export const RETENTION = 30 * 86400_000
@@ -14,6 +15,7 @@ export const AVATAR_CHUNK = 576 * 1024
 export const isAvatarEmoji = (value: string) =>
   value.length <= 32 &&
   /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}|[0-9#*]\uFE0F?\u20E3)[\p{Extended_Pictographic}\p{Emoji_Component}]*$/u.test(value)
+export const WORKFLOW_LABEL_BATCH = 16
 export type Bot = {
   id: string
   botId?: string
@@ -55,13 +57,24 @@ export type NeedRecord = {
   end: number
   snoozedUntil?: number
 }
-// Live panel metadata only. Neither collection belongs in the attendance ledger.
+// Live panel metadata only. Never include these collections in the ledger.
+export type OpenChat = {
+  bot: string
+  sid: string
+  homeChat: boolean
+  terminal?: boolean
+  title?: string
+  activeWorkspace?: boolean
+  current?: boolean
+}
 export type BotTask = {
   uid: string
   number: number
   bot: string
   group: string
   chatId: string
+  chatTitle?: string
+  homeChat?: boolean
   status: 'working' | 'needs_you' | 'waiting'
   title?: string
   dispatches?: string[]
@@ -85,6 +98,17 @@ export type UnreadReply = {
 export type State = 'working' | 'done' | 'waiting' | 'blocked'
 export type Point = { state: State; at: number; outcome: string }
 export type Identity = { worker?: boolean; bot: string; sid: string; group: string }
+// A standalone pane is not a journal turn. Its pane key (tab:leaf), not
+// the agent's rotating session ID, identifies the card within a Bot.
+export type Terminal = Identity & {
+  workspace: string
+  sessionId?: string
+  title?: string
+  agent?: string
+  state?: State
+  at: number
+  seen: number
+}
 export type Signal = Identity & Point
 export type Interval = [number, number]
 export type Evidence = {
@@ -113,6 +137,7 @@ export type Sample = {
   groups: Group[]
   folders?: BotFolder[]
   liveOnly?: Identity[]
+  peerWorkerTitles?: Record<string, string>
   signals: Signal[]
   turns: Turn[]
   warnings: string[]
@@ -140,7 +165,10 @@ export type Book = {
   needsYou?: NeedRecord[]
   unreadReplies?: UnreadReply[]
   activeItems?: BotTask[]
+  openChats?: OpenChat[]
+  terminals?: Terminal[]
   sessionMeta?: Record<string, SessionMeta>
+  peerWorkerTitles?: Record<string, string>
   at: number
   warnings: string[]
 }
@@ -153,6 +181,8 @@ export const empty = (): Book => ({
   at: 0,
   warnings: []
 })
+// Older snapshots stored the retention notice alongside actual diagnostics.
+export const isCurrentWarning = (warning: string) => warning !== '仅保留最近 1,800 条记录'
 export const isFolderColor = (value: unknown): value is string =>
   typeof value === 'string' && /^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i.test(value)
 export function botFolderKey(bot: Pick<Bot, 'id' | 'host' | 'botId'>): string {
@@ -186,6 +216,8 @@ export function primaryFolderId(book: FolderBook, bot: Bot): string {
   return botFoldersFor(book, bot)[0]?.id ?? ''
 }
 export const same = (a: Identity, b: Identity) => a.bot === b.bot && a.sid === b.sid
+// Peer Bot ids already include the host. Session ids alone can repeat across machines.
+export const peerWorkerKey = (s: Identity) => s.bot + '/' + s.sid
 export const isWait = (s: string) => s === 'waiting' || s === 'blocked'
 export const validTime = (n: number, now: number) => Number.isSafeInteger(n) && n > 0 && n <= now
 export const origin = ({ bot, sid, group, worker }: Identity) => ({
@@ -213,6 +245,8 @@ export function observe(book: Book, p: Signal, now: number) {
     if (old.at === p.at && !repeat && priority[p.state] <= priority[old.state]) return false
     const gap = old.lost || now - old.seen > ttl(book, old.bot)
     if (repeat && (!gap || p.state === 'done')) {
+      // A stored session may predate worker detection. Keep the original timer.
+      if (p.worker) old.worker = true
       old.seen = now
       old.lost = false
       return true
@@ -354,8 +388,17 @@ export function describe(book: Book, bot: Bot, group: string, now: number) {
   const unclocked = (book.liveOnly ?? []).filter(
     (s) => scoped(s) && now >= s.seen && now - s.seen <= 30_000 && !timed.some((t) => same(t, s))
   )
+  // The runtime can prove present activity but cannot reconstruct terminal
+  // history. Keep these observations out of all duration and pause totals.
+  const terminals = (book.terminals ?? []).filter((s) =>
+    scoped(s) && now >= s.seen && now - s.seen <= TERMINAL_TTL
+  )
+  unclocked.push(...terminals.filter((s) => s.state === 'working'))
   const active: Identity[] = [...timed, ...unclocked]
-  const waiting = here.filter((s) => isWait(s.state) && alive(s))
+  const waiting = [
+    ...here.filter((s) => isWait(s.state) && alive(s)),
+    ...terminals.filter((s) => s.state && isWait(s.state))
+  ]
   const elsewhere = sessions.filter((s) => !scoped(s) && s.state === 'working' && alive(s))
   const stamp = book.native ? (bot.host === 'local' ? book.localAt : book.remoteAt) : book.at
   const unknown =
@@ -419,6 +462,7 @@ export function describe(book: Book, bot: Bot, group: string, now: number) {
     unknown,
     active,
     timed,
+    terminals,
     unclocked,
     waiting,
     elsewhere,
@@ -432,6 +476,18 @@ export function describe(book: Book, bot: Bot, group: string, now: number) {
     today: total(spans, midnight, now)
   }
 }
+// Evaluate the full, unfiltered snapshot. A hidden item or a dismissed
+// unread badge must not turn an occupied tab into a close target.
+export function canCloseTab(book: Book, tab: OpenChat, now: number): boolean {
+  if (tab.terminal || tab.current || tab.homeChat !== false || !tab.bot.startsWith('local/') ||
+      !book.localAt || now < book.localAt || now - book.localAt > LOCAL_TTL) return false
+  const owns = (s: { bot: string; sid: string }) => s.bot === tab.bot && s.sid === tab.sid
+  return !!book.bots.find((b) => b.id === tab.bot && b.host === 'local' && b.ok) &&
+    !book.sessions.some((s) => owns(s) && (s.state !== 'done' || s.worker || s.group)) &&
+    !book.liveOnly?.some(owns) && !book.unreadReplies?.some(owns) &&
+    !book.activeItems?.some((i) => i.bot === tab.bot && i.chatId === tab.sid)
+}
+
 export type Row = ReturnType<typeof describe>
 
 // Both surfaces report the same lower bound. Never infer zero work from

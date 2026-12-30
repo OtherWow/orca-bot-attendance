@@ -1,6 +1,6 @@
 import { checkProbe } from './probe.mjs'
 import { checkRolling } from './three-hours.mjs'
-import { findChrome } from './chrome.mjs'
+import { findChrome, refreshPanel } from './chrome.mjs'
 import { join } from 'node:path'
 import { orcaDataDir, resolvePluginKey } from '../src/entry.ts'
 import { inflateRawSync, deflateRawSync } from 'node:zlib'
@@ -82,8 +82,8 @@ try {
               if (opts.action !== 'check') {
                 return {
                   stage: 'installing',
-                  current: '1.6.4',
-                  version: '1.6.5',
+                  current: '1.7.0',
+                  version: '1.7.1',
                   message: '本地市场目录较旧，正在自动刷新社区目录（约 30–60 秒）…',
                   notes: '',
                   phase: 'refresh-catalog',
@@ -94,9 +94,9 @@ try {
               }
               return {
                 stage: 'available',
-                current: '1.6.4',
-                version: '1.6.5',
-                message: '发现新版本 v1.6.5',
+                current: '1.7.0',
+                version: '1.7.1',
+                message: '发现新版本 v1.7.1',
                 notes: '将通过 Orca 更新插件。如需重新授权，请在 Orca 中审核。'
               }
             }
@@ -113,17 +113,17 @@ try {
   )
   page.on('pageerror', (e) => console.error(e.message))
   await page.goto('https://attendance.invalid/panel.html')
-  assert.equal(await page.innerText('#version'), 'v1.6.4')
+  assert.equal(await page.innerText('#version'), 'v1.7.0')
   assert.equal(await page.locator('[data-view], #list, #blocked, #state option[value="waiting"]').count(), 0)
   const shot = async (name) => page.screenshot({ path: '.dev/' + name + '.png' })
-  const rows = page.locator('button.member')
+  const rows = page.locator('.member[data-bot]')
   await rows.first().waitFor()
   assert.equal(await rows.count(), book.bots.length)
   assert.equal(await rows.locator('.avatar').count(), book.bots.length)
   if (roster.length) {
     const expected = roster.filter((r) => /^(upload|mascot):/.test(r.avatar ?? '')).length
-    await page.waitForFunction((count) => document.querySelectorAll('button.member .avatar').length >= count &&
-      [...document.querySelectorAll('button.member .avatar')].filter(
+    await page.waitForFunction((count) => document.querySelectorAll('.member[data-bot] .avatar').length >= count &&
+      [...document.querySelectorAll('.member[data-bot] .avatar')].filter(
         (el) => getComputedStyle(el, '::after').backgroundImage.startsWith('url(')
       ).length === count, expected, { timeout: 15000 })
     assert.equal(loaded.size, expected)
@@ -138,10 +138,10 @@ try {
     select.add(option)
     return option
   })
-  const header = await page.locator('header').boundingBox()
+  const filters = await page.locator('#filters').boundingBox()
   await page.screenshot({
     path: '.dev/filters-layout-dark.png',
-    clip: { x: 0, y: 0, width: 820, height: Math.ceil(header.y + header.height) }
+    clip: { x: 0, y: 0, width: 820, height: Math.ceil(filters.y + filters.height) }
   })
   await longGroup.evaluate((option) => option.remove())
   await page.click('#filter')
@@ -154,7 +154,7 @@ try {
       return gap === 9 || gap === 16
     })
     const bad = await page.evaluate(() =>
-      ['header', '.actions', '#overviewBoard', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
+      ['#tools', '.tools-right', '#viewSwitch', '#overviewBoard', '.range', '.legend', '#viewport', 'footer', 'body'].filter((s) => {
         const el = document.querySelector(s)
         if (!el) throw new Error('Missing layout element ' + s)
         return el.scrollWidth > el.clientWidth + 1
@@ -198,7 +198,7 @@ try {
   )
   const vertical = await page.locator('#viewport').evaluate((el) => el.scrollHeight - el.clientHeight)
   assert.equal(vertical, 0)
-  await page.click('#refresh')
+  await refreshPanel(page)
   assert.equal(await page.evaluate(() => window.refreshCalls), 1)
   await page.click('#zoom')
   const before = await rows.first().boundingBox()
@@ -233,14 +233,16 @@ try {
   await page.click('#filter')
   await shot('group')
   await rows.first().click()
-  await page.locator('dialog[open]').waitFor()
-  await shot('detail')
-  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('dialog[open]').count(), 0)
+  assert.equal(await rows.count(), g.members.length)
+  await rows.first().tap()
+  assert.equal(await page.locator('dialog[open]').count(), 0)
   const remote = book.groups.find((g) => !g.complete)
   if (remote) {
     await page.click('#filter')
     await page.selectOption('#group', remote.id)
-    assert.match(await page.innerText('#notice'), /未同步/)
+    assert.equal(await page.locator('#notice').count(), 0)
+    assert.equal(await page.innerText('#empty button'), '查看该主机全部 Bot')
     await page.click('#empty button')
     assert.equal(await rows.count(), book.bots.filter((b) => b.host === remote.host).length)
   }

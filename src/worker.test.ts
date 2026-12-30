@@ -35,13 +35,19 @@ import {
   parseSessionAcks,
   readActiveItems,
   readWorkerContexts,
+  focusLocalTerminal,
+  focusPairedTab,
+  type PairedTab,
+  closeLocalBotChat,
+  type CloseChatStatus,
+  type OrcaCliRunner,
   reopenLocalBotChat,
   type Inputs,
   sessionFromPane,
   sidebarHost
 } from './source.ts'
 import { computeUnreadReplies } from './native.ts'
-import { layoutNeeds } from './timeline.ts'
+import { layoutNeeds, workflowTipLabels } from './timeline.ts'
 import { encode, persistable, restore, start, fromEvent } from './worker.ts'
 import { buildBotTopology, buildGlobalTopology, layoutGlobalTopology } from './topology.ts'
 
@@ -89,6 +95,97 @@ function run() {
   return b
 }
 const row = (b: Book, now: number, group = '') => describe(b, b.bots[0], group, now)
+test('live workflow labels survive ticks, a slow refresh, lookup failure and locale changes', () => {
+  const labels = workflowTipLabels()
+  const zh = createI18n('zh-Hans')
+  const lookup = (at: number) => labels.begin('live', ['live'], at)
+  const first = lookup(0)!
+  assert.equal(labels.text('live', zh), '…')
+  assert.equal(lookup(1000), undefined)
+  first.apply(0, [{ basis: 'time', choices: [{ number: 12, title: 'Review' }] }])
+  first.finish(1200)
+  for (const at of [2000, 3000, 4000]) {
+    assert.equal(lookup(at), undefined)
+    assert.equal(labels.text('live', zh), '时间推断 · #12 Review')
+  }
+  const refresh = lookup(7000)!
+  assert.equal(lookup(14000), undefined)
+  assert.equal(labels.text('live'), 'Time-inferred · #12 Review')
+  refresh.finish(15000)
+  assert.equal(labels.text('live', zh), '时间推断 · #12 Review')
+})
+
+test('a dense tip keeps all active workflow titles and releases excess cache entries on close', () => {
+  const labels = workflowTipLabels()
+  const keys = Array.from({ length: 65 }, (_, i) => 'piece-' + i)
+  const matches = keys.map((title, number) => ({ basis: 'turn', choices: [{ number, title }] }))
+  for (const at of [0, 6000]) {
+    const request = labels.begin(keys[0], keys, at)!
+    for (let i = 0; i < keys.length; i += 16) {
+      request.apply(i, matches.slice(i, i + 16))
+      assert.equal(labels.text(keys[i]), '#' + i + ' ' + keys[i])
+      assert.equal(labels.begin(keys[0], keys, at + 6000), undefined)
+    }
+    request.finish(at + 100)
+    keys.forEach((key, i) => assert.equal(labels.text(key), '#' + i + ' ' + key))
+  }
+  labels.cancel()
+  assert.equal(labels.text(keys[0]), '…')
+  assert.equal(labels.text(keys[1]), '#1 piece-1')
+})
+
+test('switching after only the first workflow batch always bounds cached titles', () => {
+  const labels = workflowTipLabels()
+  const seen: string[] = []
+  const matches = Array.from({ length: 16 }, (_, number) => ({
+    basis: 'turn', choices: [{ number, title: 'Review' }]
+  }))
+  for (let i = 0; i < 128; i++) {
+    const keys = Array.from({ length: 17 }, (_, j) => i + '-' + j)
+    const request = labels.begin(keys[0], keys, i)!
+    request.apply(0, matches)
+    seen.push(...keys.slice(0, 16))
+    assert.equal(labels.text(keys[15]), '#15 Review')
+    assert.equal(labels.text(keys[16]), '…')
+    assert.equal(seen.filter((key) => labels.text(key) !== '…').length, Math.min(64, seen.length))
+    // The pointer moves before the second batch or finish can run.
+  }
+  const oldest = seen[seen.length - 64]
+  const next = [...matches.map((_, i) => 'new-' + i), oldest]
+  labels.begin(next[0], next, 200)!.apply(0, matches)
+  assert.equal(labels.text(oldest), '#0 Review', 'a later batch still needs this cached title')
+  assert.equal(labels.text(seen[seen.length - 63]), '…')
+})
+
+test('workflow labels show chat titles without a synthetic item number', () => {
+  const labels = workflowTipLabels()
+  labels.begin('chat', ['chat'], 0)!.apply(0, [
+    { basis: 'session', choices: [{ kind: 'chat', number: 0, title: 'Review' }] }
+  ])
+  assert.equal(labels.text('chat'), 'Review')
+})
+
+test('workflow label replies cannot cross pieces or overwrite a reopened target', () => {
+  const labels = workflowTipLabels()
+  const late = labels.begin('a', ['a'], 0)!
+  const other = labels.begin('b', ['b'], 100)!
+  assert.equal(late.current(), false)
+  assert.equal(labels.text('b'), '…')
+  other.apply(0, [{ basis: 'session', choices: [] }])
+  other.finish(200)
+  assert.equal(labels.text('b'), 'No linked workflow')
+  const newer = labels.begin('a', ['a'], 300)!
+  newer.apply(0, [{ basis: 'turn', choices: [{ number: 13, title: 'Follow up' }] }])
+  newer.finish(400)
+  late.apply(0, [{ basis: 'session', choices: [] }])
+  late.finish(500)
+  assert.equal(labels.text('a'), '#13 Follow up')
+  const merged = labels.begin('a', ['a', 'b'], 600)!
+  labels.cancel()
+  assert.equal(merged.current(), false)
+  assert.equal(labels.text('a'), '#13 Follow up')
+})
+
 test('exact group member, idle peer and ordinary pane isolation', () => {
   const b = run()
   assert.equal(b.groups[0].members.length, 2)
@@ -363,6 +460,33 @@ function native(start = t, end = 0, uid = '1/3'): LocalTurn {
 function local(b: Book, ts: LocalTurn[], now: number) {
   syncLocal(b, { ...input(), turns: ts, page: null }, now)
 }
+test('native and legacy history keep all records past the old 1800 limit without a retention warning', () => {
+  const history = Array.from({ length: 1805 }, (_, i) => {
+    const end = t - (1804 - i) * 1000
+    return span(end - 500, end)
+  })
+  const newest = history.slice().reverse()
+  for (const native of [true, false]) {
+    const b = { ...empty(), history: history.slice() }
+    if (native) local(b, [], t)
+    else apply(b, assemble(input(), t), t)
+    assert.equal(b.history.length, 1805)
+    assert.deepEqual(b.history, newest)
+    assert.deepEqual(b.warnings, [])
+
+    const missing = { ...input(), members: null }
+    if (native) syncLocal(b, missing, t)
+    else apply(b, assemble(missing, t), t)
+    assert.deepEqual(b.history, newest)
+    assert.deepEqual(b.warnings, [native ? '本机群成员名册未同步' : '本机群名册不可用'])
+  }
+})
+test('restore drops only the old retention notice from saved warnings', async () => {
+  const { deflateRawSync } = await import('node:zlib')
+  const saved = { ...empty(), warnings: ['本机轮次记录已截断', '仅保留最近 1,800 条记录'] }
+  const restored = restore(deflateRawSync(JSON.stringify(saved)).toString('base64'))
+  assert.deepEqual(restored.warnings, ['本机轮次记录已截断'])
+})
 test('accepted and requested are not separate turns; only exact opener and endpoint links migrate', () => {
   const b = empty()
   b.history = [
@@ -1550,7 +1674,10 @@ import { pathToFileURL } from 'node:url'
 // source.ts captures the data directory at import time. Load fresh modules for
 // each temporary profile and restore env before starting any worker.
 async function loadProfileModules(home: string, dataDir: string) {
-  for (const file of ['source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts'])
+  for (const file of [
+    'source.ts', 'worker.ts', 'model.ts', 'native.ts', 'entry.ts', 'update.ts', 'i18n.ts', 'locales.ts',
+    'workflow-worker.ts', 'workflow-server.ts', 'workflow-data.ts', 'workflow-trace.ts', 'workflow-evidence.ts', 'workflow-model.ts'
+  ])
     await copyFile(new URL(file, import.meta.url), join(home, file))
   const prevHome = process.env.HOME
   const prevProfile = process.env.USERPROFILE
@@ -2024,6 +2151,22 @@ test('independent work needs both dispatched identities, host, workspace and val
     assert.equal(attachWorkers(p, remoteHost, [l]).size, 0)
   }
   assert.equal(attachWorkers(linked('done', t, 'working', t + 5), 'local', [binding]).size, 0)
+})
+test('only a verified independent dispatch contributes a paired worker title', () => {
+  const b = empty()
+  const p = linked('done', t, 'working', t + 5)
+  p.outside![0].taskTitle = 'Verify the release'
+  assert.equal(attachWorkers(p, remoteHost, [{ ...binding, parent: other }]).size, 0)
+  syncPeers(b, p, t + 10)
+  assert.equal(b.peerWorkerTitles, undefined)
+  assert.equal(attachWorkers(p, remoteHost, [binding]).size, 1)
+  syncPeers(b, p, t + 20)
+  const lane = buildBotTopology(row(b, t + 20), b, '', t + 20)!
+  assert.deepEqual(
+    lane.execs.map((e) => [e.kind, e.name]),
+    [['worker', 'Verify the release']]
+  )
+  assert.equal(persistable(b).peerWorkerTitles, undefined)
 })
 test('two parent turns and one overlapping dispatch stay one Bot until final settlement', () => {
   const b = empty()
@@ -2867,6 +3010,207 @@ test('in-memory CLI projections match closed schemas including Windows group pat
   assert.equal(pulse[1].kind, 'terminal')
 })
 
+function peerWorktreeSample(host: string, titles: string[], parent = solo) {
+  const pane = (id: string) => 'structured-agent-session-' + id + ':11'
+  const agent = (id: string) => ({
+    orcaSessionId: id,
+    paneKey: pane(id),
+    agentType: 'codex',
+    mainAgent: { state: 'working', stateStartedAt: t },
+    prompt: 'excluded prompt',
+    lastAssistantMessage: 'excluded reply',
+    toolInput: 'excluded tool input'
+  })
+  return projectWorktreePage({
+    ok: true,
+    result: {
+      hostScope: { hostIds: [host], omittedHostIds: [] },
+      truncated: false,
+      worktrees: [
+        {
+          hostId: host,
+          worktreeId: 'folder:peer',
+          bot: 'Peer',
+          botHome: true,
+          agents: [{ ...agent(solo), mainAgent: { state: 'done', stateStartedAt: t } }]
+        },
+        ...titles.map((taskTitle, i) => ({
+          hostId: host,
+          worktreeId: 'repo::C:/example/project-' + i,
+          workspaceKind: 'git',
+          bot: 'Peer',
+          botOwner: { originChatSessionId: solo },
+          agents: [
+            {
+              ...agent(testId(i + 7)),
+              parentPaneKey: pane(parent),
+              taskTitle,
+              conversationName: 'excluded chat label',
+              displayName: 'excluded display name'
+            }
+          ]
+        }))
+      ]
+    }
+  })
+}
+
+test('paired workspace tabs include idle chats beside the active worker, across local reads and closures', async () => {
+  const p = peerWorktreeSample('local', ['Run checks'])
+  const home = p.rows[0]
+  const chats = Array.from({ length: 8 }, (_, i) => {
+    const chatId = testId(i)
+    return {
+      orcaSessionId: chatId, paneKey: chat(chatId, 'done', t).pane, conversationName: 'Window ' + i,
+      mainAgent: { state: 'done', stateStartedAt: t }, prompt: 'excluded', lastAssistantMessage: 'excluded'
+    }
+  })
+  const tabs = projectWorktreePage({ ok: true, result: {
+    hostScope: { hostIds: ['local'], omittedHostIds: [] }, truncated: false,
+    worktrees: [{ hostId: 'local', worktreeId: home.id, bot: home.bot, botHome: true,
+      agents: [
+        ...chats, { ...chats[0], orcaSessionId: testId(8), parentPaneKey: chats[1].paneKey, paneKey: chat(testId(8), 'done', t).pane,
+          conversationName: 'excluded' },
+        { ...chats[0], orcaSessionId: sid, paneKey: pane, conversationName: 'excluded' }
+      ] }]
+  } })
+  // The dispatched agent must have a different identity from its parent and all tabs.
+  Object.assign(p.rows[1].agents[0], { sid: testId(9), pane: chat(testId(9), 'working', t).pane })
+  p.rows[0] = tabs.rows[0]
+  assert.equal(JSON.stringify(p).includes('excluded'), false)
+  const data = await collectPage(
+    async () => ({ hosts: ['local'], partial: false, omitted: [remoteHost], rows: [] }),
+    async () => [{ id: solo, name: 'Paired' }], async () => p
+  )
+  const b = empty()
+  const graph = () => buildGlobalTopology(b.bots.map((v) => describe(b, v, '', b.at)), b, '', b.at)
+  syncPeers(b, data, t + 10)
+  const bot = b.bots[0]
+  const top = graph()
+  assert.equal(top.lanes.length, 1)
+  assert.equal(top.lanes[0].execs.length, 9)
+  assert.equal(top.lanes[0].execs.filter((n) => n.tab === 'open').length, 8)
+  assert.equal(top.lanes[0].execs.filter((n) => n.kind === 'worker').length, 1)
+  assert.ok(top.lanes[0].execs.every((n) => n.jump?.kind === 'chat' && n.jump.botId === bot.id && !n.closable))
+  assert.equal(top.lanes[0].bot.activeCount, 1)
+  assert.equal(persistable(b).openChats, undefined)
+  syncLocal(b, { ...input(), openChats: [{ bot: a.bot, sid: solo, homeChat: true }] }, t + 20)
+  assert.equal(b.openChats!.length, 9)
+  const homeRows = data.rows.find((w) => w.home)!.agents
+  Object.assign(homeRows[0], { state: 'working', at: t + 25, tabTitle: 'Renamed' })
+  syncPeers(b, data, t + 30)
+  const sameTab = graph().lanes[0].execs.filter((n) => n.name === 'Renamed')
+  assert.equal(sameTab.length, 1)
+  assert.equal(sameTab[0].status, 'working')
+  assert.deepEqual(sameTab[0].jump, { kind: 'chat', botId: bot.id, chatId: testId(0) })
+  assert.equal(sameTab[0].tab, 'open')
+  assert.equal(buildGlobalTopology([describe(b, bot, 'other', b.at)], b, 'other', b.at).lanes.length, 0)
+  homeRows.splice(0, 1)
+  for (const w of data.rows) for (const s of w.agents) Object.assign(s, { state: 'done', at: t + 40 })
+  syncPeers(b, data, t + 50)
+  assert.equal(graph().lanes.length, 0)
+  assert.equal([...graph().idle, ...graph().unknown].find((v) => v.botId === bot.id)?.openTabs?.length, 7)
+  syncPeers(b, null, t + 60)
+  assert.equal(b.openChats!.length, 1)
+  assert.equal(b.openChats![0].bot, a.bot)
+})
+
+test('paired Bot worktrees keep three distinct live tasks and their titles across local refreshes', async () => {
+  const titles = ['Review  filters', 'Run\nchecks', 'Verify UI']
+  const page = await collectPage(
+    async () => ({ hosts: ['local'], omitted: [remoteHost], partial: false, rows: [] }),
+    async () => [{ id: solo, name: 'Example Windows' }],
+    async () => peerWorktreeSample('local', titles)
+  )
+  assert.equal(JSON.stringify(page).includes('excluded'), false)
+  const b = empty()
+  const topology = () => {
+    const bot = b.bots.find((x) => x.host === remoteHost)!
+    return buildBotTopology(describe(b, bot, '', b.at), b, '', b.at)!
+  }
+  syncPeers(b, page, t + 400)
+  const first = topology()
+  assert.equal(first.bot.activeCount, 3)
+  assert.deepEqual(
+    first.execs.map((e) => e.name),
+    ['Review filters', 'Run checks', 'Verify UI']
+  )
+  assert.ok(first.execs.every((e) => e.kind === 'worker' && e.since === t && e.jump?.kind === 'chat'))
+  assert.equal(new Set(first.execs.map((e) => e.id)).size, 3)
+  syncLocal(b, dispatchedInput(), t + 500)
+  assert.deepEqual(topology().execs, first.execs)
+  assert.equal(b.sessionMeta![uid].title, 'Private worker')
+  const { deflateRawSync } = await import('node:zlib')
+  for (const saved of [persistable(b), restore(deflateRawSync(JSON.stringify(b)).toString('base64'))]) {
+    assert.equal(JSON.stringify(saved).includes('Review filters'), false)
+  }
+  syncPeers(b, peerWorktreeSample(remoteHost, ['Renamed', '', 'x'.repeat(100)]), t + 600)
+  assert.deepEqual(
+    topology().execs.map((e) => e.name),
+    ['Renamed', 'Worker', 'x'.repeat(80)]
+  )
+  syncPeers(b, null, t + 700)
+  assert.equal(JSON.stringify(b).includes('Renamed'), false)
+})
+
+test('paired titles follow pending workers and disappear on settlement', () => {
+  const b = empty()
+  const p = peerWorktreeSample(remoteHost, ['Verify UI'])
+  syncPeers(b, p, t + 10)
+  const agent = p.rows[1].agents[0]
+  Object.assign(agent, { state: 'waiting', at: t + 20 })
+  syncPeers(b, p, t + 30)
+  const waiting = buildBotTopology(row(b, t + 30), b, '', t + 30)!
+  assert.equal(waiting.execs[0].name, 'Verify UI')
+  assert.equal(waiting.execs[0].status, 'waiting')
+  Object.assign(agent, { state: 'done', at: t + 40 })
+  syncPeers(b, p, t + 50)
+  assert.equal(b.peerWorkerTitles, undefined)
+  assert.equal(buildBotTopology(row(b, t + 50), b, '', t + 50), null)
+  assert.equal(JSON.stringify(b).includes('Verify UI'), false)
+})
+
+test('a title alone or a mismatched parent cannot turn a chat into a worker', () => {
+  const b = empty()
+  const invalid = peerWorktreeSample(remoteHost, ['Wrong owner'], other)
+  syncPeers(b, invalid, t + 10)
+  const first = buildBotTopology(row(b, t + 10), b, '', t + 10)!
+  assert.equal(first.execs[0].kind, 'chat')
+  assert.equal(JSON.stringify(first).includes('Wrong owner'), false)
+  // A pre-upgrade ledger may already contain this exact active session.
+  syncPeers(b, peerWorktreeSample(remoteHost, ['Confirmed task']), t + 20)
+  const fixed = buildBotTopology(row(b, t + 20), b, '', t + 20)!
+  assert.equal(fixed.execs.length, 1)
+  assert.equal(fixed.execs[0].kind, 'worker')
+  assert.equal(fixed.execs[0].name, 'Confirmed task')
+  assert.equal(fixed.execs[0].since, t)
+})
+
+test('peer task names cannot cross hosts even when Bot, workspace and session ids match', () => {
+  const second = 'runtime:' + uid
+  const firstPage = peerWorktreeSample(remoteHost, ['From A'])
+  const secondPage = peerWorktreeSample(second, ['From B'])
+  const b = empty()
+  syncPeers(
+    b,
+    { ...firstPage, hosts: [remoteHost, second], rows: [...firstPage.rows, ...secondPage.rows] },
+    t
+  )
+  const lanes = buildGlobalTopology(
+    b.bots.map((bot) => describe(b, bot, '', t)),
+    b,
+    '',
+    t
+  ).lanes
+  assert.equal(lanes.length, 2)
+  for (const lane of lanes) {
+    assert.equal(lane.execs[0].name, lane.bot.host === remoteHost ? 'From A' : 'From B')
+    assert.deepEqual(lane.execs[0].jump, {
+      kind: 'chat', botId: lane.bot.host + '/folder:peer', chatId: testId(7)
+    })
+  }
+})
+
 test('querySqlite executes read-only WAL queries with json_each, ->> and Windows workspace bindings', async () => {
   await withTempDir(async (tmp) => {
     const dbPath = path.join(tmp, 'sample.db')
@@ -3221,6 +3565,927 @@ test('oversized history snapshots remain readable and keep the most recent turns
   assert.equal(saved.history.at(-1)?.uid, String(saved.history.length - 1))
   assert.equal(saved.sessions.length, book.sessions.length)
   assert.ok(saved.warnings.includes('快照大小受限，已省略部分较早记录'))
+})
+
+test('confirmed local deletion retires the roster and active references but preserves work history', async () => {
+  const b = empty()
+  const x = input()
+  const item = { uid: 'one', botId: 'b', chatId: solo, number: 1 }
+  x.needsYou = [{ ...item, start: t, end: 0 }]
+  x.activeItems = [{ ...item, status: 'needs_you' }]
+  x.turns = [{ ...native(), sid: solo, convName: 'private' }]
+  x.openChats = [{ bot: a.bot, sid: solo, homeChat: true }]
+  syncLocal(b, x, t)
+  b.history = [span(t - 5000, t - 3000)]
+  b.pauses = [span(t - 3000, t - 2000)]
+  b.liveOnly = [{ ...a, seen: t }]
+  b.unreadReplies = [{ ...a, key: 'reply', end: t, ackAt: 0 }]
+  const peer = { ...b.bots[0], host: 'peer', id: 'peer/b' }
+  b.bots.push(peer)
+  const remaining = x.roster!.slice(1)
+  const snapshot = { ...x, roster: remaining, turns: null, openChats: undefined }
+  for (const data of [{ ...snapshot, roster: null }, { ...snapshot, rosterPartial: true }]) {
+    syncLocal(b, data, t + 1)
+    assert.equal(b.bots.length, 3)
+    assert.equal(b.sessions.length, 1)
+    assert.equal(b.needsYou?.length, 1)
+  }
+  syncLocal(b, { ...snapshot, rosterPartial: true, turns: [] }, t + 2)
+  assert.equal(b.bots.find((bot) => bot.id === a.bot)?.ok, false)
+  syncLocal(b, x, t + 3)
+  assert.ok(b.sessions.length && b.sessionMeta?.[solo] && b.groups[0].members.includes(a.bot))
+  syncLocal(b, snapshot, t + 4)
+  assert.deepEqual(b.bots.map((bot) => bot.id), ['local/c', peer.id])
+  assert.deepEqual(b.groups[0].members, ['local/c'])
+  assert.equal(b.sessionMeta?.[solo], undefined)
+  for (const rows of [b.sessions, b.needsYou, b.activeItems, b.unreadReplies, b.liveOnly, b.openChats])
+    assert.equal(rows?.length ?? 0, 0)
+  syncLocal(b, { ...snapshot, turns: x.turns }, t + 5)
+  assert.deepEqual(b.bots.map((bot) => bot.id), ['local/c', peer.id])
+  assert.equal(b.sessions.length + b.needsYou!.length + b.activeItems!.length, 0)
+  assert.equal(statusBarSummary(b, t + 5, { host: 'local' }).total, 1)
+  const { deflateRawSync } = await import('node:zlib')
+  const restored = restore(deflateRawSync(JSON.stringify(persistable(b))).toString('base64'))
+  assert.deepEqual(restored.bots.map((bot) => bot.id), ['local/c', peer.id])
+  assert.deepEqual(restored.history, [span(t - 5000, t - 3000)])
+  assert.deepEqual(restored.pauses, b.pauses)
+  syncLocal(restored, { ...snapshot, turns: [], roster: [] }, t + 6)
+  assert.deepEqual(restored.bots.map((bot) => bot.id), [peer.id])
+})
+
+test('absent, broken or partially readable roster documents do not certify deletion', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const sample = { id: 'b', hostId: 'local', folderWorkspaceId: testId(1) }
+    const read = source.localReader()
+    assert.equal((await read(true)).rosterPartial, true)
+    put.run('bots', JSON.stringify([sample]))
+    assert.equal((await read(true)).rosterPartial, false)
+    const invalid = ['{', '{}', '[null]', '[{}]', '[1]', '[{"hostId":12}]', '[{"hostId":"local","id":"bad"}]']
+    for (const bad of invalid) {
+      put.run('botsNewerAgents', bad)
+      const partial = await read(true)
+      assert.equal(partial.rosterPartial, true)
+      assert.deepEqual(partial.roster?.map((b) => b.id), ['b'])
+    }
+    put.run('botsNewerAgents', '[]')
+    put.run('bots', JSON.stringify([{ ...sample, hostId: 'remote' }]))
+    const remoteOnly = await read(true)
+    assert.equal(remoteOnly.rosterPartial, false)
+    assert.deepEqual(remoteOnly.roster, [])
+    put.run('bots', '[]')
+    const empty = await read(true)
+    assert.equal(empty.rosterPartial, false)
+    assert.deepEqual(empty.roster, [])
+  })
+})
+
+test('all local Bot workspaces retain their tabs but only the foreground selection is current', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT OR REPLACE INTO profile_state_documents VALUES (?, ?)')
+    const workspace = 'folder:' + testId(1), other = 'folder:' + testId(2)
+    put.run('bots', JSON.stringify([
+      { id: 'b', name: 'A', hostId: 'local', folderWorkspaceId: testId(1), chatSessionId: solo },
+      { id: 'c', name: 'B', hostId: 'local', folderWorkspaceId: testId(2) }
+    ]))
+    const tab = (id: string, worktreeId = workspace) => ({
+      contentType: 'agent-session', worktreeId, executionHostId: 'local',
+      id: 'structured-agent-session-' + id, entityId: id, label: 'Private tab', unrelated: 'ignored'
+    })
+    const selected = { ...tab(testId(7)), customLabel: 'Renamed   tab' }
+    const ws = {
+      activeWorkspaceKey: workspace,
+      activeWorktreeId: other,
+      activeTabIdByWorktree: { [workspace]: selected.id },
+      unifiedTabs: {
+        [workspace]: [
+          { ...tab(solo), label: 'Home' }, tab(testId(8)), selected, tab(testId(7)),
+          { ...tab(testId(4)), contentType: 'room' }, { ...tab(testId(5)), contentType: 'editor' },
+          { ...tab(testId(3)), executionHostId: 'peer' }, tab(testId(2), other), tab('invalid')
+        ],
+        [other]: [tab(testId(9), other)]
+      }
+    }
+    const set = (value: unknown) => put.run('workspaceSession', JSON.stringify(value))
+    set(ws)
+    const read = source.localReader()
+    const data = await read(true)
+    const front = [
+      { bot: a.bot, sid: solo, homeChat: true },
+      { bot: a.bot, sid: testId(8), homeChat: false, title: 'Private tab' },
+      { bot: a.bot, sid: testId(7), homeChat: false, title: 'Renamed tab' }
+    ]
+    const back = { bot: 'local/c', sid: testId(9), homeChat: false, title: 'Private tab' }
+    assert.deepEqual(data.openChats, [
+      ...front.map((chat, i) => ({ ...chat, activeWorkspace: true, ...(i === 2 ? { current: true } : {}) })),
+      back
+    ])
+    const b = empty()
+    syncLocal(b, { ...data, turns: [] }, t)
+    assert.deepEqual(b.openChats, data.openChats)
+    const { deflateRawSync } = await import('node:zlib')
+    assert.equal('openChats' in persistable(b), false)
+    assert.equal('openChats' in restore(deflateRawSync(JSON.stringify(b)).toString('base64')), false)
+    set({ ...ws, activeWorkspaceKey: undefined, activeTabId: tab(testId(9)).id })
+    assert.deepEqual((await read(false, true)).openChats, [
+      ...front,
+      { ...back, activeWorkspace: true, current: true }
+    ])
+    for (const update of [
+      { activeWorkspaceExecutionHostId: 'peer' }, { activeWorkspaceKey: 'project:elsewhere' }
+    ]) {
+      set({ ...ws, ...update })
+      assert.deepEqual(await source.readOpenChats(data.roster!), [...front, back])
+    }
+    set({ ...ws, unifiedTabs: { ...ws.unifiedTabs, [workspace]: [] } })
+    assert.deepEqual(await source.readOpenChats(data.roster!), [back])
+    set(ws)
+    const roster = data.roster!
+    assert.deepEqual(await source.readOpenChats([...roster, { ...roster[0], id: 'ambiguous' }]), [back])
+    set({ ...ws, unifiedTabs: {} })
+    assert.deepEqual(await source.readOpenChats(roster), [])
+    syncLocal(b, { ...data, turns: [], openChats: [] }, t + 1)
+    assert.equal(b.openChats, undefined)
+    put.run('workspaceSession', '{')
+    const bad = await read(true)
+    assert.equal(bad.openChats, null)
+    assert.equal(bad.rosterPartial, false)
+  })
+})
+
+test('open tabs use matching local conversation names and respect manual labels without storing titles', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const workspace = 'folder:' + testId(1)
+    const bot = { id: 'b', workspace, home: testId(10) }
+    const tab = (i: number, label: string, customLabel?: string) => ({
+      id: 'tab-' + i, entityId: testId(i), contentType: 'agent-session', label, customLabel
+    })
+    const tabs = [
+      tab(2, 'Codex Chat'), tab(3, 'Outdated title'), tab(4, 'Original', '   Chosen   label  '),
+      tab(5, 'Local 5'), tab(6, 'Local 6'), tab(7, 'Codex Chat'), tab(8, 'Fallback')
+    ]
+    db.prepare("INSERT INTO profile_state_documents VALUES ('workspaceSession',?)").run(JSON.stringify({
+      activeWorkspaceKey: workspace, activeTabId: tabs[0].id, unifiedTabs: { [workspace]: tabs }
+    }))
+    const records = new DatabaseSync(source.journalFile)
+    try {
+      records.exec('CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT)')
+      const write = records.prepare('INSERT OR REPLACE INTO agent_session_records VALUES (?, ?)')
+      const save = (i: number, title: string, ws = workspace, host = 'local') =>
+        write.run(testId(i), JSON.stringify({
+          conversationName: title, location: { workspaceId: ws, executionHostId: host },
+          unrelated: 'never send this field'
+        }))
+      save(2, 'Current   conversation')
+      save(3, 'Current   conversation')
+      save(4, 'Automatic')
+      save(5, 'Other workspace', 'folder:c')
+      save(6, 'Other host', workspace, 'remote')
+      save(9, 'Closed chat')
+      write.run(testId(8), '{')
+      const opened = await source.readOpenChats([bot])
+      assert.deepEqual(opened.map((c) => c.title), [
+        'Current conversation', 'Current conversation', 'Chosen label', 'Local 5', 'Local 6', undefined, 'Fallback'
+      ])
+      assert.equal(opened.filter((c) => c.current).length, 1)
+      assert.equal(opened[0].sid, testId(2))
+      const book = { ...empty(), openChats: opened }
+      assert.ok(!/never send|Other host|Other workspace|Closed chat/.test(JSON.stringify(opened)))
+      assert.equal('openChats' in persistable(book), false)
+      save(2, 'Updated ' + 'z'.repeat(110))
+      const renamed = await source.readOpenChats([bot])
+      assert.equal(renamed[0].title, 'Updated ' + 'z'.repeat(72))
+      assert.equal(renamed[1].title, 'Current conversation')
+    } finally {
+      records.close()
+    }
+  })
+})
+
+test('a conversation rename follows journal updates even when the open tab layout never changes', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const put = db.prepare('INSERT INTO profile_state_documents VALUES (?, ?)')
+    const workspace = 'folder:' + testId(1), sid = testId(2)
+    put.run('bots', JSON.stringify([
+      { id: 'b', name: 'A', hostId: 'local', folderWorkspaceId: testId(1), chatSessionId: solo }
+    ]))
+    put.run('workspaceSession', JSON.stringify({
+      activeWorkspaceKey: workspace,
+      activeTabId: 't',
+      unifiedTabs: { [workspace]: [{ id: 't', entityId: sid, contentType: 'agent-session', label: 'Codex Chat' }] }
+    }))
+    const groups = new DatabaseSync(source.dispatchFile)
+    try {
+      groups.exec('CREATE TABLE bot_groups(id TEXT PRIMARY KEY, record TEXT)')
+    } finally {
+      groups.close()
+    }
+    const records = new DatabaseSync(source.journalFile)
+    try {
+      records.exec('CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY, record_json TEXT)')
+      const write = records.prepare('INSERT OR REPLACE INTO agent_session_records VALUES (?, ?)')
+      const read = source.localReader()
+      const initial = await read(true)
+      assert.equal(initial.openChats?.length, 1)
+      assert.equal(initial.openChats?.[0].title, undefined)
+      for (const conversationName of ['First title', 'Renamed in place']) {
+        write.run(sid, JSON.stringify({ conversationName, location: { workspaceId: workspace, executionHostId: 'local' } }))
+        const next = await read()
+        assert.equal(next.roster, initial.roster)
+        assert.deepEqual(next.openChats, [{ ...initial.openChats![0], title: conversationName }])
+      }
+    } finally {
+      records.close()
+    }
+  })
+})
+
+test('switching workspaces keeps all tabs of busy Bots, collapses idle sets and follows closures', () => {
+  const b = empty()
+  syncLocal(b, input(), t)
+  const idle = row(b, t)
+  const other = { ...idle, bot: { ...idle.bot, id: 'local/other', name: 'Other' } }
+  const rows = [idle, other]
+  const first = [solo, testId(2), testId(3), testId(4)].map((sid) => ({
+    bot: a.bot, sid, homeChat: sid === solo, ...(sid !== solo ? { title: 'Repeated' } : {})
+  }))
+  const second = [testId(5), testId(7)].map((sid) => ({ bot: other.bot.id, sid, homeChat: sid === testId(5) }))
+  const graph = () => buildGlobalTopology(rows, b, '', t, createI18n('zh-Hans'))
+  b.openChats = [...first.map((c, i) => ({ ...c, current: i === 3 })), ...second]
+  assert.deepEqual(graph().lanes.map((l) => l.execs.length), [4])
+  assert.equal(graph().idle[0].openTabs?.length, 2)
+  b.openChats = [...first, ...second.map((c, i) => ({ ...c, current: i === 1 }))]
+  const running = { ...run().sessions[0], bot: a.bot, sid: testId(3), group: '' }
+  const lane = () => graph().lanes.find((l) => l.bot.botId === a.bot)
+  rows[0] = { ...idle, active: [running], state: 'working' }
+  assert.equal(graph().execs, 1)
+  assert.equal(lane()?.execs.length, 4)
+  assert.equal(lane()?.execs.filter((s) => s.status === 'working').length, 1)
+  assert.ok(lane()?.execs.every((s) => s.tab === 'open'))
+  assert.equal(graph().lanes.flatMap((l) => l.execs).filter((s) => s.tab === 'current').length, 1)
+  rows[0] = idle
+  b.activeItems = [{ bot: a.bot, chatId: solo, group: '', status: 'needs_you', uid: 'i', number: 1 }]
+  assert.equal(lane()?.execs.length, 4)
+  assert.equal(lane()?.execs.find((s) => s.taskIds.length)?.name, '主聊天')
+  b.activeItems = []
+  b.unreadReplies = [{ bot: a.bot, group: '', sid: solo, key: 'a', end: t, ackAt: 0 }]
+  assert.equal(lane()?.execs.length, 4)
+  assert.equal(lane()?.execs.filter((e) => e.reply).length, 1)
+  b.openChats = b.openChats.filter((c) => c.sid !== testId(4))
+  assert.equal(lane()?.execs.length, 3)
+  b.unreadReplies = []
+  assert.equal(lane(), undefined)
+  assert.equal(graph().idle[0].openTabs?.length, 3)
+  assert.equal(graph().execs + graph().tasks, 0)
+  b.openChats = first.map((c) => ({ ...c, activeWorkspace: true }))
+  assert.equal(lane()?.execs.length, 4)
+  assert.ok(lane()?.execs.every((e) => e.tab === 'open'))
+  assert.equal(graph().idle[0].openTabs, undefined)
+  assert.equal(buildGlobalTopology(rows, b, a.group, t).lanes.length, 0)
+})
+
+test('folded Bots line up with live lanes and only draw the requested open chats', () => {
+  const book = empty()
+  syncLocal(book, input(), t)
+  const first = row(book, t)
+  const other = { ...first, bot: { ...first.bot, id: 'local/second' } }
+  const active = { ...first, bot: { ...first.bot, id: 'local/active' } }
+  const many = Array.from({ length: 38 }, (_, i) => ({
+    bot: first.bot.id, sid: 'chat-' + i, homeChat: i === 0
+  }))
+  book.openChats = [
+    ...many,
+    { bot: other.bot.id, sid: 'another', homeChat: true },
+    { bot: active.bot.id, sid: 'selected', homeChat: true, current: true }
+  ]
+  for (const tasks of [false, true]) {
+    book.activeItems = tasks
+      ? [{ bot: active.bot.id, chatId: 'selected', group: '', status: 'needs_you', uid: 'item', number: 1 }]
+      : []
+    const graph = buildGlobalTopology([first, other, active], book, '', t)
+    assert.equal(graph.idle.length, 2)
+    for (const direction of ['LR', 'TB'] as const) {
+      const width = direction === 'LR' ? 800 : 260
+      const live = layoutGlobalTopology(graph, direction, width)
+      const layout = (...ids: string[]) =>
+        layoutGlobalTopology(graph, direction, width, { group: 'idle', expanded: new Set(ids) })
+      const closed = layout()
+      assert.equal(closed.nodes.length, 2)
+      assert.equal(closed.edges.length, 0)
+      const [a, b] = closed.nodes
+      assert.equal(a.x, b.x)
+      assert.ok(b.y > a.y + a.h)
+      const opened = layout(first.bot.id)
+      const [root, ...rest] = opened.nodes
+      assert.equal(opened.width, live.width)
+      assert.equal(root.x, live.nodes[0].x)
+      assert.equal(root.y, a.y)
+      assert.equal(rest.length, 39)
+      assert.equal(opened.edges.length, 38)
+      assert.ok(opened.edges.every((e, i) => e.from === root.id && e.to === rest[i].id &&
+        e.kind === 'chat' && e.status === 'idle'))
+      assert.ok(rest.slice(0, 38).every((n) => n.x === live.nodes[1].x &&
+        n.x + n.w <= opened.width && n.y + n.h <= opened.height))
+      assert.ok(rest.at(-1)!.y >= rest[37].y + rest[37].h)
+      assert.equal(layout(first.bot.id, other.bot.id).edges.length, 39)
+      assert.equal(layout(other.bot.id).edges.length, 1)
+      const all = [...live.nodes, ...opened.nodes]
+      assert.equal(new Set(all.map((n) => n.id)).size, all.length)
+      assert.equal(graph.execs, 0)
+    }
+  }
+})
+
+test('current split workspace tabs override a stale legacy snapshot and follow the selected tab group', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    db.exec(`
+      ALTER TABLE profile_state_documents ADD COLUMN revision INTEGER DEFAULT 0;
+      CREATE TABLE profile_state_document_parts_meta(domain TEXT PRIMARY KEY, revision INTEGER, legacy_revision INTEGER);
+      CREATE TABLE profile_state_document_parts(
+        domain TEXT, part_key TEXT, payload TEXT, PRIMARY KEY (domain, part_key)
+      );
+    `)
+    const ws = 'folder:' + testId(1), old = 'folder:' + testId(2)
+    const bots = [{ id: 'b', workspace: ws, home: solo }, { id: 'c', workspace: old, home: testId(8) }]
+    const tab = (entityId: string, groupId: string, worktreeId = ws) => ({
+      id: 'structured-agent-session-' + entityId, entityId, groupId, worktreeId,
+      executionHostId: 'local', contentType: 'agent-session', label: entityId === solo ? 'Home' : 'Review'
+    })
+    const home = tab(solo, 'left'), current = tab(testId(7), 'left'), stale = tab(testId(8), 'other', old)
+    db.prepare("INSERT INTO profile_state_documents VALUES ('workspaceSession', ?, 5)").run(JSON.stringify({
+      activeWorkspaceKey: old, unifiedTabs: { [old]: [stale] }, activeTabId: stale.id
+    }))
+    const read = () => source.readOpenChats(bots)
+    assert.equal((await read())[0].sid, stale.entityId)
+    db.exec("INSERT INTO profile_state_document_parts_meta VALUES ('workspaceSession', 20, 5)")
+    const save = db.prepare("INSERT OR REPLACE INTO profile_state_document_parts VALUES ('workspaceSession', ?, ?)")
+    const put = (key: string[], value: unknown) => save.run(JSON.stringify(key), JSON.stringify(value))
+    put(['activeWorkspaceKey'], ws)
+    put(['activeWorktreeId'], ws)
+    put(['activeWorkspaceExecutionHostId'], null)
+    put(['activeTabId'], null)
+    put(['unifiedTabs', old], [stale])
+    put(['unifiedTabs', ws], [home, current])
+    put(['activeGroupIdByWorktree', ws], 'left')
+    const group = { id: 'left', worktreeId: ws, activeTabId: current.id, tabOrder: [home.id, current.id] }
+    put(['tabGroups', ws], [group])
+    // Unrelated payloads are never parsed, even if the same document stores them.
+    save.run(JSON.stringify(['unrelated', ws]), '{')
+    const opened = await read()
+    const background = { bot: 'local/c', sid: stale.entityId, homeChat: true, title: 'Review' }
+    assert.deepEqual(opened, [
+      { bot: a.bot, sid: solo, homeChat: true, activeWorkspace: true },
+      { bot: a.bot, sid: current.entityId, homeChat: false, title: 'Review', activeWorkspace: true, current: true },
+      background
+    ])
+    // A malformed background layout cannot erase otherwise valid open chats.
+    save.run(JSON.stringify(['unifiedTabs', old]), '{')
+    assert.deepEqual(await read(), opened.slice(0, 2))
+    put(['unifiedTabs', old], [stale])
+    const book = run()
+    book.openChats = opened
+    book.sessions = [{ ...book.sessions[0], sid: current.entityId, group: '' }]
+    const graph = buildGlobalTopology([row(book, t)], book, '', t)
+    assert.equal(graph.execs, 1)
+    const chats = graph.lanes[0].execs
+    assert.equal(chats.length, 2)
+    assert.equal(chats.find((c) => c.tab === 'current')?.status, 'working')
+    assert.deepEqual(chats.find((c) => c.status === 'idle')?.jump, { kind: 'chat', botId: a.bot, chatId: solo })
+    put(['activeTabIdByWorktree', ws], current.id)
+    put(['tabGroups', ws], [{ ...group, activeTabId: home.id }])
+    assert.equal((await read()).find((c) => c.current)?.sid, solo)
+    const secondary = tab(testId(9), 'right')
+    put(['unifiedTabs', ws], [home, current, secondary, { ...stale, worktreeId: ws, executionHostId: 'peer' }])
+    put(['tabGroups', ws], [group, { ...group, id: 'right', activeTabId: secondary.id, tabOrder: [secondary.id] }])
+    put(['activeGroupIdByWorktree', ws], 'right')
+    assert.deepEqual((await read()).filter((c) => c.current).map((c) => c.sid), [secondary.entityId])
+    put(['activeWorkspaceExecutionHostId'], 'peer')
+    const unfocused = await read()
+    assert.equal(unfocused.length, 4)
+    assert.ok(unfocused.every((c) => !c.current && !c.activeWorkspace))
+    put(['activeWorkspaceExecutionHostId'], 'local')
+    put(['unifiedTabs', ws], [])
+    assert.deepEqual(await read(), [background])
+    db.exec("DELETE FROM profile_state_document_parts WHERE domain='workspaceSession'")
+    assert.deepEqual(await read(), [])
+  })
+})
+
+test('opening, switching and closing Bot tabs updates the panel without refreshing or starting a turn', async () => {
+  await withProfile(async (db, _file, { source, worker }) => {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0')
+    const workspace = 'folder:' + testId(1)
+    const data = input()
+    data.roster![0].workspace = workspace
+    const put = db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('workspaceSession',?)")
+    const save = (ids: string[], current?: string) => put.run(JSON.stringify({
+      activeWorkspaceKey: workspace,
+      activeTabIdByWorktree: { [workspace]: current },
+      unifiedTabs: { [workspace]: ids.map((id) => ({ id, entityId: id, contentType: 'agent-session' })) }
+    }))
+    save([])
+    const host = mockHost()
+    let stop!: () => Promise<void>
+    const mounted = await mountWorker({
+      default(orca) {
+        stop = worker.start(
+          orca,
+          async (force, changed) => ({
+            ...data, openChats: force || changed ? await source.readOpenChats(data.roster!) : undefined
+          }),
+          () => t, 30_000, async () => data.page, undefined, source.readSidebarHost
+        )
+      },
+      deactivate: () => stop()
+    }, { host })
+    try {
+      const snapshot = () => mounted.request('attendance.read')
+      assert.equal((await snapshot()).openChats, undefined)
+      const ids = [solo, testId(8)]
+      for (const current of [...ids, undefined]) {
+        const posts = mounted.posts.length
+        save(current ? ids : [], current)
+        const deadline = Date.now() + 6000
+        let next = await snapshot()
+        while (Date.now() < deadline && next.openChats?.find((tab) => tab.current)?.sid !== current) {
+          await delay(50)
+          next = await snapshot()
+        }
+        assert.equal(next.openChats?.find((tab) => tab.current)?.sid, current)
+        assert.equal(next.openChats?.length ?? 0, current ? 2 : 0)
+        assert.equal(next.sessions.length + next.history.length, 0)
+        assert.ok(mounted.posts.length > posts)
+        assert.equal(restore(host.data().storage['attendance.v1']).openChats, undefined)
+      }
+    } finally {
+      await mounted.deactivate()
+    }
+  })
+})
+
+test('standalone panes use the terminal title and live state, never shell labels or ledger time', async () => {
+  await withProfile(async (db, _file, { source }) => {
+    const x = input(), owner = x.roster![0], tab = testId(1), paneKey = tab + ':' + testId(2)
+    const shell = { id: tab, entityId: tab, contentType: 'terminal', worktreeId: owner.workspace,
+      label: 'excluded shell', aiVaultTitle: { title: 'Terminal   title', sessionId: 'excluded' } }
+    const profile = (terminal = shell) => db.prepare("INSERT OR REPLACE INTO profile_state_documents VALUES ('workspaceSession',?)")
+      .run(JSON.stringify({ activeWorkspaceKey: owner.workspace, activeTabId: tab,
+        unifiedTabs: { [owner.workspace]: [
+          { id: 'main', entityId: solo, contentType: 'agent-session' }, terminal,
+          { ...terminal, executionHostId: 'paired', entityId: testId(8) },
+          { ...terminal, worktreeId: 'folder:other', entityId: testId(9) }
+        ] }
+      }))
+    profile()
+    x.openChats = await source.readOpenChats(x.roster!)
+    assert.equal(x.openChats.length, 2)
+    assert.deepEqual(x.openChats[1], {
+      bot: a.bot, sid: tab, homeChat: false, terminal: true, activeWorkspace: true, current: true, title: 'Terminal title'
+    })
+    const b = empty()
+    syncLocal(b, x, t)
+    const graph = (at = t + 50) => buildGlobalTopology([row(b, at)], b, '', at)
+    const nodes = () => graph().lanes[0].execs.filter((e) => e.terminal)
+    assert.equal(nodes()[0].status, 'unknown')
+    assert.equal(nodes()[0].tab, 'current')
+    const main = {
+      paneKey, agentType: 'codex', hasLivePty: true, orcaSessionId: uid,
+      mainAgent: { state: 'working', stateStartedAt: t - 80_000 },
+      conversationName: 'Fallback', prompt: 'excluded', preview: 'excluded', toolInput: 'excluded', taskTitle: 'excluded'
+    }
+    const runtime = projectWorktreePage({ ok: true, result: {
+      hostScope: { hostIds: ['local'], omittedHostIds: [] }, truncated: false, worktrees: [{
+        hostId: 'local', botHome: true, bot: owner.name, worktreeId: owner.workspace,
+        agents: [main, main, { ...main, paneKey: tab + ':bad' },
+          { ...main, paneKey: tab + ':' + testId(4), hasLivePty: false }]
+      }]
+    } })
+    assert.equal(JSON.stringify(runtime).includes('excluded'), false)
+    syncPeers(b, runtime, t + 1)
+    assert.equal(nodes().length, 1)
+    assert.equal(nodes()[0].name, 'Terminal title')
+    assert.equal(nodes()[0].since, t - 80_000)
+    assert.equal(nodes()[0].status, 'working')
+    assert.deepEqual(nodes()[0].jump, { kind: 'terminal', botId: a.bot, paneKey })
+    assert.equal(row(b, t + 2).active.length, 1)
+    assert.equal(row(b, t + 2, 'local/g').active.length, 0)
+    assert.equal(row(b, t + 2).today, 0)
+    assert.equal(row(b, t + 2).spans.length, 0)
+    assert.equal(row(b, t + 70_000).active.length, 0)
+    assert.equal(persistable(b).terminals, undefined)
+    assert.equal(JSON.stringify(persistable(b)).includes('Fallback'), false)
+    assert.equal(JSON.stringify(persistable(b)).includes('Terminal title'), false)
+    const panes = runtime.rows[0].terminals!
+    panes[1] = { ...panes[0], sid: tab + ':' + testId(5), at: t + 5000, state: 'blocked' }
+    syncPeers(b, runtime, t + 3)
+    assert.equal(nodes().length, 2)
+    assert.equal(nodes().filter((e) => e.tab === 'current').length, 1)
+    assert.equal(nodes().find((e) => e.status === 'blocked')!.since, 0)
+    assert.equal(row(b, t + 4).waiting.length, 1)
+    assert.equal(row(b, t + 4).pauses.length, 0)
+    syncLocal(b, { ...x, openChats: [x.openChats[0]] }, t + 5)
+    assert.equal(nodes().length, 0)
+    assert.equal(row(b, t + 6).active.length, 0)
+    assert.equal(b.history.length + b.sessions.length, 0)
+  })
+})
+
+test('terminal jumps re-resolve a single local pane and never select an ambiguous tab', async () => {
+  const workspace = 'folder:' + testId(1), tab = testId(2), key = tab + ':' + solo
+  const target = { hostId: 'local', kind: 'terminal', paneKey: key, orcaSessionId: uid,
+    worktreeId: workspace, terminalHandle: 'term_exact' }
+  let agents = [target, { ...target, hostId: 'paired' }, { ...target, worktreeId: 'folder:other' },
+    { ...target, kind: 'chat' }, { ...target, paneKey: tab + ':' + testId(8) }]
+  const calls: string[][] = []
+  let navigated = true, truncated = false, cancelled = false
+  const exec: OrcaCliRunner = async (args, project) => {
+    calls.push(args)
+    return project({ ok: true, result: args[0] === 'agent' ? { agents, truncated } : { focus: { navigated } } })
+  }
+  const focus = (pane: string, id: string | undefined = uid) =>
+    focusLocalTerminal(workspace, pane, id, () => cancelled, exec)
+  assert.equal(await focus(key), true)
+  assert.deepEqual(calls[1], ['terminal', 'switch', '--terminal', 'term_exact', '--environment', 'local', '--json'])
+  assert.equal(await focus(tab), false)
+  assert.equal(await focus(key, solo), false)
+  agents = [target]
+  truncated = true
+  assert.equal(await focus(tab), false)
+  cancelled = true
+  assert.equal(await focus(key), false)
+  cancelled = false
+  agents = [{ ...target, terminalHandle: '--all' }]
+  assert.equal(await focus(key), false)
+  assert.equal(await focus('wrong'), false)
+  assert.equal(calls.filter((args) => args[0] === 'terminal').length, 1)
+  agents = [target]
+  navigated = false
+  assert.equal(await focus(key), false)
+})
+
+test('terminal jump authorizes the recorded local workspace, ignores client lookalikes and never reopens a chat', async () => {
+  const x = input(), owner = x.roster![0]
+  const workspace = owner.workspace = 'folder:' + testId(3)
+  const paneKey = testId(1) + ':' + testId(2)
+  const botId = 'local/' + owner.id
+  const target = { kind: 'terminal' as const, botId, paneKey }
+  x.page!.rows[0].id = workspace
+  x.page!.rows[0].terminals = [{ workspace, sid: paneKey, sessionId: uid, state: 'working', at: t }]
+  x.openChats = [{ bot: botId, sid: solo, homeChat: true }]
+  const calls: unknown[] = []
+  let stop!: () => Promise<void>
+  const mounted = await mountWorker({
+    default(orca) {
+      stop = start(orca, async () => x, () => t, 0, async () => x.page, undefined, undefined, undefined,
+        undefined, undefined, async () => { calls.push('unexpected reopen'); return { ok: true } }, undefined,
+        async (ws, key, sessionId) => { calls.push({ ws, key, sessionId }); return true })
+    }, deactivate: () => stop()
+  }, { host: mockHost() })
+  try {
+    await mounted.request('attendance.refresh')
+    assert.deepEqual(await mounted.request('attendance.jump', target), { ok: true })
+    for (const forged of [{ botId: 'local/c' }, { paneKey: solo }, { paneKey: 'invalid' }]) {
+      assert.equal((await mounted.request('attendance.jump', { ...target, ...forged })).ok, false)
+    }
+    x.page!.rows[0].terminals = []
+    await mounted.request('attendance.refresh')
+    assert.equal((await mounted.request('attendance.jump', target)).ok, false)
+    assert.deepEqual(calls, [{ ws: workspace, key: paneKey, sessionId: uid }])
+  } finally {
+    await mounted.deactivate()
+  }
+})
+
+test('project terminals honor an explicit Bot owner even across renames and host-local name collisions', () => {
+  const x = input(), bot = testId(2), workspace = 'repo::project'
+  x.roster![0].id = bot
+  const project = {
+    worktreeId: workspace, hostId: 'local', bot: x.roster![1].name, botOwner: { botId: bot },
+    agents: [{ paneKey: testId(6) + ':' + testId(7), agentType: 'codex',
+      mainAgent: { state: 'working', stateStartedAt: t }, orcaSessionId: uid }]
+  }
+  const page = projectWorktreePage({ ok: true, result: {
+    hostScope: { hostIds: ['local'], omittedHostIds: [] }, truncated: false, worktrees: [project]
+  } })
+  const b = empty()
+  syncLocal(b, x, t)
+  syncPeers(b, page, t)
+  assert.equal(b.terminals?.length, 1)
+  assert.equal(b.terminals?.[0].bot, 'local/' + bot)
+  assert.equal(b.terminals?.[0].workspace, workspace)
+  assert.equal(row(b, t).active.length, 1)
+  page.rows[0].ownerId = testId(3)
+  syncPeers(b, page, t + 1)
+  assert.equal(b.terminals, undefined)
+})
+
+test('paired navigation uses the exact open chat and a matching local desktop receipt', async () => {
+  const workspace = 'folder:' + testId(1)
+  const target = { host: remoteHost, kind: 'chat', workspace, sid: uid } as const
+  const place = { kind: 'chat', hostId: 'local', worktreeId: workspace, paneKey: chat(uid, 'done', t).pane,
+    orcaSessionId: uid, title: 'Duplicate', lastAssistantMessage: 'excluded' }
+  const good = { kind: 'chat', orcaSessionId: uid, places: [place] }
+  let result: Record<string, unknown> = good
+  let cancelled = false
+  const args: string[][] = []
+  const requests: unknown[] = []
+  const run: OrcaCliRunner = async (argv, project) => {
+    args.push(argv)
+    return project({ ok: true, result })
+  }
+  const jump = (tab: PairedTab, override: Record<string, unknown> = {}) =>
+    focusPairedTab(tab, () => cancelled, run, async (pane) => {
+      requests.push(pane)
+      return { ok: true, result: { reveal: { leafId: null, ...pane, navigated: true, ...override } } }
+    })
+  assert.equal(await jump(target), true)
+  assert.deepEqual(args[0], ['agent', 'show', 'orca_session_id:' + uid, '--environment', solo, '--json'])
+  assert.deepEqual(requests.slice(), [{ executionHostId: remoteHost, worktreeId: workspace,
+    tabId: 'agent-session:' + uid }])
+  assert.equal(await jump({ ...target, host: 'local' }), false)
+  assert.equal(await jump({ ...target, host: 'runtime:--help' }), false)
+  assert.equal(await jump({ ...target, sid: '--help' }), false)
+  assert.equal(args.length, 1)
+  for (const invalid of [
+    { kind: 'terminal' }, { orcaSessionId: solo }, { places: [] }, { places: [place, place] },
+    ...[{ hostId: remoteHost }, { orcaSessionId: solo }, { worktreeId: 'folder:' + testId(2) },
+      { paneKey: chat(solo, 'done', t).pane }, { kind: 'terminal' }].map((p) => ({ places: [{ ...place, ...p }] }))
+  ]) {
+    result = { ...good, ...invalid }
+    assert.equal(await jump(target), false)
+  }
+  result = good
+  assert.equal(await focusPairedTab(target, () => cancelled, async (argv, project) => {
+    cancelled = true
+    return run(argv, project)
+  }, async (pane) => { requests.push(pane) }), false)
+  cancelled = false
+  assert.equal(requests.length, 1)
+  for (const changed of [{ navigated: false }, { executionHostId: 'local' }, { tabId: 'wrong' },
+    { worktreeId: 'wrong' }, { leafId: 'wrong' }]) assert.equal(await jump(target, changed), false)
+  result = { ...good, places: [{ ...place, worktreeId: 'repo::project' }] }
+  assert.equal(await jump({ kind: 'worker', host: remoteHost, sid: uid }), true)
+  assert.deepEqual(requests.at(-1), { executionHostId: remoteHost, worktreeId: 'repo::project',
+    tabId: 'agent-session:' + uid })
+  const pane = testId(3) + ':' + testId(4)
+  const terminal = { kind: 'terminal', workspace, host: remoteHost, pane, sessionId: uid } as const
+  result = { truncated: false, agents: [{ ...place, kind: 'terminal', paneKey: pane }] }
+  assert.equal(await jump(terminal), true)
+  assert.deepEqual(args.at(-1), ['agent', 'list', '--worktree=' + workspace, '--environment', solo, '--json'])
+  assert.deepEqual(requests.at(-1), { executionHostId: remoteHost, worktreeId: workspace,
+    tabId: testId(3), leafId: testId(4) })
+  assert.equal(await jump({ ...terminal, sessionId: solo }), false)
+  result.truncated = true
+  assert.equal(await jump(terminal), false)
+})
+
+test('paired navigation checks the latest Bot inventory and never reopens, closes or redirects locally', async () => {
+  const ws = 'folder:' + testId(2), botId = remoteHost + '/' + ws
+  const snapshot = peerWorktreeSample(remoteHost, ['Worker'])
+  snapshot.rows[0].id = ws
+  snapshot.rows[0].agents.push({ ...chat(testId(8), 'working', t), tabTitle: 'Duplicate' })
+  const paneKey = testId(3) + ':' + testId(4)
+  snapshot.rows[0].terminals = [{ workspace: ws, sid: paneKey, sessionId: uid, state: 'done', at: t }]
+  const local = input()
+  local.openChats = [{ bot: a.bot, sid: solo, homeChat: true }]
+  const seen: PairedTab[] = []
+  const forbidden: string[] = []
+  const host = mockHost({ results: {
+    'workspace.open': () => { forbidden.push('open'); return { opened: true } },
+    'agents.list': () => { forbidden.push('list'); return { agents: [] } },
+    'terminal.focus': () => { forbidden.push('focus'); return { focused: true } }
+  } })
+  let stop!: () => Promise<void>
+  const mounted = await mountWorker({
+    default(orca) {
+      stop = start(orca, async () => local, () => t + 2000, 0, async () => snapshot,
+        undefined, undefined, undefined, undefined, undefined,
+        async () => { forbidden.push('reopen'); return { ok: false } }, undefined, undefined,
+        async () => { forbidden.push('close'); return 'failed' },
+        async (tab, stale) => { seen.push(tab); return !stale() && seen.length !== 2 })
+    }, deactivate: () => stop()
+  }, { host })
+  try {
+    await mounted.request('attendance.refresh')
+    const req = { kind: 'chat' as const, botId, chatId: solo, exact: true }
+    assert.deepEqual(await mounted.request('attendance.jump', req), { ok: true })
+    assert.deepEqual(seen[0], { kind: 'chat', host: remoteHost, workspace: ws, sid: solo })
+    assert.deepEqual(await mounted.request('attendance.jump', { ...req, chatId: testId(8) }),
+      { ok: false, reason: 'paired_failed' })
+    assert.deepEqual(await mounted.request('attendance.jump', { kind: 'chat', botId, chatId: uid }), { ok: true })
+    assert.deepEqual(seen[2], { kind: 'worker', host: remoteHost, sid: uid })
+    assert.deepEqual(await mounted.request('attendance.jump', { kind: 'terminal', botId, paneKey }), { ok: true })
+    assert.deepEqual(seen[3], { kind: 'terminal', host: remoteHost, workspace: ws, pane: paneKey, sessionId: uid })
+    for (const fields of [{ itemUid: 'fake' }, { botId: remoteHost + '/missing' }, { chatId: uid },
+      { chatId: testId(3) }, { chatId: '--help' }, { exact: false }])
+      assert.equal((await mounted.request('attendance.jump', { ...req, ...fields })).ok, false)
+    snapshot.rows[0].agents = []
+    await mounted.request('attendance.refresh')
+    assert.equal((await mounted.request('attendance.jump', req)).ok, false)
+    assert.equal(await mounted.request('attendance.closeChat', { botId, chatId: solo, confirmed: true }), 'changed')
+    assert.equal(seen.length, 4)
+    assert.deepEqual(forbidden, [])
+  } finally {
+    await mounted.deactivate()
+  }
+})
+
+test('paired navigation only reveals the newest permitted tab after the lookup', async () => {
+  const snapshot = peerWorktreeSample(remoteHost, [])
+  const ws = 'folder:' + testId(2)
+  snapshot.rows[0].id = ws
+  snapshot.rows[0].agents.push({ ...chat(uid, 'done', t), tabTitle: 'Other tab' })
+  const req = { kind: 'chat' as const, botId: remoteHost + '/' + ws, chatId: solo, exact: true }
+  const access = ['agent:read', 'storage:own']
+  const revealed: string[] = []
+  let lookups = 0
+  let started!: () => void, release!: () => void, stop!: () => Promise<void>
+  const checking = new Promise<void>((resolve) => { started = resolve })
+  const pending = new Promise<void>((resolve) => { release = resolve })
+  const mounted = await mountWorker({
+    default(orca) {
+      stop = start({ ...orca, grantedCapabilities: access }, async () => input(), () => t + 1000, 0,
+        async () => snapshot, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        undefined, undefined, async (tab, stale) => {
+          lookups++
+          if (tab.kind !== 'chat') throw Error('expected chat')
+          if (tab.sid === solo) {
+            started()
+            await pending
+          }
+          if (stale()) return false
+          revealed.push(tab.sid)
+          return true
+        })
+    }, deactivate: () => stop()
+  }, { host: mockHost() })
+  try {
+    await mounted.request('attendance.refresh')
+    assert.deepEqual(await mounted.request('attendance.jump', req), { ok: false, reason: 'permission' })
+    assert.equal(lookups, 0)
+    access.push('workspace:write')
+    const first = mounted.request('attendance.jump', req)
+    assert.equal(await Promise.race([checking.then(() => true), first.then(() => false)]), true)
+    const second = mounted.request('attendance.jump', { ...req, chatId: uid })
+    await delay(0)
+    release()
+    assert.deepEqual(await first, { ok: false, reason: 'superseded' })
+    assert.deepEqual(await second, { ok: true })
+    assert.deepEqual(revealed, [uid])
+  } finally {
+    release()
+    await mounted.deactivate()
+  }
+})
+
+test('only the requested local chat can close, with strict checks on the host receipt', async () => {
+  const bot = { id: testId(1), name: 'Local' }
+  const calls: string[][] = []
+  let reply: Record<string, unknown> = { chatId: 'chat:' + solo, status: 'closed', title: 'excluded' }
+  const exec: OrcaCliRunner = async (args, project) => {
+    calls.push(args)
+    return project({ ok: true, result: { bot: bot.name, chats: [reply] } })
+  }
+  const close = () => closeLocalBotChat(bot, solo, exec)
+  assert.equal(await closeLocalBotChat(bot, '--all', exec), 'changed')
+  assert.equal(await closeLocalBotChat({ ...bot, id: 'other' }, solo, exec), 'changed')
+  assert.equal(calls.length, 0)
+  assert.equal(await close(), 'closed')
+  assert.deepEqual(calls[0], ['bot', 'chats', 'close', solo, '--bot=' + bot.id, '--environment', 'local', '--json'])
+  reply = { chatId: uid, status: 'closed' }
+  assert.equal(await close(), 'failed')
+  reply = { chatId: solo, status: 'already-closed' }
+  assert.equal(await close(), 'already')
+  for (const [reason, decision] of [
+    ['Someone is looking at it.', 'viewed'], ['It has open items.', 'items'],
+    ['An automation runs in it.', 'linked'], ['It is working, has a message waiting, or waits for an answer.', 'busy'],
+    ['It is a Home Chat.', 'protected'], ['It changed while it was being closed. Try again.', 'changed']
+  ]) {
+    reply = { chatId: solo, status: 'refused', reason }
+    assert.equal(await close(), decision)
+  }
+  assert.equal(await closeLocalBotChat(bot, solo, async () => { throw Error('unavailable') }), 'failed')
+})
+
+test('only a superseded zero-length completion with a later settlement can be skipped', () => {
+  const settled = { ...native(t - 2000, t - 2000), sid: solo, current: 0, at: t - 1000 }
+  const b = empty()
+  local(b, [settled], t)
+  assert.equal(b.bots[0].ok, true)
+  assert.deepEqual(b.warnings, [])
+  assert.deepEqual(b.history, [])
+  assert.deepEqual(b.sessions, [])
+
+  for (const change of [
+    { current: 1 }, { last: 'open' }, { at: settled.end }, { at: t + 1 },
+    { phase: 'running' }, { result: 'unconfirmed' }, { end: settled.start - 1 }, { uid: '' }
+  ]) {
+    const invalid = empty()
+    local(invalid, [{ ...settled, ...change }], t)
+    assert.equal(invalid.bots[0].ok, false)
+    assert.deepEqual(invalid.history, [])
+  }
+})
+
+test('close handler rechecks a full snapshot and refuses stale, remote, busy and incomplete targets', async () => {
+  const owner = testId(1), bot = 'local/' + owner, home = testId(2), work = testId(3)
+  const workspace = 'folder:' + testId(4)
+  const idle = { bot, sid: solo, title: 'Same title', homeChat: false }
+  const request = { botId: bot, chatId: solo, confirmed: true as const }
+  const data: Inputs = {
+    roster: [{ id: owner, name: 'Local', agent: 'codex', workspace, home }],
+    members: [], page: { hosts: ['local'], omitted: [], partial: false, rows: [] },
+    turns: [
+      { ...native(t - 2000, t - 2000), workspace, sid: testId(8), current: 0, at: t - 1000 },
+      { ...native(t - 1500, t - 1000, '2/1'), workspace, sid: testId(8) }
+    ],
+    activeItems: [{ botId: owner, uid: '123', number: 1, chatId: work, status: 'needs_you' }],
+    openChats: [
+      { ...idle, sid: home, homeChat: true }, { ...idle, sid: uid, current: true },
+      { ...idle, sid: testId(5), terminal: true }, { ...idle, sid: work }, idle
+    ]
+  }
+  let stop!: () => Promise<void>
+  const calls: string[] = []
+  let next: CloseChatStatus = 'viewed'
+  const mounted = await mountWorker({
+    default(orca) {
+      stop = start(orca, async () => structuredClone(data), () => t, 0, async () => data.page,
+        undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        async (target, id) => { calls.push(target.id + '/' + id); return next })
+    }, deactivate: () => stop()
+  }, { host: mockHost() })
+  try {
+    const close = (fields: Partial<typeof request> = {}) =>
+      mounted.request('attendance.closeChat', { ...request, ...fields })
+    const first = await mounted.request('attendance.read')
+    const lane = buildGlobalTopology([row(first, t)], first, '', t).lanes[0]
+    assert.deepEqual(first.history.map((h) => h.uid), ['2/1'])
+    assert.deepEqual(lane.execs.filter((e) => e.closable).map((e) => e.jump), [
+      { kind: 'chat', botId: bot, chatId: solo }
+    ])
+    assert.equal(await close({ confirmed: false as true }), 'changed')
+    assert.equal(await close({ botId: remoteHost + '/' + owner }), 'changed')
+    for (const chatId of [home, uid, work, testId(5), testId(9)]) assert.equal(await close({ chatId }), 'changed')
+    data.rosterPartial = true
+    assert.equal(await close(), 'changed')
+    data.rosterPartial = false
+    data.openChats![4] = { ...idle, current: true }
+    assert.equal(await close(), 'changed')
+    data.openChats![4] = idle
+    await mounted.request('attendance.refresh')
+    data.activeItems = null
+    assert.equal(await close(), 'changed')
+    data.activeItems = []
+    assert.deepEqual(calls, [])
+    assert.equal(await close(), 'viewed')
+    assert.equal((await mounted.request('attendance.read')).openChats?.length, 5)
+    next = 'closed'
+    const results = await Promise.all([close(), close()])
+    assert.deepEqual(results.sort(), ['busy', 'closed'])
+    assert.deepEqual(calls, [owner + '/' + solo, owner + '/' + solo])
+    const after = await mounted.request('attendance.read')
+    assert.equal(after.openChats?.length, 4)
+    assert.equal(after.openChats?.some((c) => c.sid === solo), false)
+    assert.equal(after.openChats?.some((c) => c.sid === uid && c.current), true)
+    assert.equal(await close(), 'changed')
+  } finally {
+    await mounted.deactivate()
+  }
+})
+
+test('tabs, items, unread badges and running turns share one session without changing totals', () => {
+  const b = empty()
+  syncLocal(b, input(), t)
+  const opened = [solo, testId(7), testId(8)].map((id) => ({
+    bot: a.bot, sid: id, homeChat: id === solo, current: id === testId(7), title: 'Same name'
+  }))
+  b.openChats = opened
+  const graph = () => buildGlobalTopology([row(b, t)], b, '', t)
+  const idle = graph()
+  assert.equal(idle.idle.length, 0)
+  assert.equal(idle.lanes[0].execs.length, 3)
+  assert.equal(idle.lanes[0].execs.filter((node) => node.tab === 'current').length, 1)
+  assert.equal(idle.execs + idle.tasks + row(b, t).elapsed + row(b, t).today, 0)
+  assert.equal(buildGlobalTopology([row(b, t)], b, a.group, t).lanes.length, 0)
+  b.unreadReplies = [{ bot: a.bot, sid: solo, group: '', key: 'unread', end: t, ackAt: 0 }]
+  b.activeItems = [{ bot: a.bot, group: '', status: 'needs_you', uid: 'item', number: 1, chatId: solo }]
+  b.sessions = [{ ...run().sessions[0], group: '', sid: testId(7) }]
+  const mixed = graph()
+  assert.equal(mixed.execs, 1)
+  const lane = mixed.lanes[0]
+  assert.equal(lane.execs.length, 3)
+  const owner = lane.execs.find((node) => node.reply)!
+  assert.deepEqual(owner.jump, lane.tasks[0].jump)
+  assert.deepEqual(owner.taskIds, [lane.tasks[0].id])
+  assert.equal(owner.status, 'unread')
+  assert.equal(lane.execs.find((node) => node.tab === 'current')?.status, 'working')
+  b.openChats = []
+  assert.equal(graph().lanes[0].execs.length, 2)
+  b.activeItems = []
+  b.unreadReplies = []
+  b.sessions = []
+  assert.equal(graph().idle.length, 1)
 })
 
 test('roster merges bots and botsNewerAgents, deduplicates with newer precedence, and ignores malformed or unreadable domains', async () => {
@@ -3905,7 +5170,7 @@ test('the release manifest matches Marketplace searches by name with or without 
 
 test('the fallback version, footer and update dialog agree before the worker responds', () => {
   const html = fs.readFileSync(join(pluginRoot, 'src', 'panel.html'), 'utf8')
-  assert.equal(VERSION, '1.6.4')
+  assert.equal(VERSION, '1.7.0')
   assert.equal(html.match(/id="version"[^>]*>([^<]*)</)?.[1], 'v' + VERSION)
   assert.ok(html.includes('id="currentVersion"'))
   assert.equal(updater().request('status').current, VERSION)
@@ -4111,7 +5376,7 @@ function releaseFixture(
       requests.push({ url: String(url), headers: init?.headers, signal: init?.signal })
       if (String(url).includes('/info/refs?')) return options.smart?.(String(url)) ?? new Response('0000')
       if (options.api) return options.api(String(url))
-      return Response.json((options.tags ?? ['v1.7.0']).map((name) => ({ name })))
+      return Response.json((options.tags ?? ['v1.8.0']).map((name) => ({ name })))
     },
     async exec(file, args, opts) {
       commands.push({ file, args, timeout: opts.timeout, hidden: opts.windowsHide })
@@ -4124,7 +5389,7 @@ function releaseFixture(
         if (options.listing) await options.listing
         if (updates && options.after === null) throw Error('worker reloading')
         const after = updates > 1 ? (options.retryAfter ?? options.after) : options.after
-        const version = updates ? (after ?? '1.7.0') : plugin.version
+        const version = updates ? (after ?? '1.8.0') : plugin.version
         const plugins = [{ pluginKey: 'other.plugin' }, { ...plugin, version }]
         return { stdout: JSON.stringify({ ok: true, result: { plugins } }) }
       }
@@ -4193,8 +5458,8 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   finish()
   const available = await f.settle()
   assert.equal(available.stage, 'available')
-  assert.equal(available.version, '1.7.0')
-  assert.equal(zh.format(available.message), '发现新版本 v1.7.0')
+  assert.equal(available.version, '1.8.0')
+  assert.equal(zh.format(available.message), '发现新版本 v1.8.0')
   assert.deepEqual(f.args(), [listArgs])
   assert.deepEqual(f.urls(), tagUrls(defaultRepo))
   assert.deepEqual(f.requests[1].headers, { 'User-Agent': 'git/2.40.0' })
@@ -4209,8 +5474,8 @@ test('on-demand checks overlap the plugin list, reuse the default lookup and ski
   assert.equal(f.engine.request('install'), installing)
   const updated = await f.settle()
   assert.equal(updated.stage, 'updated')
-  assert.equal(updated.current, '1.7.0')
-  assert.equal(updated.version, '1.7.0')
+  assert.equal(updated.current, '1.8.0')
+  assert.equal(updated.version, '1.8.0')
   assert.equal(zh.format(updated.notes), '')
   assert.equal(f.engine.request('install'), updated)
   assert.deepEqual(
@@ -4234,7 +5499,7 @@ const pendingFetch = () => new Promise<Response>(() => {})
 
 test('the first stable HTTP result wins and cancels an outstanding request without starting Git', async () => {
   const apiWins = releaseFixture({ smart: pendingFetch })
-  assert.equal((await apiWins.check()).version, '1.7.0')
+  assert.equal((await apiWins.check()).version, '1.8.0')
   assert.equal(apiWins.requests[1].signal?.aborted, true)
   assert.deepEqual(apiWins.args(), [listArgs])
   for (const api of [
@@ -4244,9 +5509,9 @@ test('the first stable HTTP result wins and cancels an outstanding request witho
   ]) {
     const f = releaseFixture({
       api,
-      smart: async () => new Response('0000' + tagPacket('v1.7.2') + tagPacket('v1.5.1') + '0000')
+      smart: async () => new Response('0000' + tagPacket('v1.8.2') + tagPacket('v1.5.1') + '0000')
     })
-    assert.equal((await f.check()).version, '1.7.2')
+    assert.equal((await f.check()).version, '1.8.2')
     assert.equal(f.requests[0].signal?.aborted, true)
     assert.deepEqual(f.args(), [listArgs])
   }
@@ -4268,7 +5533,7 @@ test('a fork cancels the default lookup and uses only the author repository for 
 })
 
 test('equal and older tags never offer installation, even after a previously available release', async () => {
-  const tags = ['v1.7.0']
+  const tags = ['v1.8.0']
   const f = releaseFixture({ tags })
   assert.equal((await f.check()).stage, 'available')
   tags[0] = 'v' + VERSION
@@ -4312,11 +5577,11 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
     async () => new Response('', { status: 403 }),
     async () => Response.json([{ name: 'v9.0.0-beta' }])
   ]) {
-    const f = releaseFixture({ api, gitOutput: 'a1b2\trefs/tags/v1.7.1\n' })
+    const f = releaseFixture({ api, gitOutput: 'a1b2\trefs/tags/v1.8.1\n' })
     const state = await f.check()
     assert.deepEqual(f.urls(), tagUrls(defaultRepo))
     assert.equal(state.stage, 'available')
-    assert.equal(state.version, '1.7.1')
+    assert.equal(state.version, '1.8.1')
     assert.deepEqual(milestones(f.changes.slice(0, -1)), [
       ['check-source', 35, '正在读取本机插件信息并查询 GitHub 版本标签', t],
       ['check-git', 68, '网络接口受限，正在通过 Git 查询版本标签', t]
@@ -4350,12 +5615,12 @@ test('only two failed HTTP lookups fall back to non-interactive Git', async () =
 })
 
 test('an outdated marketplace install refreshes once, retries and verifies the new version', async () => {
-  const f = releaseFixture({ after: VERSION, retryAfter: '1.7.0' })
+  const f = releaseFixture({ after: VERSION, retryAfter: '1.8.0' })
   await f.check()
   const result = await f.install()
   assert.equal(result.stage, 'updated')
-  assert.equal(result.current, '1.7.0')
-  assert.equal(zh.format(result.message), '已更新至 v1.7.0，等待面板重新加载')
+  assert.equal(result.current, '1.8.0')
+  assert.equal(zh.format(result.message), '已更新至 v1.8.0，等待面板重新加载')
   assert.deepEqual(milestones(f.changes.slice(2)), [
     ['install-update', 25, '阶段 1 · 正在调用 Orca 拉取并安装更新', t + 1],
     ['install-verify', 45, '阶段 1 · 正在核验当前已安装版本', t + 1],
@@ -4383,14 +5648,14 @@ test('an outdated marketplace install refreshes once, retries and verifies the n
 
 test('catalog refresh errors are distinguished from index lag and preserve a partial install', async () => {
   for (const catalogError of ['unavailable', 'refused'] as const) {
-    for (const after of [VERSION, '1.6.5']) {
+    for (const after of [VERSION, '1.7.1']) {
       const f = releaseFixture({ catalogError, after })
       await f.check()
       const result = await f.install()
       assert.equal(result.current, after)
       assert.equal(f.changes.at(-2)?.current, after)
       assert.equal(result.stage, after === VERSION ? 'failed' : 'manual')
-      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.6.5')
+      assert.equal(zh.format(result.message), after === VERSION ? '刷新 Orca 社区目录失败或超时' : '已更新至 v1.7.1')
       assert.match(zh.format(result.notes), after === VERSION ? /检查网络或代理/ : /刷新 Orca 社区目录超时或失败/)
       assert.deepEqual(f.args(), [listArgs, installArgs, listArgs, catalogArgs])
     }
@@ -4406,7 +5671,7 @@ test('missing or unsafe catalog arguments skip refresh, and a safe reference can
     await f.check()
     const result = await f.install()
     assert.equal(result.stage, 'manual')
-    assert.equal(zh.format(result.message), '社区市场暂未同步至 v1.7.0')
+    assert.equal(zh.format(result.message), '社区市场暂未同步至 v1.8.0')
     assert.deepEqual(f.args(), [listArgs, installArgs, listArgs])
   }
   const f = releaseFixture({
@@ -4415,7 +5680,7 @@ test('missing or unsafe catalog arguments skip refresh, and a safe reference can
       source: { kind: 'marketplace', marketplace: { reference: catalog.reference } }
     },
     after: VERSION,
-    retryAfter: '1.7.1'
+    retryAfter: '1.8.1'
   })
   await f.check()
   assert.equal((await f.install()).stage, 'updated')
@@ -4440,27 +5705,27 @@ test('an unavailable post-update list cannot confirm success or trigger a refres
 })
 
 test('post-install list distinguishes a partial update from an unchanged catalog version', async () => {
-  const partial = releaseFixture({ after: '1.6.5' })
+  const partial = releaseFixture({ after: '1.7.1' })
   await partial.check()
   const result = await partial.install()
   assert.equal(result.stage, 'manual')
-  assert.equal(result.current, '1.6.5')
-  assert.equal(result.version, '1.7.0')
-  assert.equal(zh.format(result.message), '已更新至 v1.6.5')
+  assert.equal(result.current, '1.7.1')
+  assert.equal(result.version, '1.8.0')
+  assert.equal(zh.format(result.message), '已更新至 v1.7.1')
   assert.match(zh.format(result.notes), /30 分钟/)
   const lag = releaseFixture({ after: VERSION })
   await lag.check()
   const unchanged = await lag.install()
   assert.equal(unchanged.stage, 'manual')
-  assert.equal(zh.format(unchanged.message), '社区市场暂未同步至 v1.7.0')
-  assert.equal(unchanged.version, '1.7.0')
+  assert.equal(zh.format(unchanged.message), '社区市场暂未同步至 v1.8.0')
+  assert.equal(unchanged.version, '1.8.0')
   assert.match(zh.format(unchanged.notes), /从 Git URL 添加/)
   assert.deepEqual(lag.args(), [listArgs, installArgs, listArgs, catalogArgs, installArgs, listArgs])
 })
 
 test('Git updates bypass the catalog and verify the installed version even for a pinned branch', async () => {
   const plugin = { pluginKey: releaseKey, source: { kind: 'git', url: 'https://github.com/Fork/direct.git' } }
-  for (const after of [VERSION, '1.7.1']) {
+  for (const after of [VERSION, '1.8.1']) {
     const f = releaseFixture({ plugin, after })
     assert.equal((await f.check()).stage, 'available')
     assert.deepEqual(f.urls(), [...tagUrls(defaultRepo), ...tagUrls('Fork/direct')])
@@ -4508,7 +5773,7 @@ test('status can recover an update even if the panel event cannot be delivered',
   })
   assert.equal((await f.check()).stage, 'available')
   assert.equal((await f.install()).stage, 'updated')
-  assert.equal(f.engine.request('status').current, '1.7.0')
+  assert.equal(f.engine.request('status').current, '1.8.0')
 })
 
 test('worker broadcasts release transitions immediately and stops delivering events after shutdown', async () => {
@@ -7585,6 +8850,1249 @@ test('reopenLocalBotChat verifies display-name-only UUID responses against lates
   assert.equal(rosterReads, 1)
 })
 
+import {
+  associate,
+  buildWorkflowCatalog,
+  workflowColumns,
+  workflowOrigin,
+  workflowKind,
+  lineDiff,
+  simulate,
+  snapshot,
+  validChecks,
+  type Candidate,
+  type Evidence
+} from './workflow-model.ts'
+import { focusedChat, indexTurns, workflowData } from './workflow-data.ts'
+import { commandEvidence, letter, parseReceipt, receipts, redact, reported } from './workflow-evidence.ts'
+
+const wfRound = (number: number, start: number, end: number): Candidate => ({
+  number,
+  start,
+  end,
+  uid: 'u' + number,
+  id: 'u' + number,
+  sid: 'chat',
+  bot: 'local/test',
+  owner: 'A',
+  version: 1,
+  title: 'Shared title',
+  status: 'done'
+})
+test('workflow catalog groups local top-level items, ranks active work and caps rows without losing counts', () => {
+  const bots = ['Zulu', 'Busy', 'Empty', 'Done', 'Also', 'Test', 'Idle'].map((name) => ({
+    name,
+    id: name.toLowerCase(),
+    host: 'local'
+  }))
+  bots.push({ id: 'remote', name: 'Remote', host: 'paired' })
+  const history = Array.from({ length: 64 }, (_, i) => wfRound(i, i, i + 1))
+  const { bots: result } = buildWorkflowCatalog(bots, [
+    ...history,
+    { ...wfRound(80, 3, 0), status: 'waiting' },
+    { ...wfRound(81, 2, 0), status: 'needs_you' },
+    { ...wfRound(82, 1, 0), status: 'working' },
+    { ...wfRound(83, 4, 0), status: 'working' },
+    { ...wfRound(84, 400, 0), dispatch: 'child', status: 'working' },
+    { ...wfRound(85, 500, 0), bot: 'local/remote' },
+    { ...wfRound(86, 65, 0), bot: 'local/busy', status: 'waiting' },
+    { ...wfRound(87, 100, 101), bot: 'local/done' },
+    { ...wfRound(88, 100, 101), bot: 'local/also' }
+  ])
+  assert.deepEqual(
+    result.map((b) => b.name),
+    ['Busy', 'Test', 'Also', 'Done', 'Empty', 'Idle', 'Zulu']
+  )
+  const group = result[1]
+  assert.equal(group.id, 'local/test')
+  assert.equal(group.total, 68)
+  assert.equal(group.latest, 63)
+  assert.equal(group.active, 4)
+  assert.equal(group.items.length, 60)
+  assert.deepEqual(
+    group.items.slice(0, 6).map((item) => item.number),
+    [83, 82, 81, 80, 63, 62]
+  )
+  assert.equal(group.items.at(-1)?.number, 8)
+  assert.deepEqual(result[4], { id: 'local/empty', name: 'Empty', total: 0, active: 0, latest: 0, items: [] })
+})
+
+test('workflow directory keeps chat roots and items but excludes workers of either kind', () => {
+  const item = wfRound(1, 10, 12)
+  const chat: Candidate = {
+    ...wfRound(0, 15, 0),
+    id: 'chat_a',
+    uid: '',
+    kind: 'chat',
+    role: 'chat',
+    purpose: 'dispatch',
+    status: 'waiting'
+  }
+  const [group] = buildWorkflowCatalog(
+    [{ id: 'test', name: 'A', host: 'local' }],
+    [item, chat, { ...chat, dispatch: 'worker' }, { ...item, dispatch: 'other' }]
+  ).bots
+  assert.deepEqual(group.items.map(workflowKind), ['chat', 'item'])
+  assert.equal(workflowKind({ ...item, kind: 'chat' }), 'item')
+  assert.equal(group.active, 1)
+  assert.equal(group.total, 2)
+})
+
+test('workflow chains retain pruned hops, local replies and workers, with item and peer deduplication', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile.prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)").run(
+      JSON.stringify([
+        { id: 'a', name: 'Studio', hostId: 'local', folderWorkspaceId: 'one' },
+        { id: 'b', name: 'Review', hostId: 'local', folderWorkspaceId: 'two' },
+        { id: 'c', name: 'Archive', hostId: 'paired' }
+      ])
+    )
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    try {
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES ('one',1,'Plan','a','origin',1,2,'done',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data);`)
+      agent.exec(`CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES ('standalone','{"location":{"workspaceId":"folder:two","executionHostId":"local"}}'),
+          ('solo','{"location":{"workspaceId":"folder:one","executionHostId":"local"}}');`)
+      orch.exec(`CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        INSERT INTO tasks VALUES ('job','Render','Brief','','Result');
+        CREATE TABLE runs(id,coordinator_orca_session_id);
+        INSERT INTO runs VALUES ('r2','standalone');
+        CREATE TABLE messages(id,run_id,from_handle,to_handle,subject,body,type,reply_to,payload,created_at,delivered_at,sequence);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE bot_request_outcomes(message_id,outcome,ended_at);
+        CREATE TABLE peer_mail_messages(message_id);
+        INSERT INTO peer_mail_messages VALUES ('msg_peer'),('msg_private');
+        INSERT INTO messages VALUES
+          ('msg_q','r','start','target','Question','Bearer sample-secret','question',NULL,'{}','2026-01-01','yes',1),
+          ('msg_a','r','target','start','Answer','OK','reply','msg_q','{}','2026-01-02','yes',2),
+          ('msg_private','r','target','start','Hidden','','reply','msg_q','{}','2026-01-02','yes',3),
+          ('msg_assign','r2','standalone','worker','Task','','dispatch',NULL,'{}','2026-01-02','yes',6),
+          ('msg_done','r2','worker','standalone','Result','','worker_done',NULL,'{"dispatchId":"d2"}','2026-01-03','yes',4),
+          ('msg_item','r','other','origin','Check','','question',NULL,'{}','2026-01-02','yes',5);
+        INSERT INTO bot_requests VALUES
+          ('msg_q','start:first','a','b','question',0,'{"request":"Bearer sample-secret","group":{"sourceSessionId":"orca_session_id:start","targetSessionId":"target"}}','2026-01-01',0),
+          ('msg_h','start:first','b','a','handoff',1,'{}','2026-01-02',0),
+          ('msg_old','start:second','a','b','question',0,'{"request":"  \\nSecond line token=sample-secret"}','2026-02-01',0),
+          ('msg_live','start:third','a','b','question',0,'{}','2026-03-01',1),
+          ('msg_peer','start:mail','a','b','question',0,'{}','2026-03-01',0),
+          ('msg_before','start:item','a','b','handoff',0,'{}','2026-01-01',0),
+          ('msg_item','start:item','b','a','question',1,'{"item":"one"}','2026-01-02',0),
+          ('msg_link','start:linked','a','b','question',0,'{}','2026-01-02',0),
+          ('msg_remote','start:remote','c','c','question',0,'{}','2026-01-02',0);
+        INSERT INTO bot_request_outcomes VALUES ('msg_q','answered','2026-01-02'),('msg_h','posted','2026-01-03'),
+          ('msg_old','unanswered','2026-02-02');
+        INSERT INTO dispatch_contexts VALUES
+          ('d0','job','r','child','bot-item:one',NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'origin','msg_link'),
+          ('d1','job','r','linked',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'target','msg_q'),
+          ('d2','job','r2','worker',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,NULL,'msg_assign'),
+          ('d3','job','r2','nested',NULL,'d2',NULL,NULL,'working','2026-01-03',NULL,NULL,'worker',NULL),
+          ('d4','job','r3','other',NULL,NULL,NULL,NULL,'working','2026-01-03',NULL,'{"kind":"remote"}','standalone',NULL),
+          ('d5','job','r4','window',NULL,NULL,NULL,NULL,'completed','2026-01-02','2026-01-03',NULL,'start',NULL);`)
+      let now = Date.parse('2026-02-03T00:00:00Z')
+      const data = workflowData(root, undefined, () => now)
+      const directory = (await data.list()).bots.flatMap((b) => b.items)
+      assert.equal(directory.length, 5)
+      const chain = directory.find((i) => i.purpose === 'handoff')!
+      assert.match(chain.id, /^chain_[a-f0-9]{20}$/)
+      assert.equal(chain.status, 'done')
+      assert.equal(chain.end, Date.parse('2026-01-03'))
+      assert.equal(chain.title, 'Question')
+      const old = directory.find((i) => i.status === 'unanswered')!
+      assert.equal(old.title, 'Second line token=[REDACTED]')
+      assert.equal(old.end, Date.parse('2026-02-02'))
+      assert.equal((await data.list()).bots.reduce((n, b) => n + b.active, 0), 2)
+      now--
+      const recent = (await data.list()).bots.flatMap((b) => b.items).find((i) => i.id === old.id)!
+      assert.equal(recent.status, 'waiting')
+      assert.equal(recent.end, 0)
+      now = Date.parse('2026-04-01')
+      const pruned = await data.graph(old.id)
+      assert.equal(pruned.edges[0].at, Date.parse('2026-02-01'))
+      assert.equal(pruned.edges[0].summary, 'Second line token=[REDACTED]')
+      assert.equal(pruned.edges[0].outcome, 'unanswered')
+      assert.equal(pruned.edges[0].mail, undefined)
+      assert.ok(pruned.nodes.every((n) => n.status === 'unanswered'))
+      assert.equal((await data.list()).bots.reduce((n, b) => n + b.active, 0), 2)
+      assert.equal(directory.filter((i) => i.status === 'working').length, 2)
+      const [time, peer, solo, turn] = await data.match([
+        { sid: 'start', start: Date.parse('2026-01-01'), end: Date.parse('2026-01-02') },
+        { sid: 'target' },
+        { sid: 'solo' },
+        { sid: 'start', turn: 'first' }
+      ])
+      assert.deepEqual(time, { basis: 'time', choices: [chain] })
+      assert.deepEqual(turn, { basis: 'turn', choices: [chain] })
+      assert.deepEqual(peer.choices, [chain])
+      assert.deepEqual(solo.choices, [])
+      const g = await data.graph(chain.id)
+      assert.deepEqual(g.nodes.map((n) => n.role).sort(), ['chat', 'peer', 'worker', 'worker'])
+      assert.deepEqual(g.edges.map((e) => e.kind).sort(), [
+        'dispatch',
+        'dispatch',
+        'handoff',
+        'question',
+        'reply'
+      ])
+      assert.equal(g.edges.find((e) => e.to === 'd1')?.from, chain.id + '_b_b')
+      assert.equal(g.edges.find((e) => e.id === 'msg_q')?.outcome, 'answered')
+      assert.equal(g.edges.find((e) => e.id === 'msg_a')?.at, Date.parse('2026-01-02'))
+      assert.equal(g.edges.find((e) => e.id === 'd1')?.at, Date.parse('2026-01-02'))
+      const assigned=g.trace!.entries.find(e=>e.edge==='d1')!
+      assert.equal(assigned.from,'Review')
+      assert.equal((await traceReaders(g)!.get(assigned.prompt!)!()).body,'Brief')
+      assert.equal((await traceReaders(g)!.get(assigned.reply!)!()).body,'Result')
+      assert.deepEqual(
+        g.messages.map((m) => m.id),
+        ['msg_q', 'msg_a']
+      )
+      assert.ok(!JSON.stringify(g).includes('sample-secret'))
+      assert.equal((await data.message('msg_q')).body, '[REDACTED]')
+      orch.prepare("UPDATE bot_requests SET record=json_set(record,'$.request',?) WHERE message_id='msg_q'")
+        .run('Question\nCheck the mix\nBearer sample-secret')
+      const named = await data.graph(chain.id)
+      assert.equal(named.nodes[0].title, 'Question')
+      assert.equal(named.nodes.find(n => n.role === 'peer')?.title, 'Check the mix')
+      assert.ok(!JSON.stringify(named).includes('sample-secret'))
+      const item = await data.graph('one')
+      assert.ok(item.edges.some((e) => e.kind === 'question'))
+      assert.equal(item.nodes.find((n) => n.id === 'd0')?.role, 'worker')
+      const dispatch = directory.find((i) => i.purpose === 'dispatch')!
+      assert.match(dispatch.id, /^chat_[a-f0-9]{20}$/)
+      assert.equal(dispatch.bot, 'local/b')
+      assert.equal(dispatch.sid, 'standalone')
+      assert.equal(dispatch.title, 'Render')
+      agent.exec(`CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);`)
+      const recordTool = agent.prepare("INSERT INTO journal_items VALUES ('worker',?,1,?,'tool-call','demo',0,?)")
+      for (const [index, date, command] of [
+        [1, '2026-01-01', 'pytest'],
+        [2, '2026-01-02', 'node render.js'],
+        [3, '2026-01-04', 'eslint .']
+      ] as const) {
+        recordTool.run('tool' + index, index, JSON.stringify({
+          observedAt: Date.parse(date), body: { name: 'execute', input: { command }, exitCode: 0 }
+        }))
+      }
+      const workers = await data.graph(dispatch.id)
+      assert.deepEqual(
+        workers.nodes.map((n) => n.id),
+        [dispatch.id, 'd2', 'd3']
+      )
+      assert.ok(workers.nodes.every((n) => !n.uid))
+      assert.equal(workers.nodes[1].request, 'Brief')
+      assert.equal(workers.nodes[2].parent, 'd2')
+      const workerSteps = workers.trace!.entries.filter((e) => e.kind === 'dispatch')
+      assert.equal(workerSteps.length, 2)
+      assert.deepEqual(workerSteps[0].steps.map((s) => s.name), ['render.js'])
+      assert.equal(workerSteps[1].parentWorker, workerSteps[0].worker)
+      assert.equal((await traceReaders(workers)!.get(workerSteps[0].prompt!)!()).body, 'Brief')
+      assert.deepEqual(
+        workers.messages.map((m) => m.from),
+        [dispatch.id, 'd2']
+      )
+      assert.equal(workers.edges.find((e) => e.to === 'd2')?.mail, 'msg_assign')
+      assert.equal((await data.graph('d3')).line, dispatch.id)
+      orch.exec(`INSERT INTO dispatch_contexts VALUES
+        ('d6','job','r2','sibling',NULL,NULL,NULL,NULL,'working','2026-01-03',NULL,NULL,'standalone',NULL);
+        DROP TABLE bot_request_outcomes; DROP TABLE peer_mail_messages; DROP TABLE messages`)
+      assert.ok((await data.graph(dispatch.id)).edges.some((e) => e.from === dispatch.id && e.to === 'd6'))
+      const historical = await data.graph(chain.id)
+      assert.ok(historical.edges.some((e) => e.kind === 'question' && !e.mail))
+      assert.equal(historical.nodes[0].status, 'inactive')
+      assert.equal(historical.nodes[0].end, Date.parse('2026-01-02'))
+      now = Date.parse('2026-01-02T12:00:00Z')
+      assert.equal((await data.graph(chain.id)).nodes[0].status, 'working')
+    } finally {
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
+test('workflow columns follow callers through shortcuts, joins, cycles and returned messages', () => {
+  const ids = new Set(['middle', 'last', 'first', 'peer', 'worker'])
+  const edges: Graph['edges'] = [
+    { id: 'shortcut', from: 'first', to: 'last', kind: 'question', at: 2 },
+    { id: 'reply', from: 'middle', to: 'first', kind: 'reply', at: 9 },
+    { id: 'handoff', from: 'first', to: 'middle', kind: 'handoff', at: 1 },
+    { id: 'ask', from: 'middle', to: 'peer', kind: 'question', at: 3 },
+    { id: 'again', from: 'middle', to: 'peer', kind: 'question', at: 4 },
+    { id: 'continue', from: 'peer', to: 'last', kind: 'handoff', at: 5 },
+    { id: 'loop', from: 'last', to: 'first', kind: 'question', at: 6 },
+    { id: 'task', from: 'last', to: 'worker', kind: 'dispatch', at: 7 }
+  ]
+  const graph: Graph = {
+    selected: 'middle',
+    line: 'middle',
+    edges,
+    nodes: [],
+    messages: [],
+    gaps: [],
+    receiptDir: ''
+  }
+  const root = workflowOrigin(graph, ['first'])
+  assert.equal(root, 'first')
+  for (const order of [edges, [...edges].reverse()]) {
+    const levels = workflowColumns(ids, order, root)
+    assert.deepEqual(
+      ['first', 'middle', 'peer', 'last', 'worker'].map((id) => levels.get(id)),
+      [0, 1, 2, 3, 4]
+    )
+    const filtered = workflowColumns(new Set(['middle', 'peer']), order, root)
+    assert.deepEqual(
+      [...filtered],
+      [
+        ['middle', 0],
+        ['peer', 1]
+      ]
+    )
+  }
+})
+
+test('only the initiating session occupies the first column with parallel callers and return calls', () => {
+  const ids = new Set(['picked', 'parallel', 'replyOnly', 'first', 'relay', 'orphan', 'child'])
+  const edges: Graph['edges'] = [
+    { id: 'request', from: 'first', to: 'relay', kind: 'handoff', at: 1 },
+    { id: 'return', from: 'relay', to: 'first', kind: 'question', at: 2 },
+    { id: 'forward', from: 'relay', to: 'picked', kind: 'handoff', at: 3 },
+    { id: 'second', from: 'parallel', to: 'picked', kind: 'handoff', at: 4 },
+    { id: 'answer', from: 'replyOnly', to: 'picked', kind: 'reply', at: 5 },
+    { id: 'subtask', from: 'picked', to: 'child', kind: 'dispatch', at: 6 },
+    { id: 'retry', from: 'child', to: 'relay', kind: 'question', at: 7 }
+  ]
+  const graph: Graph = {
+    selected: 'picked',
+    line: 'picked',
+    edges,
+    nodes: [],
+    messages: [],
+    gaps: [],
+    receiptDir: ''
+  }
+  for (const order of [edges, [...edges].reverse()]) {
+    const origin = workflowOrigin({ ...graph, edges: order }, ['first', 'parallel'])
+    assert.equal(origin, 'first')
+    const levels = workflowColumns(ids, order, origin)
+    assert.deepEqual(
+      [...ids].filter((id) => levels.get(id) === 0),
+      ['first']
+    )
+    assert.deepEqual(
+      ['parallel', 'relay', 'replyOnly', 'orphan', 'picked', 'child'].map((id) => levels.get(id)),
+      [1, 1, 1, 1, 2, 3]
+    )
+    const filtered = workflowColumns(new Set(['picked', 'child']), order, origin)
+    assert.equal(filtered.get('picked'), 0)
+    assert.equal(filtered.get('child'), 1)
+  }
+})
+
+test('opening a middle item traces its initiating session across pruned handoffs without merging chats', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile
+      .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
+      .run(
+        JSON.stringify(
+          ['a', 'b', 'c'].map((id) => ({ id, name: id, hostId: 'local', folderWorkspaceId: id }))
+        )
+      )
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    try {
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES ('pick',1,'Pick','a','middle',100,0,'working',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data,created_at);`)
+      agent.exec(`CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+        CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES ('start','{"location":{"workspaceId":"folder:a"}}'),
+          ('via','{"location":{"workspaceId":"folder:b"}}'),('middle','{"location":{"workspaceId":"folder:a"}}'),
+          ('end','{"location":{"workspaceId":"folder:c"}}');`)
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        INSERT INTO bot_requests VALUES
+          ('msg_start','start:turn','a','b','handoff',1,'{"item":"upstream","group":{"targetSessionId":"via"}}','2026-01-01',0),
+          ('msg_pick','start:turn','b','a','handoff',2,'{"item":"pick","answersRequest":"msg_start","group":{"sourceSessionId":"via","targetSessionId":"middle"}}','2026-01-02',0),
+          ('msg_end','start:turn','a','c','question',3,'{"answersRequest":"msg_pick","group":{"targetSessionId":"end"}}','2026-01-03',0),
+          ('msg_other','start:turn','a','c','handoff',1,'{"item":"unrelated","group":{"targetSessionId":"unrelated"}}','2026-01-02',0),
+          ('msg_adjacent','start:other','a','c','handoff',1,'{"group":{"targetSessionId":"adjacent"}}','2026-01-01',0);`)
+      const data = workflowData(root)
+      const g = await data.graph('pick')
+      assert.equal(g.selected, 'pick')
+      assert.equal(g.line, 'pick')
+      assert.equal(g.nodes.find((n) => n.id === g.origin)?.role, 'chat')
+      const sid = (id?: string) => g.nodes.find((n) => n.id === id)?.sid
+      assert.equal(sid(g.origin), 'start')
+      assert.equal(sid(g.selected), 'middle')
+      assert.deepEqual(
+        g.edges.map((e) => [sid(e.from), sid(e.to)]),
+        [
+          ['start', 'via'],
+          ['via', 'middle'],
+          ['middle', 'end']
+        ]
+      )
+      const columns = workflowColumns(new Set(g.nodes.map((n) => n.id)), g.edges, g.origin)
+      assert.deepEqual(
+        g.nodes
+          .slice()
+          .sort((a, b) => columns.get(a.id)! - columns.get(b.id)!)
+          .map((n) => n.sid),
+        ['start', 'via', 'middle', 'end']
+      )
+      assert.equal(traceReaders(g)?.size, 0)
+      assert.ok(!/unrelated|adjacent|start:turn/.test(JSON.stringify(g)))
+      orch.exec(`UPDATE bot_requests SET root_key='other:thread' WHERE message_id='msg_start'`)
+      const lost = await data.graph('pick')
+      assert.equal(
+        lost.nodes.some((n) => n.sid === 'start'),
+        false
+      )
+      assert.equal(lost.nodes.find((n) => n.id === lost.origin)?.sid, 'via')
+      // The item was registered in the home chat, but its receiving turn is
+      // in a group chat of the same Bot. Only IDs survive in the envelope.
+      orch.exec(`UPDATE bot_requests SET root_key='start:turn' WHERE message_id='msg_start';
+        UPDATE bot_requests SET record=json_remove(json_set(record,'$.group.targetSessionId','group'), '$.item')
+          WHERE message_id='msg_pick'`)
+      agent.exec(`INSERT INTO agent_session_records VALUES ('group','{"location":{"workspaceId":"folder:a"}}');
+        INSERT INTO journal_items VALUES
+        ('group','i',2,1,'message','',0,'{"body":{"from":{"orchestration":{"messages":[{"messageId":"msg_pick"}]}}}}'),
+        ('group','t',2,2,'turn','',0,'{"body":{"userItemId":"i"}}'),
+        ('group','n',2,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"pick"}]}}');`)
+      const group = await data.graph('pick')
+      assert.equal(group.nodes.find((n) => n.id === group.origin)?.sid, 'start')
+      assert.equal(group.nodes.find((n) => n.id === group.selected)?.sid, 'middle')
+      assert.equal(group.edges.length, 3)
+      assert.equal(group.edges[1].to, 'pick')
+      assert.equal(group.edges[2].from, 'pick')
+      assert.equal(traceReaders(group)?.size, 0)
+      agent.exec(`CREATE TEMP TABLE original_turns AS SELECT * FROM journal_items;
+        CREATE TEMP TABLE original_sessions AS SELECT * FROM agent_session_records`)
+      for (const change of [
+        "UPDATE journal_items SET hidden=1 WHERE item_id='n'",
+        "UPDATE journal_items SET epoch=1 WHERE item_id='t'",
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.entries[1].uid','sibling') WHERE item_id='n'",
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.from.orchestration.messages[1].messageId','msg_else') WHERE item_id='i'",
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.from.orchestration.messages[0].ownerSourced',1) WHERE item_id='i'",
+        "UPDATE agent_session_records SET record_json=json_set(record_json,'$.hostId','paired') WHERE session_id='group'",
+        "UPDATE agent_session_records SET record_json=json_set(record_json,'$.location.workspaceId','folder:b') WHERE session_id='group'"
+      ]) {
+        agent.exec(change)
+        const unrelated = await data.graph('pick')
+        assert.equal(unrelated.nodes.length, 1)
+        assert.equal(unrelated.edges.length, 0)
+        assert.equal(traceReaders(unrelated)?.size, 0)
+        agent.exec(`DELETE FROM journal_items; INSERT INTO journal_items SELECT * FROM original_turns;
+          DELETE FROM agent_session_records; INSERT INTO agent_session_records SELECT * FROM original_sessions`)
+      }
+    } finally {
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
+test('shared turns navigate to independently scoped workflows across a chat move', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile.prepare("INSERT INTO profile_state_documents VALUES ('bots',?)").run(
+      JSON.stringify([
+        { id: 'a', name: 'Studio', hostId: 'local', folderWorkspaceId: 'a' },
+        { id: 'b', name: 'Review', hostId: 'local', folderWorkspaceId: 'b' },
+        { id: 'remote', name: 'Paired', hostId: 'paired', folderWorkspaceId: 'remote' }
+      ])
+    )
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    let dispose = () => {}
+    try {
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES
+          ('board',1,'Tracker','a','current',1,0,'working',2,'','',''),
+          ('clip',2,'Edit subtitles','a','current',2,0,'working',1,'other detail','',''),
+          ('foreign',3,'foreign item','b','elsewhere',3,0,'working',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data,created_at);
+        INSERT INTO item_events VALUES ('board',1,'reassigned','{"from":{"botId":"a"},"to":{"botId":"a"}}',50);`)
+      agent.exec(`CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES
+          ('old','{"location":{"workspaceId":"folder:a"}}'),
+          ('current','{"location":{"workspaceId":"folder:a"}}'),
+          ('elsewhere','{"location":{"workspaceId":"folder:b"}}'),
+          ('remote','{"location":{"workspaceId":"folder:a","executionHostId":"paired"}}');
+        CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+        INSERT INTO journal_items VALUES
+          ('old','created',1,1,'bot-item-note','pruned',0,'{"body":{"entries":[{"uid":"board","event":"made"}]}}'),
+          ('elsewhere','foreign',1,1,'bot-item-note','other',0,'{"body":{"entries":[{"uid":"board","event":"made"}]}}'),
+          ('remote','paired',1,1,'bot-item-note','other',0,'{"body":{"entries":[{"uid":"board","event":"made"}]}}'),
+          ('old','t',1,2,'turn',NULL,0,'{"body":{"startedAt":10,"completedAt":20,"userItemId":"in_old"}}'),
+          ('old','n',1,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"board","event":"edited"},{"uid":"clip"},{"uid":"clip"}]}}'),
+          ('old','hidden',1,4,'turn',NULL,1,'{"body":{"startedAt":30}}'),
+          ('old','h',1,5,'bot-item-note','hidden',0,'{"body":{"entries":[{"uid":"board","event":"status"}]}}'),
+          ('current','in_now',1,1,'message',NULL,0,'{"body":{"from":{"orchestration":{"messages":[{"messageId":"msg_in"}]}}}}'),
+          ('current','t',1,2,'turn',NULL,0,'{"body":{"startedAt":60,"completedAt":70,"userItemId":"in_now"}}'),
+          ('current','n',1,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"board","event":"commented"},{"uid":"clip"},{"uid":"foreign"}]}}');`)
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        INSERT INTO bot_requests VALUES
+          ('msg_old','old:in_old','a','b','question',1,'{"request":"Only in the other workflow"}','2026-01-01',0),
+          ('msg_in','elsewhere:in','b','a','handoff',1,'{"group":{"targetSessionId":"current"}}','2026-01-02',0),
+          ('msg_other','current:else','a','b','question',1,'{}','2026-01-03',0),
+          ('msg_foreign','old:in_old','b','a','question',2,'{}','2026-01-04',0),
+          ('msg_paired','current:in_now','a','remote','question',1,'{}','2026-01-05',0);`)
+      const data = workflowData(root)
+      const graph = await data.graph('board')
+      assert.deepEqual(
+        graph.turns?.map((t) => [t.sid, t.start, t.shared]),
+        [
+          ['old', 10, true],
+          [undefined, 60, true]
+        ]
+      )
+      assert.deepEqual(graph.activity?.previous, { sid: 'old', count: 1, missing: 1 })
+      assert.deepEqual(graph.activity?.related, [
+        { id: 'clip', number: 2, title: 'Edit subtitles', rounds: [1, 2] }
+      ])
+      assert.deepEqual(
+        graph.activity?.calls.map((c) => [c.incoming, c.round, c.kind, c.name]),
+        [
+          [false, 1, 'question', 'Review'],
+          [true, 2, 'handoff', 'Review']
+        ]
+      )
+      assert.equal(graph.edges.length + graph.messages.length + traceReaders(graph)!.size, 0)
+      assert.deepEqual(
+        graph.log?.sessions.map((s) => [s.sid, s.creator, s.current, s.rounds.length]),
+        [
+          ['old', true, false, 2],
+          ['current', false, true, 1]
+        ]
+      )
+      assert.equal(graph.log?.sessions[0].rounds.filter((r) => r.missing).length, 1)
+      assert.deepEqual(
+        graph.log?.calls.map((c) => [c.scope, c.from, c.to]),
+        [
+          ['shared', 'Studio', 'Review'],
+          ['shared', 'Review', 'Studio'],
+          ['chat', 'Studio', 'Review']
+        ]
+      )
+      assert.deepEqual(graph.log!.calls[0].sourceTurn, [0, 0])
+      assert.deepEqual(graph.log!.calls[1].targetTurn, [1, 0])
+      assert.equal(sessionReaders(graph)?.size, 3)
+      assert.ok(
+        !/msg_|old:in_old|other detail|foreign item|Only in the other workflow|Paired/.test(
+          JSON.stringify(graph)
+        )
+      )
+      const handlers = new Map<string, Function>()
+      const hook = { dispose() {} }
+      const host = {
+        commands: { register: () => hook },
+        panels: {
+          handle: (k: string, fn: Function) => {
+            handlers.set(k, fn)
+            return hook
+          },
+          post: () => {}
+        }
+      } as unknown as Parameters<typeof workflowHandlers>[0]
+      dispose = workflowHandlers(host, data, async () => true)
+      const { inflateRawSync } = await import('node:zlib')
+      const load = async (id: string): Promise<Graph> =>
+        JSON.parse(
+          inflateRawSync(
+            Buffer.from(await handlers.get('attendance.workflowGraph')!({ id }), 'base64')
+          ).toString()
+        )
+      const read = (id: string) =>
+        handlers.get('attendance.workflowMessage')!({ id }, { panel: { contributionId: 'workflow-board' } })
+      const open = handlers.get('attendance.workflowOpen')!
+      assert.equal(await open({ id: 'board' }), true)
+      const boardGraph = await load('board')
+      const { workflow, ref } = boardGraph.activity!.calls[0]
+      const sessionPrompt = boardGraph.log!.calls[0].prompt!
+      const sessionRead = (id: string, contributionId = 'workflow-board') =>
+        handlers.get('attendance.workflowMessage')!({ id, scope: 'session' }, { panel: { contributionId } })
+      assert.equal((await read(sessionPrompt)).state, 'unavailable')
+      assert.equal((await sessionRead(sessionPrompt, 'panel')).state, 'unavailable')
+      assert.equal((await sessionRead('msg_old')).state, 'unavailable')
+      assert.equal((await sessionRead(sessionPrompt)).body, 'Only in the other workflow')
+      await assert.rejects(load('foreign'), /scope/)
+      await assert.rejects(handlers.get('attendance.workflowDraft')!({ scope: 'task', id: 'clip' }), /scope/)
+      assert.equal((await read('msg_old')).state, 'unavailable')
+      const linked = await load(workflow)
+      assert.equal((await sessionRead(sessionPrompt)).state, 'unavailable')
+      assert.equal(linked.edges.find((e) => e.ref === ref)?.id, 'msg_old')
+      const handle = linked.trace!.entries.find((e) => e.edge === 'msg_old')!.prompt!
+      assert.equal((await read(handle)).body, 'Only in the other workflow')
+      await load('board')
+      assert.equal((await read(handle)).state, 'unavailable')
+      assert.equal((await load('clip')).selected, 'clip')
+      assert.equal(await open({ id: 'foreign' }), true)
+      await assert.rejects(load(workflow), /scope/)
+      agent.exec("UPDATE journal_items SET hidden=1 WHERE item_id='created'")
+      const current = await data.graph('board')
+      assert.equal(current.activity?.previous, undefined)
+      assert.equal(current.turns?.length, 1)
+      assert.deepEqual(
+        current.activity?.calls.map((c) => c.incoming),
+        [true]
+      )
+      agent.exec("UPDATE journal_items SET hidden=0 WHERE item_id='created'")
+      bot.exec("UPDATE item_events SET data=json_set(data,'$.from.botId','b')")
+      assert.equal((await data.graph('board')).activity?.previous, undefined)
+    } finally {
+      dispose()
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
+test('workflow exact IDs, overlapping ambiguity, same chat distinct rounds and stale links', () => {
+  const a = wfRound(9002, 10, 15),
+    b = wfRound(9003, 30, 50)
+  const data = [a, b]
+  assert.deepEqual(associate(data, { sid: 'orca_session_id:chat' }).choices, data)
+  assert.deepEqual(associate(data, { sid: 'chat', uid: b.uid }).choices, [b])
+  assert.deepEqual(associate(data, { sid: 'chat', number: a.number }).choices, [a])
+  assert.deepEqual(associate(data, { sid: 'other', uid: b.uid }).choices, [])
+  assert.deepEqual(associate(data, { sid: 'chat', start: 16, end: 20 }).choices, [])
+  assert.deepEqual(associate(data, { sid: 'chat', start: 33, end: 46 }), { basis: 'time', choices: [b] })
+  assert.deepEqual(associate(data, { start: 13, end: 35 }).choices, data)
+  assert.deepEqual(
+    associate(data, { sid: 'chat', turn: '1/9', start: 11, end: 12 }, [
+      { id: a.id, turn: '1/9', start: 9, end: 15 }
+    ]),
+    { basis: 'turn', choices: [a] }
+  )
+  assert.deepEqual(associate(data, { run: 'run_unbound' }).choices, [])
+  const workers = [
+    { ...a, task: 'a', dispatch: 'd1', run: 'r' },
+    { ...b, task: 'b', dispatch: 'd2', run: 'r' }
+  ]
+  assert.deepEqual(associate(workers, { run: 'r' }).choices, workers)
+  assert.deepEqual(associate(workers, { task: 'a', dispatch: 'd2' }).choices, [])
+  assert.deepEqual(associate(workers, { task: 'b' }).choices, [workers[1]])
+})
+test('workflow journal binds structured messages to one item per turn and ignores ambiguous tool output', () => {
+  const a = wfRound(9002, 10, 15),
+    b = wfRound(9003, 30, 50)
+  const turns = [a, b].flatMap((n) => {
+    const r = { sid: 'chat', turn: n.id, at: n.start, end: n.end, output: '', code: null, id: n.id }
+    return [
+      { ...r, kind: 'turn', value: JSON.stringify([{ messageId: 'msg_' + n.number }]) },
+      { ...r, kind: 'bot-item-note', value: JSON.stringify([{ uid: n.uid }]) },
+      { ...r, kind: 'tool-call', value: 'orca orchestration send', output: 'messageId=msg_out' + n.number },
+      { ...r, kind: 'tool-call', value: 'echo message', output: 'messageId=msg_fake' }
+    ]
+  })
+  const outgoing = [a, b].map((n) => ({
+    id: 'msg_out' + n.number, root: 'chat:' + n.id, sender: n.bot.replace(/^local\//, ''), item: ''
+  }))
+  const indexed = indexTurns(turns, [a, b], undefined, outgoing)
+  assert.equal(indexed.received.get('msg_9002'), a.id)
+  assert.equal(indexed.received.get('msg_9003'), b.id)
+  const notice = { ...turns[0], value: JSON.stringify([{ messageId: 'msg_notice', ownerSourced: true }]) }
+  assert.equal(indexTurns([notice, turns[1]], [a]).received.size, 0)
+  assert.equal(indexed.sent.get('msg_out9003'), b.id)
+  assert.equal(indexTurns(turns, [a, b]).sent.size, 0)
+  assert.equal(indexed.sent.has('msg_fake'), false)
+  assert.equal(
+    indexTurns([...turns, { ...turns[1], value: JSON.stringify([{ uid: b.uid }]) }], [a, b]).received.has(
+      'msg_9002'
+    ),
+    false
+  )
+})
+test('workflow turns keep per-item activity in shared turns without sharing messages or draft targets', () => {
+  const a = wfRound(9002, 10, 15)
+  const b = wfRound(9003, 30, 50)
+  const base = { sid: 'chat', turn: 'same-id', code: null, output: '', epoch: 'new', ordinal: 1, id: 'new/1' }
+  const turn = {
+    ...base,
+    at: 20,
+    end: 25,
+    kind: 'turn',
+    state: 'interrupted',
+    value: JSON.stringify([{ messageId: 'msg_shared' }])
+  }
+  const note = {
+    ...turn,
+    kind: 'bot-item-note',
+    ordinal: 3,
+    value: JSON.stringify([
+      { uid: b.id, event: 'commented', text: 'OTHER_NOTE' },
+      { uid: b.id, event: 'status', to: 'done' },
+      { uid: a.id, event: 'edited' },
+      { uid: a.id, event: 'status', to: 'waiting' }
+    ])
+  }
+  const rows = [
+    turn,
+    note,
+    {
+      ...note,
+      ordinal: 2,
+      value: JSON.stringify([
+        { uid: a.id, event: 'made' },
+        { uid: a.id, event: 'edited' }
+      ])
+    },
+    { ...note, kind: 'tool-call', value: 'orca orchestration send', output: 'messageId=msg_leaked' },
+    { ...turn, epoch: 'old', at: 9, end: 10, state: 'completed', value: '[]', id: 'old/1' },
+    { ...note, epoch: 'old', value: JSON.stringify([{ uid: a.id, event: 'commented' }]) },
+    { ...turn, epoch: 'empty', at: 11 },
+    { ...note, epoch: 'unrelated' },
+    { ...turn, sid: 'other-chat' },
+    { ...note, sid: 'other-chat' }
+  ]
+  const result = indexTurns(rows, [a, b], a.id)
+  assert.deepEqual(result.history, [
+    { start: 9, end: 10, state: 'completed', shared: false, events: ['commented'] },
+    {
+      start: 20,
+      end: 25,
+      state: 'interrupted',
+      shared: true,
+      events: ['made', 'edited', 'status'],
+      status: 'waiting'
+    }
+  ])
+  assert.equal(result.sent.size + result.received.size + result.commands.size, 0)
+  assert.equal(result.periods.length, 1)
+  assert.deepEqual(indexTurns(rows, [a, b], b.id).history, [
+    {
+      start: 20,
+      end: 25,
+      state: 'interrupted',
+      shared: true,
+      events: ['commented', 'status'],
+      status: 'done'
+    }
+  ])
+  assert.deepEqual(indexTurns(rows, [a, b]).history, [])
+})
+test('workflow batches reuse the catalog and journal until a WAL commit or expiry', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    profile
+      .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
+      .run(JSON.stringify([
+        { id: 'bot', folderWorkspaceId: 'w', hostId: 'local', name: 'Editor' },
+        { id: 'empty', hostId: 'local', name: 'Archive' },
+        { id: 'remote', folderWorkspaceId: 'r', hostId: 'paired', name: 'Remote' }
+      ]))
+    const items = join(root, 'bot-items.sqlite')
+    const bot = new DatabaseSync(items)
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    try {
+      bot.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version);
+        INSERT INTO items VALUES ('a',1,'Draft','bot','chat',1,0,'working',1);`)
+      agent.exec(`
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);`)
+      orch.exec(`
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope);
+        CREATE TABLE tasks(id, task_title);`)
+      let now = 1000
+      const reads: string[] = []
+      const read = <T>(...args: Parameters<typeof querySqlite>) => {
+        reads.push(path.basename(args[0]))
+        return querySqlite<T>(...args)
+      }
+      const data = workflowData(root, read, () => now)
+      const targets = Array.from({ length: 257 }, (_, i) => ({ sid: 'chat', start: i + 1, end: i + 2 }))
+      for (let i = 0; i < targets.length; i += 16) {
+        const batch = targets.slice(i, i + 16)
+        const matches = await data.match(batch)
+        assert.deepEqual(matches.map((m) => m.choices[0]?.id), batch.map(() => 'a'))
+      }
+      const directory = await data.list()
+      assert.deepEqual(directory.bots.map((b) => b.id), ['local/bot', 'local/empty'])
+      assert.equal(directory.bots[0].items[0].id, 'a')
+      assert.deepEqual(reads.sort(), [
+        'agent-session-domain.db', 'bot-items.sqlite', 'orchestration.db', 'profile-state.db'
+      ])
+      const before = await stat(items)
+      bot.exec("INSERT INTO items VALUES ('b',2,'Cut','bot','new',1,0,'working',1)")
+      assert.equal((await stat(items)).mtimeMs, before.mtimeMs)
+      assert.equal((await data.list()).bots[0].total, 2)
+      assert.equal(reads.length, 7)
+      const next = [{ sid: 'new', start: 3, end: 4, turn: '8/7' }]
+      assert.equal((await data.match(next))[0].choices[0]?.id, 'b')
+      assert.equal(reads.length, 8)
+      agent.exec(`
+        INSERT INTO journal_items VALUES
+          ('new','t',8,7,'turn',NULL,0,'{"body":{"startedAt":3}}'),
+          ('new','n',8,8,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b"}]}}');`)
+      assert.equal((await data.match(next))[0].basis, 'turn')
+      assert.deepEqual(reads.slice(8), ['agent-session-domain.db'])
+      now += 2000
+      assert.equal((await data.match(next))[0].choices[0]?.id, 'b')
+      assert.equal(reads.length, 13)
+    } finally {
+      bot.close()
+      agent.close()
+      orch.close()
+    }
+  })
+})
+
+test('workflow turn without a time range resolves the right item and preserves contact message IDs', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    const seed = (name: string, sql: string) => {
+      const db = new DatabaseSync(join(root, name))
+      try {
+        db.exec(sql)
+      } finally {
+        db.close()
+      }
+    }
+    profile
+      .prepare("INSERT INTO profile_state_documents VALUES ('bots', ?)")
+      .run(JSON.stringify([{ id: 'bot', folderWorkspaceId: 'w', hostId: 'local', name: 'Editor' }]))
+    seed(
+      'bot-items.sqlite',
+      `
+      CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+      INSERT INTO items VALUES ('a',1,'Draft','bot','chat',1,2,'done',1,'','',''), ('b',2,'Edit','bot','chat',3,4,'done',1,'','','');
+      CREATE TABLE item_events(item_uid,id,kind,data);`
+    )
+    seed(
+      'agent-session-domain.db',
+      `
+      CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+      INSERT INTO journal_items VALUES
+        ('chat','input',7,2,'message',NULL,0,'{"body":{"from":{"orchestration":{"messages":[{"messageId":"msg_notice"},{"messageId":"msg_old"}]}}}}'),
+        ('chat','t',7,3,'turn',NULL,0,'{"body":{"startedAt":3,"userItemId":"input"}}'),
+        ('chat','n',7,4,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b"}]}}');`
+    )
+    seed(
+      'orchestration.db',
+      `
+      CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+      CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,record);
+      CREATE TABLE message_dispatch_provenance(message_id,dispatch_id,task_id);
+      CREATE TABLE dispatch_contexts(id,assignee_handle,assignee_orca_session_id);
+      CREATE TABLE runs(id,coordinator_orca_session_id);
+      CREATE TABLE peer_mail_messages(message_id);
+      INSERT INTO messages VALUES ('msg_notice','status','Item updated',NULL,'2025-12-31','orca:items','chat','r','{}',0),
+        ('msg_old','status','Item updated',NULL,'2025-12-31','orca_session_id:orca:items','chat','r','{}',0),
+        ('msg_full-id-42','handoff','Review',NULL,'2026-01-01','other-chat','chat','r','{}',1);
+      INSERT INTO bot_requests VALUES ('msg_full-id-42','root',NULL,'bot','{"item":"b"}');`
+    )
+    const data = workflowData(root)
+    const [match] = await data.match([{ sid: 'chat', turn: '7/3' }])
+    assert.equal(match.basis, 'turn')
+    assert.deepEqual(
+      match.choices.map((item) => item.id),
+      ['b']
+    )
+    const graph = await data.graph('b')
+    assert.equal(graph.nodes.find((n) => n.sid === 'other-chat')?.source, 'messages · msg_full-id-42')
+    assert.equal(graph.nodes.find((n) => n.id === graph.origin)?.sid, 'other-chat')
+    assert.equal(graph.nodes.some((n) => n.sid === 'orca:items'), false)
+    assert.deepEqual(graph.messages.map((m) => m.id), ['msg_full-id-42'])
+    assert.equal(graph.edges.length, 1)
+    assert.deepEqual(graph.turns, [{ start: 3, end: 0, state: 'unknown', events: [], shared: false }])
+    seed(
+      'agent-session-domain.db',
+      `
+      INSERT INTO journal_items VALUES
+        ('chat','t',8,1,'turn',NULL,0,'{"body":{"startedAt":4,"completedAt":8,"state":"completed"}}'),
+        ('chat','n',8,2,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"a","event":"made"},{"uid":"b","event":"commented","text":"NOTE_BODY"}]}}'),
+        ('chat','m',8,3,'bot-item-note','t',0,'{"body":{"entries":[{"uid":"b","event":"linked","refs":["automation:private-id"]},{"uid":"b","event":"status","to":"needs_you"}]}}'),
+        ('chat','other',8,4,'turn',NULL,0,'{"body":{"startedAt":9,"state":"running"}}'),
+        ('chat','hidden',8,5,'bot-item-note','other',1,'{"body":{"entries":[{"uid":"b","event":"made"}]}}'),
+        ('chat','different',8,6,'bot-item-note','other',0,'{"body":{"entries":[{"uid":"a","event":"edited"}]}}'),
+        ('chat','removed',8,7,'turn',NULL,1,'{"body":{"startedAt":11}}'),
+        ('chat','orphan',8,8,'bot-item-note','removed',0,'{"body":{"entries":[{"uid":"b","event":"made"}]}}');`
+    )
+    const updated = await data.graph('b')
+    assert.equal(updated.turns?.length, 2)
+    assert.deepEqual(updated.turns?.[1], {
+      start: 4,
+      end: 8,
+      state: 'completed',
+      events: ['commented', 'automation', 'status'],
+      status: 'needs_you',
+      shared: true
+    })
+    assert.ok(!/NOTE_BODY|private-id/.test(JSON.stringify(updated)))
+    assert.deepEqual((await data.graph('a')).turns, [
+      { start: 4, end: 8, state: 'completed', events: ['made'], shared: true },
+      { start: 9, end: 0, state: 'running', events: ['edited'], shared: false }
+    ])
+  })
+})
+test('workflow active local tab wins and ambiguous or paired focus is refused', async () => {
+  const bots = [{ id: 'test', workspace: 'w', name: 'B', host: 'local' }]
+  const tabs = [
+    { id: 'a', entityId: 'chat-a' },
+    { id: 'b', entityId: 'chat-b' },
+    { id: 'c', entityId: 'chat-c', executionHostId: 'remote' }
+  ]
+  const get = (id: string) =>
+    focusedChat(
+      { activeWorktreeId: 'w', activeTabIdByWorktree: { w: id }, unifiedTabs: { w: tabs } },
+      null,
+      bots,
+      async () => ['chat-b']
+    )
+  assert.equal(await get('a'), 'chat-a')
+  assert.equal(await get('b'), 'chat-b')
+  assert.equal(await get('c'), '')
+  assert.equal(await get('missing'), '')
+  assert.equal(
+    await focusedChat({ activeWorktreeId: 'w' }, { hostId: 'ssh:test' }, bots, async () => ['x']),
+    ''
+  )
+})
+test('workflow evidence never infers a successful check from a claim, silence or a missing exit', () => {
+  assert.equal(reported('PASS', 'note').source, 'reported')
+  assert.equal(reported('PASS', 'note').result, 'unknown')
+  assert.equal(reported('not run', 'note').result, 'notRun')
+  assert.equal(commandEvidence('python lint.py --secret hidden', null, 'row')?.result, 'unknown')
+  assert.equal(commandEvidence('python lint.py', 1, 'row')?.result, 'failed')
+  assert.equal(commandEvidence('python lint.py ; exit 0', 0, 'row'), undefined)
+  const r = { node: 'abc', script: 'lint.py' }
+  assert.equal(parseReceipt(r, 'r')?.evidence.result, 'unknown')
+  assert.equal(
+    parseReceipt({ ...r, exit: 0, rules: [{ name: 'r', result: 'failed' }] }, 'r')?.evidence.result,
+    'failed'
+  )
+  assert.equal(parseReceipt({ ...r, exit: 0, extra: true }, 'r'), undefined)
+  assert.equal(parseReceipt({ ...r, exit: '0' }, 'r'), undefined)
+  assert.equal(parseReceipt({ ...r, script: 'ghp_foo' }, 'r'), undefined)
+  assert.equal(parseReceipt({ ...r, result: 'notRun', exit: 0 }, 'r'), undefined)
+})
+test('workflow local receipts validate JSON and JSONL independently and mask argument values', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'attendance-receipts-'))
+  try {
+    const raw = JSON.stringify({
+      node: 'item',
+      revision: 'v2',
+      script: 'test.py',
+      args: ['--key', 'raw-secret'],
+      exit: 0
+    })
+    await writeFile(join(dir, 'one.json'), raw)
+    await writeFile(join(dir, 'two.jsonl'), raw + '\nnot-json\n{}')
+    await writeFile(join(dir, 'ignore.txt'), raw)
+    const r = await receipts(dir)
+    assert.equal(r.records.length, 2)
+    assert.equal(r.rejected, 2)
+    assert.equal(r.records[0].evidence.result, 'passed')
+    assert.equal(JSON.stringify(r).includes('raw-secret'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+test('workflow rejects subjective gates, versions can revert without mutating records, simulation is read-only', () => {
+  for (const name of ['审美', '風格', '美感', '主觀觀感', 'Style check', 'AESTHETIC appeal', 'subjective']) {
+    assert.equal(validChecks([{ name, mode: 'block' }]), false)
+    assert.throws(() => snapshot([], [{ name, mode: 'block' }], 0))
+    assert.equal(validChecks([{ name, mode: 'warn' }]), true)
+  }
+  const v1 = snapshot([], [{ name: 'lint', mode: 'block' }], 1)
+  const v2 = snapshot(
+    [v1],
+    [
+      { name: 'lint', mode: 'warn' },
+      { name: '审美', mode: 'warn' }
+    ],
+    2
+  )
+  const v3 = snapshot([v1, v2], v1.checks, 3)
+  assert.equal(v3.v, 3)
+  assert.equal(v3.removed, 1)
+  assert.equal(v2.changed, 1)
+  const evidence: Evidence[] = [
+    { source: 'machine', result: 'failed', ref: 'local', rules: [{ name: 'lint', result: 'failed' }] }
+  ]
+  const frozen = JSON.stringify(evidence)
+  assert.equal(simulate(v1.checks, evidence)[0].simulated, 'block')
+  assert.equal(simulate(v2.checks, evidence)[0].simulated, 'warn')
+  assert.equal(simulate(v1.checks, [])[0].simulated, 'unknown')
+  assert.equal(simulate(v1.checks, [{ ...evidence[0], source: 'reported' }])[0].actual, 'unknown')
+  assert.equal(JSON.stringify(evidence), frozen)
+})
+test('workflow reader keeps literal text, masks credentials, compares lines and never reconstructs missing bodies', () => {
+  const secret = [
+    'Bearer token1',
+    'OAuth token2',
+    'ghp_token3',
+    'github_pat_token4',
+    'sk-token5',
+    'AIzatoken6',
+    '-----BEGIN PRIVATE KEY-----\ntoken7\n-----END PRIVATE KEY-----',
+    '?password=token8',
+    'X-Api-Key: token9',
+    'authorization: Bearer token10',
+    '"password":"token11"',
+    'access_token=token12'
+  ].join('\n')
+  const masked = redact(secret)
+  assert.equal(masked.redacted, 12)
+  assert.equal(redact('--task-id task_123').body, '--task-id task_123')
+  assert.ok(!/token\d/.test(masked.body))
+  const body = 'line\n<script>alert(1)</script>\n' + 'x'.repeat(32000)
+  assert.equal(letter({ body, delivered: 'now' }).body, body)
+  assert.equal(letter().state, 'unavailable')
+  assert.equal(letter({ payload: '{"summary":"missing"}' }).body, '')
+  assert.equal(letter({ body: 'summary', payload: '{"summaryOnly":true}' }).state, 'summary')
+  assert.equal(letter({ body, delivered: 'yes', payload: '{"truncated":true}' }).state, 'partial')
+  assert.deepEqual(letter({ body, delivered: 'yes', payload: '{"images":["/tmp/a.png"]}' }).attachments, [
+    'a.png'
+  ])
+  assert.deepEqual(
+    lineDiff('one\ntwo', 'one\nthree').map((x) => x.sign),
+    [' ', '-', '+']
+  )
+})
+
+test('workflow redaction skips long hyphen runs quickly and masks hyphenated keys and flags', () => {
+  const run = '-'.repeat(20000)
+  const start = performance.now()
+  const result = redact(run)
+  assert.ok(performance.now() - start < 500, 'hyphens triggered excessive backtracking')
+  assert.deepEqual(result, { body: run, redacted: 0 })
+  for (const key of ['api-key', '--token'])
+    assert.deepEqual(redact(key + '=secret123'), { body: key + '=[REDACTED]', redacted: 1 })
+})
+
+import { newerWorkflowTarget, previousRound, threadFor, type Graph, type Mail } from './workflow-model.ts'
+import { workflowHandlers } from './workflow-worker.ts'
+test('workflow chronological prompt navigation follows exact chains and skips same-chat different items for diffs', () => {
+  const nodes = [wfRound(9002, 1, 4), wfRound(9003, 10, 20), { ...wfRound(9001, 0, 30), sid: 'other' }].map(
+    (n) => ({ ...n, source: 'items', request: '', output: '', input: '', evidence: [] })
+  )
+  const first: Mail = {
+    id: 'msg_1',
+    from: 'u9001',
+    to: 'u9003',
+    subject: '',
+    at: 10,
+    reply: '',
+    run: 'unbound',
+    root: 'chain',
+    type: 'handoff',
+    task: '',
+    dispatch: ''
+  }
+  const second = { ...first, id: 'msg_2', at: 18 }
+  const reply = {
+    ...first,
+    id: 'msg_reply',
+    at: 13,
+    from: first.to,
+    to: first.from,
+    reply: first.id,
+    root: '',
+    type: 'status'
+  }
+  const unrelated = { ...first, id: 'msg_other', to: 'u9002', at: 16 }
+  const g: Graph = {
+    nodes,
+    messages: [second, reply, unrelated, first],
+    edges: [],
+    selected: first.to,
+    line: first.from,
+    gaps: [],
+    receiptDir: ''
+  }
+  assert.deepEqual(
+    threadFor(g, first).map((m) => m.id),
+    [first.id, reply.id, second.id]
+  )
+  assert.equal(previousRound(g, second)?.id, first.id)
+  assert.equal(previousRound(g, reply), undefined)
+  assert.equal(previousRound(g, first), undefined)
+})
+test('workflow accepts seq 1 after restart and falls back to a unique tab when agents.list fails', async () => {
+  const handlers = new Map<string, Function>()
+  const hook = { dispose() {} }
+  let calls = 0
+  const api = {
+    host: {
+      call: async (name: string) => {
+        if (name === 'workspace.readContext') return { workspaceId: 'w' }
+        if (++calls === 1) throw Error('agents.list unavailable')
+        return { agents: {} }
+      }
+    },
+    commands: { register: () => hook },
+    panels: {
+      post() {},
+      handle(name: string, fn: Function) {
+        handlers.set(name, fn)
+        return hook
+      }
+    }
+  } as unknown as Parameters<typeof workflowHandlers>[0]
+  const start = () =>
+    workflowHandlers(
+      api,
+      {
+        focus: (context, agents) =>
+          focusedChat(
+            { unifiedTabs: { w: [{ id: 'tab', entityId: 'chat' }] } },
+            context,
+            [{ id: 'test', workspace: 'w', name: 'Editor', host: 'local' }],
+            agents
+          ),
+        match: async (targets) => targets.map((t) => associate([wfRound(1, 1, 2)], t)),
+        graph: async () => {
+          throw Error('unexpected graph request')
+        },
+        message: async () => letter()
+      },
+      async () => true
+    )
+  const open = async () => {
+    assert.equal(await handlers.get('attendance.workflowOpen')!({}), true)
+    const result = await handlers.get('attendance.workflowTarget')!()
+    assert.equal(result.choices[0]?.sid, 'chat')
+    return result
+  }
+  let stop = start()
+  const first = await open()
+  const last = await open()
+  assert.equal(last.seq, 2)
+  assert.equal(newerWorkflowTarget(last, first), true)
+  assert.equal(newerWorkflowTarget(first, last), false)
+  assert.equal(newerWorkflowTarget(last, last), false)
+  stop()
+  stop = start()
+  const restarted = await open()
+  assert.equal(restarted.seq, 1)
+  assert.equal(newerWorkflowTarget(restarted, last), true)
+  assert.equal(calls, 3)
+  stop()
+})
+test('workflow bridge retargets one editor, gates lazy bodies, and rejects stale writes and subjective gates', async () => {
+  const handlers = new Map<string, Function>()
+  const posted: string[] = []
+  const stored = new Map<string, unknown>()
+  const hook = { dispose() {} }
+  let calls = 0,
+    launches = 0
+  const item = wfRound(9003, 10, 50)
+  const host = {
+    storage: {
+      get: (key: string) => structuredClone(stored.get(key)),
+      set: (key: string, v: unknown) => stored.set(key, structuredClone(v))
+    },
+    commands: { register: () => hook },
+    panels: {
+      handle: (key: string, handler: Function) => {
+        handlers.set(key, handler)
+        return hook
+      },
+      post: (key: string) => posted.push(key)
+    }
+  } as unknown as Parameters<typeof workflowHandlers>[0]
+  const dispose = workflowHandlers(
+    host,
+    {
+      focus: async () => item.sid,
+      match: async () => [{ basis: 'session', choices: [item] }],
+      graph: async () => ({ nodes: [item], messages: [{ id: 'msg_a' }] }) as unknown as Graph,
+      message: async () => {
+        calls++
+        return letter({ body: 'private mail', delivered: 'yes' })
+      }
+    },
+    async () => {
+      launches++
+      return true
+    }
+  )
+  const req = (method: string, body: unknown, contributionId = 'workflow-board') =>
+    handlers.get('attendance.workflow' + method)!(body, { panel: { contributionId } })
+  await Promise.all([req('Open', { sid: item.sid }), req('Open', { sid: item.sid })])
+  assert.equal(launches, 1)
+  assert.deepEqual(posted, ['attendance.workflowChanged'])
+  await req('Graph', { id: item.id })
+  assert.equal((await req('Message', { id: 'msg_other' })).state, 'unavailable')
+  assert.equal((await req('Message', { id: 'msg_a' }, 'attendance-board')).state, 'unavailable')
+  assert.equal(calls, 0)
+  assert.equal((await req('Message', { id: 'msg_a' })).body, 'private mail')
+  const request = { id: item.id, scope: 'task', base: 0, checks: [{ name: 'style', mode: 'block' }] }
+  await assert.rejects(req('Draft', request))
+  const safe = { ...request, checks: [{ name: 'lint', mode: 'block' }] }
+  await req('Draft', safe)
+  await assert.rejects(req('Draft', safe))
+  assert.equal((await req('Draft', { scope: 'task', id: item.id })).length, 1)
+  assert.equal(JSON.stringify([...stored]).includes('private mail'), false)
+  dispose()
+})
+
+test('idle item chats get only their own local workspace title and never persist it', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'attendance-item-chat-'))
+  const items = new DatabaseSync(join(root, 'bot-items.sqlite'))
+  const db = new DatabaseSync(join(root, 'agent-session-domain.db'))
+  try {
+    items.exec(`CREATE TABLE items(uid, number, owner_bot_id, chat_id, title, status, snoozed_until, updated_at);
+      CREATE TABLE item_links(item_uid, kind, ref)`)
+    db.exec('CREATE TABLE agent_session_records(session_id PRIMARY KEY, record_json)')
+    const data = input()
+    for (const [index, chat] of [solo, testId(2), testId(3), testId(4), sid].entries()) {
+      items.prepare("INSERT INTO items VALUES(?,?,'b',?,'Item','needs_you',NULL,?)").run(chat, index, chat, index)
+      const location = {
+        workspaceId: index === 2 ? 'folder:c' : 'folder:b',
+        executionHostId: index === 3 ? 'remote' : 'local'
+      }
+      const conversationName = index === 1 ? 'Follow   up ' + 'x'.repeat(90) : 'Wrong title'
+      db.prepare('INSERT INTO agent_session_records VALUES(?,?)').run(chat, JSON.stringify({ location, conversationName }))
+    }
+    data.activeItems = await readActiveItems(root, t, data.roster)
+    const named = data.activeItems.filter((item) => item.chatTitle)
+    assert.equal(named.length, 1)
+    assert.equal(named[0].chatId, testId(2))
+    assert.equal(named[0].chatTitle?.startsWith('Follow up '), true)
+    assert.ok(named[0].chatTitle!.length <= 80)
+    assert.equal(data.activeItems.find((i) => i.chatId === solo)?.homeChat, true)
+    const b = empty()
+    syncLocal(b, data, t)
+    const lane = buildBotTopology(row(b, t), b, '', t, createI18n('zh-CN'))!
+    assert.equal(lane.execs.length, 5)
+    assert.equal(lane.execs.filter((e) => e.name === '主聊天').length, 1)
+    assert.equal(lane.execs.filter((e) => e.name === named[0].chatTitle).length, 1)
+    assert.equal(lane.execs.some((e) => e.name === 'Wrong title'), false)
+    assert.equal(JSON.stringify(persistable(b)).includes('Follow up'), false)
+    db.exec('DROP TABLE agent_session_records')
+    assert.equal((await readActiveItems(root, t, data.roster)).length, 5)
+  } finally {
+    items.close()
+    db.close()
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('active items and worker contexts read only linked metadata and keep dispatch ordering', async () => {
   const root = await mkdtemp(join(tmpdir(), 'attendance-topology-'))
   try {
@@ -7734,6 +10242,96 @@ test('syncLocal retains only active topology metadata across incremental reads a
   assert.deepEqual(b.activeItems, [])
 })
 
+test('topology clicks focus one exact tab or reopen its owner, never a different workspace', async () => {
+  const data = input()
+  const workspaceId = 'folder:' + testId(1)
+  data.roster![0].workspace = workspaceId
+  const first = { bot: a.bot, sid: solo, homeChat: true, title: 'Private name' }
+  const second = { ...first, sid: testId(7), homeChat: false, current: true }
+  data.openChats = [first, second]
+  const item = { botId: 'b', chatId: second.sid, uid: 'issue', status: 'waiting', number: 15 } as const
+  data.activeItems = [item]
+  const focused: unknown[] = [], reopened: string[] = [], workspaces: unknown[] = []
+  let focus = true, reopen = true, missingHandle = false
+  const host = mockHost({
+    results: {
+      'agents.list': (p: unknown) => {
+        workspaces.push(p)
+        return { agents: data.openChats!.map((c) => ({
+          sessionId: c.sid, terminalId: missingHandle && c.sid === second.sid ? null : 'pane-' + c.sid,
+          title: c.title ?? null,
+          agent: 'codex', state: 'done', stateStartedAt: t
+        })) }
+      },
+      'terminal.list': (p: unknown) => {
+        workspaces.push(p)
+        missingHandle = false
+        return { terminals: [], truncated: false }
+      },
+      'terminal.focus': (p: unknown) => {
+        focused.push(p)
+        return { focused: focus }
+      },
+      'workspace.open': (p: unknown) => {
+        focused.push(p)
+        return { opened: true }
+      }
+    }
+  })
+  let stop!: () => Promise<void>
+  const worker = await mountWorker({
+    default(orca) {
+      stop = start(
+        orca, async () => data, () => t, 0,
+        async () => ({ hosts: ['local'], omitted: [], partial: false, rows: [] }),
+        undefined, undefined, undefined, undefined, undefined,
+        async (_ref, id) => {
+          reopened.push(id)
+          return { ok: reopen, focused: reopen }
+        }
+      )
+    }
+  }, { host })
+  try {
+    const req = { kind: 'chat' as const, botId: a.bot, chatId: second.sid, exact: true }
+    const toItem = { ...req, itemUid: item.uid }
+    const click = (r: typeof req & { itemUid?: string }) => worker.request('attendance.jump', r)
+    const snap = await worker.request('attendance.read')
+    assert.deepEqual(snap.openChats, data.openChats)
+    assert.equal(restore(host.data().storage['attendance.v1']).openChats, undefined)
+    assert.deepEqual(await click(req), { ok: true })
+    assert.deepEqual(await click(toItem), { ok: true })
+    assert.deepEqual(workspaces, [{ workspaceId }, { workspaceId }])
+    assert.deepEqual(focused.splice(0), Array(2).fill({ terminalId: 'pane-' + second.sid }))
+    assert.equal(reopened.length, 0)
+    missingHandle = true
+    assert.deepEqual(await click(req), { ok: true })
+    assert.deepEqual(focused.splice(0), [{ terminalId: 'pane-' + second.sid }])
+    focus = false
+    assert.equal((await click(req)).ok, false)
+    assert.deepEqual(focused.splice(0), [{ terminalId: 'pane-' + second.sid }])
+    assert.equal(reopened.length, 0)
+    data.openChats = [first]
+    await worker.request('attendance.refresh')
+    assert.deepEqual(await click(toItem), { ok: true })
+    assert.deepEqual(reopened.splice(0), [second.sid])
+    reopen = false
+    assert.equal((await click(toItem)).ok, false)
+    assert.deepEqual(reopened.splice(0), [second.sid])
+    data.activeItems = [{ ...item, chatId: first.sid }]
+    await worker.request('attendance.refresh')
+    assert.equal((await click(toItem)).ok, false)
+    assert.equal((await click({ ...req, chatId: '' })).ok, false)
+    assert.equal(reopened.length + focused.length, 0)
+    focus = true
+    assert.deepEqual(await click({ ...toItem, chatId: first.sid }), { ok: true })
+    assert.deepEqual(focused, [{ terminalId: 'pane-' + first.sid }])
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
+})
+
 test('live worker jumps focus the worktree, then prefer its workspace over Bot home', async () => {
   const calls: unknown[] = []
   let focus = true,
@@ -7807,7 +10405,131 @@ test('live worker jumps focus the worktree, then prefer its workspace over Bot h
   }
 })
 
-test('topology uses only explicit worker links and keeps direct branches below all task lanes', () => {
+test('chat membership follows the item owner across working, idle and waiting turns', () => {
+  const b = run()
+  const working = { bot: a.bot, group: '', chatId: solo, uid: 'a', number: 89, status: 'working' } as const
+  const waiting = { ...working, uid: 'b', number: 85, status: 'waiting' } as const
+  const chat = { ...b.sessions[0], sid: solo, group: '' }
+  b.sessions = [chat]
+  const build = () => buildBotTopology(row(b, t), b, '', t)!
+  b.activeItems = [waiting, working]
+  assert.deepEqual(build().execs[0].taskIds, ['task-0', 'task-1'])
+  b.activeItems = [working, { ...waiting, status: 'working' }]
+  assert.deepEqual(build().execs[0].taskIds, ['task-0', 'task-1'])
+  b.activeItems.push(
+    ...Array.from({ length: 5 }, (_, i) => ({
+      ...working,
+      uid: 'other-' + i,
+      number: 90 + i,
+      chatId: 'other-' + i
+    }))
+  )
+  assert.equal(build().overflowTasks, 1)
+  assert.deepEqual(build().execs[0].taskIds, ['task-5'])
+  b.activeItems = [waiting]
+  for (const state of ['working', 'waiting', 'blocked'] as const) {
+    b.sessions = [{ ...chat, state }]
+    const lane = build()
+    assert.equal(lane.execs.length, 1)
+    assert.deepEqual(lane.execs[0].taskIds, [lane.tasks[0].id])
+    assert.equal(lane.execs[0].status, state)
+  }
+  b.sessions = []
+  assert.equal(build().execs[0].status, 'idle')
+  b.sessions = [{ ...chat, worker: true }]
+  assert.deepEqual(build().execs[0].taskIds, [])
+  b.activeItems = [{ ...working, chatId: '' }]
+  b.sessions = [{ ...chat, sid: '' }]
+  assert.deepEqual(build().execs[0].taskIds, [])
+  b.sessions = []
+  const missing = build()
+  assert.equal(missing.execs[0].status, 'unknown')
+  assert.equal(missing.execs[0].jump, undefined)
+  assert.equal(missing.tasks[0].jump, undefined)
+  assert.deepEqual(missing.execs[0].taskIds, [missing.tasks[0].id])
+  const graph = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
+  assert.ok(graph.edges.every((e) => e.kind !== 'owns' || !e.from.endsWith('-bot')))
+})
+
+test('six open items share one owner even after the turn ends or a reply is unread', () => {
+  const b = run()
+  const chat = { ...b.sessions[0], sid: solo, group: '' }
+  b.activeItems = Array.from({ length: 6 }, (_, i) => ({
+    bot: a.bot,
+    group: '',
+    chatId: solo,
+    uid: 'item-' + i,
+    number: i + 1,
+    status: 'needs_you',
+    chatTitle: 'Review'
+  }))
+  const reply = { key: 'key', bot: a.bot, group: '', sid: solo, end: t - 100, ackAt: 0, title: 'Review' }
+  for (const status of ['working', 'idle', 'unread']) {
+    b.sessions = status === 'working' ? [chat] : []
+    b.unreadReplies = status === 'unread' ? [reply] : []
+    const graph = buildGlobalTopology([row(b, t)], b, '', t)
+    assert.equal(graph.execs, status === 'working' ? 1 : 0)
+    assert.equal(graph.lanes[0].bot.activeCount, graph.execs)
+    assert.equal(graph.lanes[0].bot.waitingCount, 0)
+    for (const direction of ['LR', 'TB'] as const) {
+      const { headers, nodes, edges } = layoutGlobalTopology(graph, direction, 280)
+      assert.deepEqual(headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
+      const [root, owner, ...pending] = nodes
+      assert.ok(owner.kind === 'chat')
+      assert.equal(owner.status, status)
+      if (status !== 'working') {
+        assert.equal(owner.name, 'Review')
+        assert.equal(owner.since, 0)
+      }
+      assert.deepEqual(owner.jump, { kind: 'chat', botId: a.bot, chatId: solo })
+      assert.equal(pending.length, 6)
+      assert.ok(pending.every((n) => n.kind === 'task' && edges.some((e) => e.from === owner.id && e.to === n.id)))
+      assert.equal(edges.length, 7)
+      assert.equal(edges[0].from, root.id)
+      assert.equal(edges[0].to, owner.id)
+      if (direction === 'LR') {
+        assert.equal(root.y, owner.y)
+        assert.equal(owner.y, (pending[0].y + pending[5].y) / 2)
+        assert.ok(root.x + root.w < owner.x && owner.x + owner.w < pending[0].x)
+      } else {
+        assert.ok(pending.every((n) => n.y > owner.y + owner.h))
+        assert.ok(edges.every((e) => e.d.includes(' Q ')))
+      }
+    }
+  }
+  b.activeItems[0].chatId = testId(8)
+  const reassigned = buildGlobalTopology([row(b, t)], b, '', t)
+  assert.deepEqual(reassigned.lanes[0].execs.map((e) => e.taskIds.length), [5, 1])
+})
+
+test('unread chats follow the filtered badge and quiet bots remain separate from unverified bots', () => {
+  const b = empty()
+  syncLocal(b, input(), t)
+  const idle = row(b, t)
+  const peer = { ...idle, bot: { ...idle.bot, id: 'peer/b', host: 'peer' } }
+  const unknown = { ...idle, state: 'unknown' as const, bot: { ...idle.bot, id: 'peer/offline' } }
+  const reply = { key: 'a', bot: a.bot, group: '', sid: solo, end: t, ackAt: 0, title: 'Follow up' }
+  b.unreadReplies = [reply, { ...reply, bot: peer.bot.id, key: 'peer' }]
+  const rows = [idle, peer, unknown]
+  const build = (end: number) =>
+    buildGlobalTopology(rows, b, '', t, createI18n('en'), scopedUnreadReplies(b, { a: end }))
+  const unread = build(t - 1)
+  assert.equal(unread.lanes.length, 1)
+  assert.equal(unread.lanes[0].execs[0].reply?.key, 'a')
+  assert.equal(unread.tasks + unread.execs, 0)
+  assert.deepEqual(unread.idle.map((n) => n.botId), [peer.bot.id])
+  assert.deepEqual(unread.unknown.map((n) => n.botId), [unknown.bot.id])
+  assert.equal(build(t).lanes.length, 0)
+  assert.equal(build(t).idle.length, 2)
+  assert.equal(buildGlobalTopology(rows, b, 'local/g', t).lanes.length, 0)
+  assert.equal(buildGlobalTopology([peer], b, '', t).lanes.length, 0)
+  const { nodes, edges } = layoutGlobalTopology(unread, 'LR', 700)
+  assert.equal(nodes.length, 2)
+  assert.equal(edges[0].status, 'unread')
+  assert.equal(edges[0].kind, 'chat')
+})
+
+test('topology routes each live branch from its bot and converges on a shared item only once', () => {
   const b = empty()
   syncLocal(b, input(), t)
   assert.equal(buildBotTopology(row(b, t), b, '', t), null)
@@ -7820,12 +10542,11 @@ test('topology uses only explicit worker links and keeps direct branches below a
     topo.tasks.map((task) => task.number),
     [5, 7]
   )
-  assert.equal(topo.execs[0].parentId, topo.tasks[0].id)
-  assert.equal(topo.execs[0].name, 'Private worker')
-  assert.deepEqual(
-    topo.execs.slice(1).map((e) => e.parentId),
-    ['bot', 'bot']
-  )
+  const workerNode = (graph = build()) => graph.execs.find((e) => e.kind === 'worker')!
+  assert.deepEqual(workerNode(topo).taskIds, [topo.tasks[0].id])
+  assert.equal(workerNode(topo).name, 'Private worker')
+  assert.deepEqual(topo.execs.find((e) => e.kind === 'chat' && e.grouped)!.taskIds, [topo.tasks[0].id])
+  assert.deepEqual(topo.execs.find((e) => e.name === 'Direct chat')!.taskIds, [])
   const scoped = build('local/g')
   assert.equal(scoped.tasks.length, 1)
   assert.deepEqual(
@@ -7834,31 +10555,50 @@ test('topology uses only explicit worker links and keeps direct branches below a
   )
   const worker = b.sessionMeta![testId(7)]
   delete worker.itemUid
-  assert.equal(build().execs[0].parentId, topo.tasks[0].id)
+  assert.deepEqual(workerNode().taskIds, [topo.tasks[0].id])
   b.activeItems![1].dispatches = [worker.dispatch!]
-  assert.ok(build().execs.every((e) => e.parentId === 'bot'))
+  assert.deepEqual(workerNode().taskIds, [])
   delete worker.dispatch
-  const unlinked = build()
-  assert.ok(unlinked.execs.every((e) => e.parentId === 'bot'))
-  const orphan = unlinked.execs.find((e) => e.kind === 'worker')!
+  const orphan = workerNode()
+  assert.deepEqual(orphan.taskIds, [])
   const direct = layoutFor('LR').edges.find((e) => e.to === 'lane-0-' + orphan.id)!
   assert.equal(direct.kind, 'executes')
-  assert.ok(direct.d.includes(' C ') && direct.d.includes(' L '))
+  assert.ok(direct.d.includes(' C ') && !direct.d.includes(' L '))
   worker.itemUid = 'one'
   const layout = layoutFor('LR')
   assert.equal(layout.width, 736)
-  assert.equal(layout.headers.length, 3)
+  assert.deepEqual(
+    layout.headers.map((h) => h.tier),
+    ['bot', 'exec', 'tasks']
+  )
   const tasks = layout.nodes.filter((n) => n.kind === 'task')
-  assert.ok(layout.edges.filter((e) => e.kind === 'owns').every((e) => !e.d.includes(' L ')))
-  const bypasses = layout.edges.filter((e) => e.kind === 'chat')
-  assert.equal(bypasses.length, 2)
-  for (const edge of bypasses) {
-    const node = layout.nodes.find((n) => n.id === edge.to)!
-    assert.ok(tasks.every((task) => task.y + task.h < node.y))
-    assert.ok(edge.d.includes(' C ') && edge.d.includes(' L '))
+  assert.equal(tasks.length, 2)
+  const runs = layout.nodes.filter((n) => n.kind === 'chat' || n.kind === 'worker')
+  assert.equal(runs.length, 4)
+  assert.ok(runs.every((n) => n.x + n.w < tasks[0].x))
+  assert.ok(runs.every((n) => layout.edges.some((e) => e.from === 'lane-0-bot' && e.to === n.id)))
+  const linked = layout.edges.filter((e) => e.to === tasks[0].id)
+  assert.equal(linked.length, 2)
+  for (const edge of linked) {
+    const source = runs.find((n) => n.id === edge.from)!
+    assert.ok(source.kind === 'worker' || (source.kind === 'chat' && source.grouped))
+    assert.equal(edge.kind, 'owns')
+    assert.equal(edge.x1, source.x + source.w)
+    assert.equal(edge.y1, source.y + source.h / 2)
+    assert.ok(edge.d.endsWith(`, ${tasks[0].x} ${tasks[0].y + tasks[0].h / 2}`))
   }
+  const pending = layout.edges.find((e) => e.to === tasks[1].id)!
+  const inactive = runs.find((n) => n.id === pending.from)!
+  assert.ok(inactive.kind === 'chat' && inactive.grouped && inactive.status === 'idle')
+  assert.deepEqual(inactive.jump, { kind: 'chat', botId: a.bot, chatId: other })
   const vertical = layoutFor('TB')
   assert.equal(vertical.width, 256)
+  assert.deepEqual(
+    vertical.headers.map((h) => h.tier),
+    ['bot', 'exec', 'tasks']
+  )
+  const endpoints = (e: { from: string; to: string }) => [e.from, e.to]
+  assert.deepEqual(vertical.edges.map(endpoints), layout.edges.map(endpoints))
   assert.ok(vertical.edges.every((e) => e.d.includes(' Q ')))
   assert.ok(
     vertical.nodes.every(
@@ -7866,12 +10606,9 @@ test('topology uses only explicit worker links and keeps direct branches below a
     )
   )
   const tasksOnly = layoutFor('LR', '?')
-  assert.deepEqual(
-    tasksOnly.headers.map((h) => h.tier),
-    ['bot', 'tasks']
-  )
-  assert.equal(tasksOnly.width, 524)
-  assert.ok(tasksOnly.edges.every((e) => e.kind === 'owns'))
+  assert.deepEqual(tasksOnly.headers.map((h) => h.tier), ['bot', 'exec', 'tasks'])
+  assert.equal(tasksOnly.width, 736)
+  assert.deepEqual(tasksOnly.edges.map((e) => e.kind), ['chat', 'owns'])
   b.activeItems = []
   const compact = layoutFor('LR')
   assert.equal(compact.width, 524)
@@ -7917,9 +10654,11 @@ test('topology caps, priority, session deduplication, unknown starts and paired 
   assert.equal(topo.overflowExecs, 1)
   assert.equal(topo.execs.length, 8)
   assert.equal(topo.execs[0].since, t - 6000)
-  const { nodes } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
-  const leaves = nodes.filter((n) => n.kind === 'worker')
-  assert.equal(nodes.find((n) => n.id === 'lane-0-' + topo.tasks[0].id)?.y, (leaves[0].y + leaves[6].y) / 2)
+  const { nodes, edges } = layoutGlobalTopology(buildGlobalTopology([row(b, t)], b, '', t), 'LR', 900)
+  const parent = nodes.find((n) => n.id === 'lane-0-' + topo.tasks[0].id)!
+  assert.equal(edges.filter((e) => e.to === parent.id).length, 8)
+  assert.equal(edges.filter((e) => e.kind === 'owns').length, 13)
+  assert.equal(nodes.filter((n) => n.kind === 'chat').length, 1)
   b.sessions = [worker]
   assert.equal(buildBotTopology(row(b, t), b, '', t, createI18n('zh-CN'))!.execs[0].name, '子任务')
   b.bots[0].host = 'peer'
@@ -7929,7 +10668,7 @@ test('topology caps, priority, session deduplication, unknown starts and paired 
   assert.equal(paired.tasks.length, 0)
   assert.equal(paired.execs[0].name, 'Worker')
   assert.equal(paired.execs[1].since, 0)
-  assert.ok(paired.execs.every((e) => !e.jump && e.parentId === 'bot'))
+  assert.ok(paired.execs.every((e) => !e.jump && !e.taskIds.length))
 })
 
 test('global topology sorts filtered swimlanes and isolates identical session IDs across bots', () => {
@@ -7960,4 +10699,997 @@ test('global topology sorts filtered swimlanes and isolates identical session ID
     assert.ok(nodes.every((n) => n.x + n.w <= width && dividers.every((y) => n.y > y || n.y + n.h < y)))
     if (direction === 'TB') assert.equal(width, 244)
   }
+})
+
+import { request as httpRequest } from 'node:http'
+import * as nodeModule from 'node:module'
+import { readFile } from 'node:fs/promises'
+import { createStripTs, workflowServer } from './workflow-server.ts'
+
+test('workflow TypeScript uses one lazy Bun transpiler, falls back to Node, and reports missing support', () => {
+  let instances = 0
+  class Transpiler {
+    constructor(options: { loader: 'ts' }) {
+      assert.deepEqual(options, { loader: 'ts' })
+      instances++
+    }
+    transformSync(source: string) {
+      return 'bun:' + source
+    }
+  }
+  const source = 'export const count: number = 1'
+  const bun = createStripTs({ Transpiler })
+  assert.equal(instances, 0)
+  assert.equal(bun(source), 'bun:' + source)
+  assert.equal(bun('second'), 'bun:second')
+  assert.equal(instances, 1)
+  assert.equal(createStripTs({})(source), nodeModule.stripTypeScriptTypes(source))
+  assert.throws(() => createStripTs({}, {})(source), /ts_transpiler_unavailable/)
+})
+
+async function enterWorkflow(url: string) {
+  const { origin } = new URL(url)
+  const entry = await fetch(url, { redirect: 'manual' })
+  assert.equal(entry.status, 302)
+  assert.equal(entry.headers.get('location'), '/')
+  assert.equal(entry.headers.get('cache-control'), 'no-store')
+  const value = entry.headers.get('set-cookie') || ''
+  assert.match(value, /^orca_wf=[\w-]{43}; HttpOnly; SameSite=Strict; Path=\/$/)
+  const cookie = value.split(';')[0]
+  const headers = { cookie, origin, 'X-Orca-Workflow': '1', 'Content-Type': 'application/json' }
+  const rpc = (name: string, input?: unknown) =>
+    fetch(origin + '/api/rpc', { method: 'POST', headers, body: JSON.stringify({ name, input }) })
+  return { origin, cookie, headers, rpc }
+}
+
+test('workflow server binds on demand, restricts hosts, consumes tickets and serves only the canvas', async () => {
+  let now = 0
+  const server = workflowServer(() => null, { port: 0, clock: () => now })
+  assert.throws(() => server.issueEntryUrl())
+  await Promise.all([server.ensureRunning(), server.ensureRunning()])
+  const url = server.issueEntryUrl()
+  const second = workflowServer(() => null, { port: Number(new URL(url).port) })
+  try {
+    assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/\?ticket=[\w-]{43}$/)
+    const { origin, cookie } = await enterWorkflow(url)
+    await second.ensureRunning()
+    assert.notEqual(new URL(second.issueEntryUrl()).origin, origin)
+    const get = (path: string) => fetch(origin + path, { headers: { cookie } })
+    for (const path of [
+      '/',
+      '/workflow.ts',
+      '/api/events',
+      '/api/rpc',
+      '/?ticket=invalid',
+      new URL(url).search
+    ])
+      assert.equal(
+        (await fetch(origin + path, { method: path === '/api/rpc' ? 'POST' : 'GET', redirect: 'manual' }))
+          .status,
+        403
+      )
+    assert.equal((await fetch(url, { redirect: 'manual', headers: { cookie } })).status, 302)
+    const expired = server.issueEntryUrl()
+    now += 60_000
+    assert.equal((await fetch(expired, { redirect: 'manual' })).status, 403)
+    const oldest = server.issueEntryUrl()
+    for (let i = 0; i < 16; i++) server.issueEntryUrl()
+    assert.equal((await fetch(oldest, { redirect: 'manual' })).status, 403)
+    // Preserve the raw path and Host header, both of which fetch can rewrite.
+    const status = (path: string, host = new URL(url).host) =>
+      new Promise<number | undefined>((resolve, reject) => {
+        httpRequest(origin, { path, headers: { host, cookie } }, (res) => {
+          assert.equal(res.socket.remoteAddress, '127.0.0.1')
+          res.resume()
+          resolve(res.statusCode)
+        })
+          .on('error', reject)
+          .end()
+      })
+    assert.equal(await status('/', 'other.invalid'), 403)
+    for (const path of [
+      '/worker.ts',
+      '/../orca-plugin.json',
+      '/%2e%2e/workflow.ts',
+      '/src/workflow.ts',
+      '/a/../workflow.ts'
+    ])
+      assert.equal(await status(path), 404)
+    server.setAppearance('light', 'zh-Hant')
+    const page = await get('/')
+    assert.equal(page.headers.get('content-type'), 'text/html; charset=utf-8')
+    assert.equal(page.headers.get('cache-control'), 'no-store')
+    assert.match(page.headers.get('content-security-policy') || '', /frame-ancestors 'none'/)
+    const html = await page.text()
+    assert.ok(html.includes('<html lang="zh-Hant" data-surface="browser" class="light">'))
+    assert.match(html, /<script src="\/bridge.js"><\/script>\s*<script type="module" src=".\/workflow.ts">/)
+    for (const file of ['workflow.ts', 'workflow-model.ts', 'i18n.ts', 'locales.ts']) {
+      const js = await get('/' + file)
+      assert.equal(js.headers.get('content-type'), 'text/javascript; charset=utf-8')
+      assert.equal(js.headers.get('cache-control'), 'no-store')
+      assert.equal(
+        await js.text(),
+        nodeModule.stripTypeScriptTypes(await readFile(new URL(file, import.meta.url), 'utf8'))
+      )
+    }
+  } finally {
+    second.dispose()
+    server.dispose()
+  }
+})
+
+test('disposing during a bind cannot leave an old workflow listener running after restart', async () => {
+  const server = workflowServer(() => null, { port: 0 })
+  try {
+    const start = server.ensureRunning()
+    server.dispose()
+    await Promise.all([assert.rejects(start), server.ensureRunning()])
+    await enterWorkflow(server.issueEntryUrl())
+  } finally {
+    server.dispose()
+  }
+})
+
+test('workflow RPC enforces origin, custom header, JSON, method and byte limits and hides errors', async () => {
+  let calls = 0
+  const server = workflowServer(
+    () => {
+      calls++
+      throw Error('private diagnostics')
+    },
+    { port: 0 }
+  )
+  try {
+    await server.ensureRunning()
+    const { rpc, origin, headers, cookie } = await enterWorkflow(server.issueEntryUrl())
+    const post = (headers: Record<string, string>, body = '{"name":"attendance.workflowTarget"}') =>
+      fetch(origin + '/api/rpc', { method: 'POST', headers, body })
+    assert.equal((await post({ cookie, origin, 'Content-Type': 'application/json' })).status, 403)
+    assert.equal((await post({ ...headers, origin: 'https://other.invalid' })).status, 403)
+    assert.equal((await post({ ...headers, 'Content-Type': 'text/plain' })).status, 403)
+    assert.equal((await post(headers, '{')).status, 400)
+    assert.equal((await rpc('attendance.workflowOpen')).status, 404)
+    assert.equal((await rpc('constructor')).status, 404)
+    assert.equal((await rpc('attendance.workflowGraph', { id: '測'.repeat(90000) })).status, 413)
+    assert.equal(calls, 0)
+    const error = await rpc('attendance.workflowTarget')
+    assert.equal(error.status, 500)
+    assert.deepEqual(await error.json(), { ok: false, error: 'request_failed' })
+    assert.equal(calls, 1)
+  } finally {
+    server.dispose()
+  }
+})
+
+test('workflow idle shutdown waits for SSE disconnect, rotates sessions and disposes immediately', async () => {
+  const server = workflowServer(() => null, { port: 0, idleMs: 120 })
+  try {
+    await server.ensureRunning()
+    const { origin, cookie } = await enterWorkflow(server.issueEntryUrl())
+    const events = await fetch(origin + '/api/events', { headers: { cookie } })
+    assert.equal(events.headers.get('content-type'), 'text/event-stream; charset=utf-8')
+    await delay(220)
+    assert.equal((await fetch(origin, { headers: { cookie } })).status, 200)
+    await events.body!.cancel()
+    await delay(250)
+    await assert.rejects(fetch(origin))
+    await server.ensureRunning()
+    const next = await enterWorkflow(server.issueEntryUrl())
+    assert.notEqual(next.cookie, cookie)
+    assert.equal((await fetch(next.origin, { headers: { cookie } })).status, 403)
+    server.dispose()
+    await assert.rejects(fetch(next.origin))
+  } finally {
+    server.dispose()
+  }
+})
+
+test('workflow catalog authorizes graph selection across both surfaces without granting message or draft access', async () => {
+  const first = wfRound(1, 10, 20)
+  const second = wfRound(2, 30, 40)
+  const chat: Candidate = { ...wfRound(0, 10, 20), kind: 'chat', id: 'chain_a', uid: '' }
+  const bots = [{ id: 'test', name: 'Studio', host: 'local' }]
+  let directory = buildWorkflowCatalog(bots, [first])
+  const reads: string[] = []
+  let dispose!: () => void
+  const worker = await mountWorker({
+    default(orca) {
+      dispose = workflowHandlers(
+        orca,
+        {
+          focus: async () => '',
+          match: async (targets) => targets.map((target) => associate([], target)),
+          list: async () => directory,
+          graph: async (id) =>
+            ({
+              nodes: [id === first.id ? first : id === chat.id ? chat : second],
+              messages: [{ id: 'msg_' + id }]
+            }) as unknown as Graph,
+          message: async (id) => {
+            reads.push(id)
+            return letter({ body: id, delivered: 'yes' })
+          }
+        },
+        undefined,
+        undefined,
+        (rpc) => workflowServer(rpc, { port: 0 })
+      )
+    }
+  })
+  try {
+    const { url } = await worker.request('attendance.workflowBrowser', { sid: 'unlinked' })
+    const { rpc } = await enterWorkflow(url)
+    const graph = (id: string) => rpc('attendance.workflowGraph', { id })
+    const message = async (id: string) =>
+      (await rpc('attendance.workflowMessage', { id: 'msg_' + id })).json()
+    const draft = (id: string) => rpc('attendance.workflowDraft', { scope: 'task', id })
+    assert.equal((await graph(first.id)).status, 500)
+    assert.deepEqual(await worker.request('attendance.workflowCatalog'), directory)
+    assert.equal((await draft(first.id)).status, 500)
+    assert.deepEqual(await message(first.id), { ok: true, output: letter() })
+    assert.equal((await graph(first.id)).status, 200)
+    await message(first.id)
+    assert.equal((await draft(first.id)).status, 200)
+    directory = buildWorkflowCatalog(bots, [second])
+    assert.deepEqual(await (await rpc('attendance.workflowCatalog')).json(), { ok: true, output: directory })
+    assert.equal((await graph('unknown')).status, 500)
+    assert.equal((await draft(second.id)).status, 500)
+    assert.deepEqual(await message(second.id), { ok: true, output: letter() })
+    await worker.request('attendance.workflowGraph', { id: second.id })
+    assert.deepEqual(await message(first.id), { ok: true, output: letter() })
+    await message(second.id)
+    assert.deepEqual(reads, ['msg_u1', 'msg_u2'])
+    directory = buildWorkflowCatalog(bots, [chat])
+    await worker.request('attendance.workflowCatalog')
+    assert.equal((await graph(chat.id)).status, 200)
+    assert.equal((await draft(chat.id)).status, 500)
+    assert.deepEqual(await message(second.id), { ok: true, output: letter() })
+    assert.equal((await message(chat.id)).output.body, 'msg_chain_a')
+    assert.equal((await draft(first.id)).status, 500)
+    assert.equal((await graph(first.id)).status, 500)
+  } finally {
+    dispose()
+    await worker.deactivate()
+  }
+})
+
+test('browser RPC shares graph scope, draft versions and the live worktree jump executor', async () => {
+  const host = mockHost({
+    results: {
+      'agents.list': {
+        agents: [
+          {
+            sessionId: testId(7),
+            terminalId: 'exact',
+            agent: 'codex',
+            state: 'working',
+            title: null,
+            stateStartedAt: t
+          }
+        ]
+      },
+      'terminal.focus': { focused: true }
+    }
+  })
+  const item = { ...wfRound(9003, 10, 50), sid: testId(7), bot: a.bot }
+  const next = { ...item, id: 'next', dispatch: 'next' }
+  const reads: string[] = []
+  let launches = 0
+  let server!: ReturnType<typeof workflowServer>
+  let stop!: () => Promise<void>
+  const worker = await mountWorker(
+    {
+      default(orca) {
+        stop = start(
+          orca,
+          async () => dispatchedInput(),
+          () => t,
+          0,
+          async () => ({ hosts: ['local'], omitted: [], partial: false, rows: [] }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          (jump) =>
+            workflowHandlers(
+              orca,
+              {
+                focus: async () => item.sid,
+                match: async (targets) => targets.map((target) => associate([item, next], target)),
+                graph: async () =>
+                  ({
+                    nodes: [item],
+                    messages: [{ id: 'msg_a' }],
+                    receiptDir: join('profile', 'bot-attendance-receipts')
+                  }) as unknown as Graph,
+                message: async (id) => {
+                  reads.push(id)
+                  return letter({ body: 'private mail', delivered: 'yes' })
+                }
+              },
+              async () => {
+                launches++
+                return true
+              },
+              jump,
+              (rpc) => (server = workflowServer(rpc, { port: 0 }))
+            )
+        )
+      }
+    },
+    { host }
+  )
+  try {
+    assert.equal(await worker.command('openWorkflowBoard'), '✓')
+    assert.throws(() => server.issueEntryUrl())
+    const { url } = await worker.request('attendance.workflowBrowser', { uid: item.uid, id: item.id })
+    assert.equal(launches, 1)
+    const { rpc } = await enterWorkflow(url)
+    assert.deepEqual(await worker.request('attendance.workflowCatalog'), { bots: [] })
+    const target = await worker.request('attendance.workflowTarget')
+    assert.deepEqual(target.choices, [item])
+    assert.deepEqual(await (await rpc('attendance.workflowTarget')).json(), { ok: true, output: target })
+    const message = async (id: string) => (await rpc('attendance.workflowMessage', { id })).json()
+    assert.deepEqual(await message('msg_a'), { ok: true, output: letter() })
+    assert.equal((await rpc('attendance.workflowGraph', { id: next.id })).status, 500)
+    const response = await rpc('attendance.workflowGraph', { id: item.id })
+    assert.equal(response.status, 200)
+    const { output } = (await response.json()) as { output: string }
+    const { inflateRawSync } = await import('node:zlib')
+    const graph = JSON.parse(inflateRawSync(Buffer.from(output, 'base64')).toString())
+    assert.equal(graph.receiptDir, 'bot-attendance-receipts')
+    assert.deepEqual(await message('msg_other'), { ok: true, output: letter() })
+    assert.deepEqual(await message('msg_a'), {
+      ok: true,
+      output: letter({ body: 'private mail', delivered: 'yes' })
+    })
+    assert.deepEqual(reads, ['msg_a'])
+    const draft = {
+      scope: 'task' as const,
+      id: item.id,
+      base: 0,
+      checks: [{ name: 'lint', mode: 'block' as const }]
+    }
+    assert.equal((await rpc('attendance.workflowDraft', draft)).status, 200)
+    await assert.rejects(worker.request('attendance.workflowDraft', draft))
+    const req = { kind: 'chat', botId: item.bot, chatId: item.sid }
+    assert.deepEqual(await (await rpc('attendance.jump', req)).json(), { ok: true, output: { ok: true } })
+    assert.deepEqual(host.callsOf('agents.list'), [{ workspaceId: 'project:worktree' }])
+    assert.deepEqual(host.callsOf('terminal.focus'), [{ terminalId: 'exact' }])
+    await worker.request('attendance.workflowOpen', { sid: item.sid })
+    assert.deepEqual(await message('msg_a'), { ok: true, output: letter() })
+  } finally {
+    await stop()
+    await worker.deactivate()
+  }
+  assert.throws(() => server.issueEntryUrl())
+})
+
+import { traceStep, traceReceipt } from './workflow-evidence.ts'
+import { sessionReaders, traceReaders } from './workflow-trace.ts'
+import { callTiming, sessionDiagram, sessionLayout, type SessionCall, type SessionLog } from './workflow-model.ts'
+
+function cardSession(): SessionLog {
+  const request: SessionCall = {
+    kind: 'handoff',
+    scope: 'item',
+    item: 9,
+    steps: [],
+    at: 1000,
+    from: 'Editor',
+    to: 'Reviewer',
+    sessions: [0],
+    targetTurn: [0, 1],
+    sourceSid: 'first',
+    targetSid: 'review',
+    sourceBot: 'local/editor'
+  }
+  const round: SessionLog['sessions'][number]['rounds'][number] = {
+    start: 1110,
+    end: 1190,
+    received: 1,
+    shared: false,
+    state: 'completed',
+    events: ['made'],
+    items: [9]
+  }
+  const followUp: SessionCall = {
+    kind: 'question',
+    scope: 'turn',
+    steps: [],
+    from: 'Reviewer',
+    to: 'Checker',
+    sessions: [0],
+    sourceSid: 'review',
+    targetSid: 'verify',
+    at: 1130,
+    sourceTurn: [0, 1],
+    reply: 'one',
+    end: 1170
+  }
+  return {
+    origin: { sid: 'first', bot: 'local/editor', owner: 'Editor', title: 'Start' },
+    sessions: [
+      {
+        sid: 'review',
+        bot: 'local/review',
+        owner: 'Reviewer',
+        title: 'Review',
+        start: 20,
+        creator: true,
+        current: true,
+        rounds: [
+          { ...round, received: 0, events: [], items: [], start: 20, end: 100 },
+          round,
+          { ...round, start: 1200, end: 1300, events: ['commented'] }
+        ]
+      }
+    ],
+    calls: [request, followUp, { ...followUp, reply: 'two', at: 1140, end: 1160 }]
+  }
+}
+const cardItem = { uid: 'item', number: 9, start: 1120 }
+test('a session canvas keeps every occurrence and places its verified starting chat in a separate first column', () => {
+  const log = cardSession()
+  const g = sessionDiagram(log, cardItem, new Set([0, 1, 2]), true)
+  assert.equal(g.root, 'origin')
+  assert.equal(g.selected, 'made')
+  const path = ['origin', 'call:0', 'chat:0', 'made', 'round:0:1', 'call:1', 'answer:1']
+  assert.equal(g.vertices.size, 11)
+  for (const [i, id] of path.entries()) assert.equal(g.vertices.get(id)?.parent, path[i - 1], id)
+  assert.equal(g.vertices.get('answer:2')?.parent, 'call:2')
+  assert.equal(g.vertices.get('round:0:0')?.parent, 'chat:0')
+  const boxes = sessionLayout(
+    g,
+    new Map([
+      ['call:1', 225],
+      ['call:2', 182]
+    ]),
+    g.selected
+  )
+  assert.equal(boxes.size, g.vertices.size)
+  for (const [i, key] of path.entries()) assert.equal(boxes.get(key)?.column, i)
+  assert.ok(boxes.get('call:2')!.y - boxes.get('call:1')!.y > 204)
+  assert.equal([...boxes.values()].filter((p) => p.column === 0).length, 1)
+  const filtered = sessionDiagram(log, cardItem, new Set([1]), false)
+  assert.equal(filtered.root, g.root)
+  assert.equal(filtered.vertices.get('chat:0')?.relation, 'context')
+  assert.deepEqual([...filtered.vertices.keys()].sort(), ['answer:1', 'call:1', 'chat:0', 'made', 'origin'])
+  delete log.origin
+  assert.equal(sessionDiagram(log, cardItem, new Set([0, 1, 2]), true).upstream?.sid, 'first')
+})
+
+test('later or ambiguous handoffs cannot claim creation and missing ancestors cannot hide calls', () => {
+  const log = cardSession()
+  const visible = new Set([0, 1, 2])
+  log.calls[0].targetTurn = [0, 2]
+  log.calls[0].at = 1195
+  const g = sessionDiagram(log, cardItem, visible, true)
+  assert.equal(g.root, 'chat:0')
+  assert.equal(g.vertices.get('made')?.parent, 'chat:0')
+  assert.equal(g.vertices.get('round:0:2')?.parent, 'call:0')
+  assert.equal(g.vertices.get('origin')?.relation, 'context')
+  log.calls[0].targetTurn = [0, 1]
+  log.sessions[0].rounds[1].received = 2
+  assert.equal(sessionDiagram(log, cardItem, visible, true).root, 'chat:0')
+  log.calls[1].parentCall = 2
+  log.calls[2].parentCall = 1
+  const cyclic = sessionDiagram(log, cardItem, visible, true)
+  const positions = sessionLayout(cyclic, new Map(), cyclic.selected)
+  assert.equal(positions.size, cyclic.vertices.size)
+  for (const v of cyclic.vertices.values())
+    if (v.parent) assert.ok(positions.get(v.parent)!.column < positions.get(v.id)!.column)
+  const single = sessionDiagram(
+    { sessions: log.sessions, calls: [] },
+    { uid: '', number: 0, start: 0 },
+    new Set(),
+    true
+  )
+  assert.equal(single.root, 'chat:0')
+  assert.equal(single.selected, 'chat:0')
+  assert.equal(single.vertices.size, 4)
+})
+
+test('call timing uses receiving turns, separates queueing and nesting, and never unions overlap chains', () => {
+  const call = (at: number, end: number, start?: number, stop?: number): SessionCall => ({
+    kind: 'question',
+    scope: 'chat',
+    from: 'A',
+    to: 'B',
+    sessions: [0],
+    steps: [],
+    at,
+    end,
+    processing: start && stop ? [{ start, end: stop }] : undefined
+  })
+  const result = callTiming([
+    call(1000, 8000, 2000, 4000),
+    call(1000, 7000, 3000, 5000),
+    call(4000, 8000, 4000, 5500),
+    call(7000, 9500, 8000, 9000),
+    call(8000, 10000),
+    call(8000, 0)
+  ])
+  assert.deepEqual(
+    result.map((m) => m.parallel),
+    [[1], [0, 2], [1], [], [], []]
+  )
+  assert.deepEqual(result[0].pending, [1, 2, 3])
+  assert.deepEqual(result[1].ties, [0])
+  assert.deepEqual(result[5].ties, [4])
+  assert.deepEqual(result[5].pending, [])
+  const nested = callTiming([
+    { ...call(100, 900, 120, 800), targetSid: 'x' },
+    { ...call(200, 800, 300, 700), targetSid: 'x' },
+    { ...call(300, 700, 310, 600), targetSid: 'z', parentCall: 1 },
+    { ...call(400, 500, 400, 500), targetSid: 'y', parentCall: 2 }
+  ])
+  assert.deepEqual(nested[1].parallel, [])
+  assert.deepEqual(nested[1].nested, [0, 2, 3])
+  assert.deepEqual(nested[0].parallel, [2, 3])
+  const resumed = callTiming([
+    {
+      ...call(1, 90),
+      processing: [
+        { start: 10, end: 20 },
+        { start: 40, end: 60 }
+      ]
+    },
+    call(22, 34, 25, 30),
+    call(40, 65, 42, 58)
+  ])
+  assert.deepEqual(resumed[0].parallel, [2])
+  assert.deepEqual(resumed[0].pending, [1, 2])
+})
+
+test('execution classifies the invoked tool, keeps results separate and never exposes arguments', () => {
+  const step = (text: string) => traceStep(text, 'execute', 0, 30)!
+  assert.equal(step('npm run lint').kind, 'lint')
+  assert.equal(step('pnpm exec eslint .').kind, 'lint')
+  assert.equal(step('ruff check app').kind, 'lint')
+  assert.equal(step('deno lint').kind, 'lint')
+  assert.equal(step('eslint --version').kind, 'other')
+  assert.equal(step('npx eslint --help').kind, 'other')
+  assert.equal(step('python3 -m pytest').kind, 'test')
+  assert.equal(step('npx tsc --noEmit').kind, 'check')
+  assert.equal(step('gh pr checks 999').kind, 'lookup')
+  assert.equal(step('git diff').kind, 'lookup')
+  assert.equal(step('python3 -c "print(123)"').kind, 'inline')
+  assert.equal(step("python3 - <<'PY'\nprint('lint')\nPY").kind, 'inline')
+  assert.equal(step("node '/private/dir/tool.cjs' --token sample").name, 'tool.cjs')
+  assert.equal(step("echo 'npm run lint'").kind, 'other')
+  assert.equal(step('eslint . && echo ok').kind, 'other')
+  assert.equal(step('gh pr view --json body | jq .body').kind, 'other')
+  assert.equal(step('npm run lint && npm test').compound, true)
+  assert.equal(step('python setup.py lint').kind, 'script')
+  assert.equal(traceStep('orca bot item comment 1', 'execute', 0, 0), undefined)
+  assert.equal(traceStep('pytest', 'execute', null, 2)?.result, 'unknown')
+  assert.equal(traceStep('eslint', 'execute', 2, 3)?.result, 'failed')
+  assert.equal(JSON.stringify(step('node /hidden/check.js --token sample')).includes('sample'), false)
+  assert.equal(JSON.stringify(step('node /hidden/check.js --token sample')).includes('hidden'), false)
+  assert.equal(traceStep('', 'write_file', null, 0)?.name, 'write_file')
+  assert.equal(traceStep('', 'sensitive_tool_id', null, 0)?.name, '')
+  assert.equal(
+    traceReceipt({ source: 'machine', script: 'eslint', ref: 'receipt #1', rules: [], result: 'notRun' })
+      .result,
+    'notRun'
+  )
+})
+test('execution follows exact delivery IDs after pruning, isolates shared chats and loads scoped Bot text on demand', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    const { inflateRawSync } = await import('node:zlib')
+    const handlers = new Map<string, Function>()
+    const hook = { dispose() {} }
+    const host = {
+      commands: { register: () => hook },
+      panels: {
+        handle: (key: string, handler: Function) => {
+          handlers.set(key, handler)
+          return hook
+        },
+        post: () => {}
+      }
+    } as unknown as Parameters<typeof workflowHandlers>[0]
+    let dispose = () => {}
+    try {
+      profile.prepare("INSERT INTO profile_state_documents VALUES ('bots',?)").run(
+        JSON.stringify([
+          { id: 'a', name: 'Editor', hostId: 'local', folderWorkspaceId: 'a' },
+          { id: 'b', name: 'Reviewer', hostId: 'local', folderWorkspaceId: 'b' },
+          { id: 'c', name: 'Scheduler', hostId: 'local', folderWorkspaceId: 'c' },
+          { id: 'z', name: 'Paired', hostId: 'remote', folderWorkspaceId: 'z' }
+        ])
+      )
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+       INSERT INTO items VALUES ('one',1,'First','a','host',1,0,'working',2,'','',''), ('two',2,'Second','a','host',3,4,'done',3,'','','');
+       CREATE TABLE item_events(item_uid,id,kind,data,created_at);
+       INSERT INTO item_events VALUES ('one',1,'wait_ended','{}',45),('one',2,'commented','{"text":"Lint passed"}',88);`)
+      agent.exec(`CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+       CREATE TABLE agent_session_records(session_id,record_json);
+       INSERT INTO agent_session_records VALUES ('host','{"location":{"workspaceId":"folder:a"}}'),
+         ('peer','{"location":{"workspaceId":"folder:b"}}'),('peer2','{"location":{"workspaceId":"folder:c"}}'),
+         ('remote','{"location":{"workspaceId":"folder:b","executionHostId":"remote"}}');`)
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence);
+       CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+       CREATE TABLE bot_request_outcomes(message_id,outcome,ended_at);
+       CREATE TABLE peer_mail_messages(message_id);
+       CREATE TABLE tasks(id,task_title,spec,deps,result);
+       CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,retry_of_dispatch_id,
+         follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+       INSERT INTO bot_requests VALUES
+         ('msg_q','host:shared','a','b','question',1,'{"request":"summary fallback"}','2026-01-01',0),
+         ('msg_h','host:shared','b','c','handoff',2,'{}','2026-01-02',0),
+         ('msg_foreign','host:shared','a','c','question',1,'{"item":"two"}','2026-01-03',0),
+         ('msg_peer','host:shared','a','b','question',1,'{}','2026-01-04',0),
+         ('msg_z','host:shared','a','z','question',1,'{}','2026-01-05',0),
+         ('msg_else','host:other','a','b','question',1,'{}','2026-01-06',0),
+         ('msg_batch','host:batch','a','b','question',1,'{}','2026-01-07',0);
+       INSERT INTO peer_mail_messages VALUES ('msg_peer');`)
+      const insert = agent.prepare('INSERT INTO journal_items VALUES (?,?,?,?,?,?,?,?)')
+      let ordinal = 0
+      const record = (
+        sid: string,
+        id: string,
+        kind: string,
+        turn: string,
+        body: object,
+        epoch = 1,
+        hidden = 0
+      ) =>
+        insert.run(
+          sid,
+          id,
+          epoch,
+          ++ordinal,
+          kind,
+          turn,
+          hidden,
+          JSON.stringify({ observedAt: ordinal, body })
+        )
+      const add = (
+        sid: string,
+        mid: string,
+        from: string,
+        meta: object,
+        body: string,
+        items: string[] = [],
+        own = false
+      ) => {
+        const prefix = 'Review header\n'
+        const payload = JSON.stringify(meta)
+        const lo = prefix.length,
+          hi = lo + body.length
+        const tid = 'turn_' + mid
+        record(sid, mid, 'message', '', {
+          from: {
+            senders: [{ bot: !own, party: { orcaSessionId: from } }],
+            orchestration: {
+              messages: [
+                {
+                  messageId: mid,
+                  from: 'orca_session_id:' + from,
+                  ownerSourced: own,
+                  content: {
+                    subject: [0, lo - 1],
+                    body: [lo, hi],
+                    payload: [hi + 1, hi + 1 + payload.length]
+                  }
+                }
+              ]
+            }
+          },
+          blocks: [{ text: prefix + body + '\n' + payload + '\nnot in scope' }]
+        })
+        record(sid, tid, 'turn', '', { startedAt: ordinal, completedAt: ordinal + 1, userItemId: mid })
+        if (items.length)
+          record(sid, 'note_' + mid, 'bot-item-note', tid, {
+            entries: items.map((uid) => ({ uid, event: 'commented' }))
+          })
+        return tid
+      }
+      const review = add('peer', 'msg_q', 'host', { botRequest: {} }, 'Check the draft. token=private-value')
+      const answer = add('host', 'msg_a', 'peer', { botAnswer: {}, requestId: 'msg_q' }, 'Review reply', [
+        'one'
+      ])
+      add('peer2', 'msg_h', 'peer', { botRequest: {} }, 'Nested question')
+      add('host', 'msg_owner', 'person', { botItems: [{ uid: 'one' }] }, 'never read this', ['one'], true)
+      add('host', 'msg_second', 'peer', { botAnswer: {}, requestId: 'msg_else' }, 'unrelated', ['two'])
+      add('host', 'msg_batch_a', 'peer', { botAnswer: {}, requestId: 'msg_batch' }, 'ambiguous', [
+        'one',
+        'two'
+      ])
+      add('remote', 'msg_q', 'host', { botRequest: {} }, 'paired copy')
+      const exec = (
+        sid: string,
+        id: string,
+        tid: string,
+        command: string,
+        code: number | null,
+        epoch = 1,
+        hidden = 0
+      ) =>
+        record(
+          sid,
+          id,
+          'tool-call',
+          tid,
+          { name: 'execute', input: { command }, exitCode: code, output: { head: 'never expose' } },
+          epoch,
+          hidden
+        )
+      exec('peer', 's1', review, 'gh pr checks 99', 0)
+      exec('peer', 's2', review, 'python3 -c "print(7890)"', null)
+      exec('peer', 's3', review, 'npm run lint', 1)
+      exec('peer', 's4', review, 'node /hidden/review.js --token private-value', 0)
+      exec('peer', 's5', review, 'pytest', 0, 2)
+      exec('peer', 's6', review, 'stylelint', 0, 1, 1)
+      exec('peer', 's7', 'unrelated', 'eslint', 0)
+      exec('host', 's8', answer, 'git diff', 0)
+      exec('host', 's9', 'turn_msg_batch_a', 'cargo clippy', 0)
+      const sql: string[] = []
+      const { querySqlite } = await import('./source.ts')
+      const data = workflowData(root, async (db, query, params) => {
+        sql.push(query)
+        return querySqlite(db, query, params)
+      })
+      const g = await data.graph('one')
+      const entries = g.trace!.entries
+      assert.equal(g.turns?.length, 3)
+      assert.equal(g.messages.length, 0)
+      assert.equal(g.trace!.reported, 1)
+      assert.equal(entries.filter((e) => e.kind === 'feedback').length, 1)
+      assert.equal(entries.filter((e) => e.kind === 'automation').length, 1)
+      const calls = entries.filter((e) => e.kind === 'question' || e.kind === 'handoff')
+      assert.equal(calls.length, 2)
+      assert.equal(g.nodes.length, 3)
+      assert.equal(g.edges.length, 3)
+      assert.equal(calls[0].from, 'Editor')
+      assert.equal(calls[0].to, 'Reviewer')
+      assert.equal(calls[0].subject, 'Review header')
+      assert.equal(calls[1].from, 'Reviewer')
+      assert.equal(calls[1].to, 'Scheduler')
+      assert.equal(calls[0].association, 'direct')
+      assert.equal(calls[1].association, 'chain')
+      assert.equal(calls[1].group, calls[0].group)
+      assert.deepEqual(
+        calls[0].steps.map((s) => s.kind),
+        ['lookup', 'inline', 'lint', 'script']
+      )
+      assert.equal(calls[0].steps[2].result, 'failed')
+      assert.equal(calls[0].steps[3].name, 'review.js')
+      assert.deepEqual(
+        entries.find((e) => e.kind === 'local')?.steps.map((s) => s.name),
+        ['git diff']
+      )
+      assert.equal(
+        /private-value|7890|Check the draft|Review reply|Nested question|never |not in scope|unrelated|summary fallback|paired copy|host:shared/.test(
+          JSON.stringify(g)
+        ),
+        false
+      )
+      assert.equal(
+        sql.some((s) => s.includes('$.body.output') || s.includes(' content\n')),
+        false
+      )
+      const readers = traceReaders(g)!
+      assert.equal(readers.size, 3)
+      const prompt = await readers.get(calls[0].prompt!)!()
+      assert.equal(prompt.origin, 'delivery')
+      assert.equal(prompt.state, 'complete')
+      assert.equal(prompt.body, 'Check the draft. token=[REDACTED]')
+      assert.equal((await readers.get(calls[0].reply!)!()).body, 'Review reply')
+      assert.equal((await readers.get(calls[1].prompt!)!()).body, 'Nested question')
+      dispose = workflowHandlers(host, data, async () => true)
+      await handlers.get('attendance.workflowCatalog')!()
+      const load = async (id: string): Promise<Graph> =>
+        JSON.parse(
+          inflateRawSync(
+            Buffer.from(await handlers.get('attendance.workflowGraph')!({ id }), 'base64')
+          ).toString()
+        )
+      const read = (id: string, panel = 'workflow-board') =>
+        handlers.get('attendance.workflowMessage')!({ id }, { panel: { contributionId: panel } })
+      const one = await load('one')
+      const token = one.trace!.entries.find((e) => e.kind === 'question')!.prompt!
+      assert.equal((await read(token)).body, prompt.body)
+      assert.equal((await read(token, 'panel')).state, 'unavailable')
+      assert.equal((await read('msg_q')).state, 'unavailable')
+      const two = await load('two')
+      assert.equal(
+        two.trace!.entries.some((e) => e.to === 'Reviewer' && e.steps.length),
+        false
+      )
+      assert.equal((await read(token)).state, 'unavailable')
+      agent.exec("UPDATE journal_items SET hidden=1 WHERE session_id='peer' AND item_id='msg_q'")
+      const partial = await readers.get(calls[0].prompt!)!()
+      assert.equal(partial.state, 'summary')
+      assert.equal(partial.body, 'summary fallback')
+      const longSummary = 'Only retained as a summary. '.repeat(30).trim()
+      orch
+        .prepare("UPDATE bot_requests SET record=json_set(record,'$.request',?) WHERE message_id='msg_q'")
+        .run(longSummary)
+      const sessionCall = g.log!.calls.find((c) => c.traceIndex === entries.indexOf(calls[0]))!
+      const summary = await sessionReaders(g)!.get(sessionCall.prompt!)!()
+      assert.equal(summary.state, 'summary')
+      assert.equal(summary.body, longSummary)
+      agent.exec(
+        "UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.from.orchestration.messages[0].content.body[0]',-1) WHERE item_id='msg_a'"
+      )
+      assert.equal((await readers.get(calls[0].reply!)!()).state, 'unavailable')
+    } finally {
+      dispose()
+      bot.close()
+      orch.close()
+      agent.close()
+    }
+  })
+})
+
+test('session history follows the original chat, preserves every turn and repeated call, and times only single deliveries', async () => {
+  await withProfile(async (profile, file) => {
+    const root = join(path.dirname(file), '..', '..')
+    const bot = new DatabaseSync(join(root, 'bot-items.sqlite'))
+    const orch = new DatabaseSync(join(root, 'orchestration.db'))
+    const agent = new DatabaseSync(join(root, 'agent-session-domain.db'))
+    try {
+      profile
+        .prepare("INSERT INTO profile_state_documents VALUES ('bots',?)")
+        .run(
+          JSON.stringify(
+            ['a', 'b', 'c'].map((id) => ({ id, name: 'Bot ' + id, hostId: 'local', folderWorkspaceId: id }))
+          )
+        )
+      bot.exec(`CREATE TABLE items(uid,number,title,owner_bot_id,chat_id,created_at,closed_at,status,version,description,done_means,close_note);
+        INSERT INTO items VALUES('chosen',1,'Review','a','now',100,0,'working',1,'','',''),
+          ('other',2,'Audit','a','now',300,0,'done',1,'','','');
+        CREATE TABLE item_events(item_uid,id,kind,data,created_at,actor);
+        INSERT INTO item_events VALUES('chosen',1,'made','{}',100,'{"kind":"bot","botId":"a","chatId":"first"}'),
+          ('chosen',2,'commented','{}',201,'{"kind":"bot","botId":"a","chatId":"remote"}'),
+          ('chosen',3,'edited','{}',202,'{"kind":"bot","botId":"a","chatId":"unowned"}');`)
+      const first = '2026-01-01 00:00:'
+      orch.exec(`CREATE TABLE messages(id,type,subject,reply_to,created_at,from_handle,to_handle,run_id,payload,sequence,body,delivered_at);
+        CREATE TABLE bot_requests(message_id,root_key,from_bot_id,to_bot_id,purpose,depth,record,created_at,awaiting);
+        CREATE TABLE bot_request_outcomes(message_id,outcome,recorded_at,ended_at);
+        CREATE TABLE peer_mail_messages(message_id);
+        INSERT INTO peer_mail_messages VALUES('msg_paired');
+        CREATE TABLE tasks(id,task_title,spec,deps,result);
+        INSERT INTO tasks VALUES('task','Verify','Task description','[]','Verified');
+        CREATE TABLE dispatch_contexts(id,task_id,run_id,assignee_orca_session_id,origin_ref,creator_dispatch_id,
+          retry_of_dispatch_id,follow_up_of_dispatch_id,status,dispatched_at,completed_at,host_scope,creator_orca_session_id,for_message_id);
+        INSERT INTO dispatch_contexts VALUES ('worker','task','run','runner','',NULL,NULL,NULL,'done','${first}10','${first}25',NULL,'first',NULL);
+        INSERT INTO bot_requests VALUES
+          ('msg_one','first:in','a','b','question',1,'{}','${first}01',0),
+          ('msg_three','first:in','b','c','question',2,'{"answersRequest":"msg_one"}','${first}03',0),
+          ('msg_two','first:in','a','b','question',1,'{}','${first}02',0),
+          ('msg_again','first:later','a','b','question',1,'{}','${first}22',0),
+          ('msg_paired','first:in','a','b','question',1,'{}','${first}04',0),
+          ('msg_hidden','separate:in','a','b','question',1,'{}','${first}08',0),
+          ('msg_now','now:last','a','b','question',1,'{"item":"other"}','${first}24',0);
+        INSERT INTO bot_request_outcomes VALUES
+          ('msg_one','answered','${first}16','${first}30'),('msg_two','answered','${first}11',NULL);
+        INSERT INTO messages VALUES
+          ('msg_one','question','Check A',NULL,'${first}01','first','review','r','{}',1,'first prompt','${first}02'),
+          ('msg_two','question','Check B',NULL,'${first}02','first','review','r','{}',2,'second prompt','${first}03'),
+          ('msg_answer','status','B done','msg_two','${first}10','review','first','r','{}',3,'second reply','${first}11');`)
+      agent.exec(`CREATE TABLE journal_items(session_id,item_id,epoch,ordinal,kind,turn_item_id,hidden,payload_json);
+        CREATE TABLE agent_session_records(session_id,record_json);
+        INSERT INTO agent_session_records VALUES
+          ('first','{"location":{"workspaceId":"folder:a"},"conversationName":"Planning"}'),
+          ('now','{"location":{"workspaceId":"folder:a"},"conversationName":"Delivery"}'),
+          ('separate','{"location":{"workspaceId":"folder:a"}}'),
+          ('review','{"location":{"workspaceId":"folder:b"}}'),
+          ('runner','{"location":{"workspaceId":"folder:worker"}}'),
+          ('unowned','{"location":{"workspaceId":"folder:b"}}'),
+          ('remote','{"location":{"workspaceId":"folder:a","executionHostId":"remote"}}'),
+          ('editor','{"location":{"workspaceId":"folder:c"}}');`)
+      const item = agent.prepare('INSERT INTO journal_items VALUES (?,?,1,?,?,?,?,?)')
+      let seq = 0
+      const t0 = Date.parse('2026-01-01T00:00:00Z')
+      function turn(
+        sid: string,
+        input: string,
+        start: number,
+        end: number,
+        messages: string[] = [],
+        hidden = 0
+      ) {
+        item.run(
+          sid,
+          input,
+          ++seq,
+          'message',
+          '',
+          hidden,
+          JSON.stringify({
+            body: {
+              from: { orchestration: { messages: messages.map((messageId) => ({ messageId })) } },
+              blocks: [{ text: 'do not read the input text' }]
+            }
+          })
+        )
+        item.run(
+          sid,
+          'turn_' + input,
+          ++seq,
+          'turn',
+          '',
+          hidden,
+          JSON.stringify({
+            body: {
+              state: 'completed',
+              userItemId: input,
+              startedAt: t0 + start * 1000,
+              completedAt: t0 + end * 1000
+            }
+          })
+        )
+      }
+      turn('first', 'before', -4, -1)
+      turn('first', 'in', 0, 8)
+      turn('first', 'later', 20, 24)
+      turn('first', 'h', 33, 37, [], 1)
+      turn('now', 'last', 23, 29)
+      turn('review', 'request1', 2, 17, ['msg_one'])
+      turn('review', 'request2', 4, 11, ['msg_two'])
+      turn('review', 'batch', 23, 26, ['msg_again', 'msg_other'])
+      turn('editor', 'third', 4, 13, ['msg_three'])
+      turn('runner', 'run1', 18, 19)
+      turn('runner', 'resume', 22, 27)
+      turn('runner', 'after-dispatch', 40, 41)
+      const data = workflowData(root)
+      const graph = await data.graph('chosen'),
+        log = graph.log!
+      assert.deepEqual(
+        log.sessions.map((s) => [s.title, s.creator, s.current, s.rounds.length]),
+        [
+          ['Planning', true, false, 3],
+          ['Delivery', false, true, 1]
+        ]
+      )
+      assert.equal(graph.turns?.length, 0)
+      assert.deepEqual(
+        log.calls.map((c) => c.at - t0),
+        [1000, 2000, 3000, 10000, 22000, 24000]
+      )
+      assert.equal(log.calls[0].end, t0 + 16000)
+      assert.equal(log.calls[1].end, t0 + 10000)
+      assert.equal(log.calls[2].parentCall, 0)
+      assert.equal(log.calls[3].kind, 'dispatch')
+      assert.deepEqual(log.calls[3].processing, [
+        { start: t0 + 18000, end: t0 + 19000 },
+        { start: t0 + 22000, end: t0 + 27000 }
+      ])
+      assert.equal(log.calls[4].batched, true)
+      assert.equal(log.calls[4].processing, undefined)
+      assert.equal(log.calls[5].scope, 'other')
+      assert.equal(log.calls[5].item, 2)
+      assert.deepEqual(log.calls[0].sourceTurn, [0, 1])
+      const times = callTiming(log.calls)
+      assert.deepEqual(times[0].parallel, [])
+      assert.deepEqual(times[0].nested, [1, 2])
+      assert.deepEqual(times[1].parallel, [2])
+      assert.ok(
+        !/msg_|first prompt|second prompt|second reply|do not read|Task description|Verified/.test(
+          JSON.stringify(log)
+        )
+      )
+      const read = (i: number, side: 'prompt' | 'reply') => sessionReaders(graph)!.get(log.calls[i][side]!)!()
+      assert.equal((await read(0, 'prompt')).body, 'first prompt')
+      assert.equal((await read(1, 'prompt')).body, 'second prompt')
+      assert.equal((await read(1, 'reply')).body, 'second reply')
+      assert.equal((await read(3, 'prompt')).body, 'Task description')
+      assert.equal((await read(3, 'reply')).body, 'Verified')
+      assert.equal((await read(4, 'prompt')).state, 'unavailable')
+    } finally {
+      agent.close()
+      orch.close()
+      bot.close()
+    }
+  })
 })

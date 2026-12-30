@@ -1,9 +1,10 @@
 // Cross-platform adapter for Orca (macOS & Windows).
 // No shell interpolation, credentials, raw CLI output buffers or database rows in logs.
 import { execFile } from 'node:child_process'
-import { basename, dirname, join } from 'node:path'
+import { createRequire } from 'node:module'
+import { basename, dirname, join, relative } from 'node:path'
 import { homedir } from 'node:os'
-import { constants } from 'node:fs'
+import { constants, realpathSync } from 'node:fs'
 import { lstat, open, readdir, readFile, realpath } from 'node:fs/promises'
 import { Worker } from 'node:worker_threads'
 import { childEnv, orcaDataDir, orcaPaths } from './entry.ts'
@@ -14,16 +15,19 @@ import {
   UNREAD_WINDOW,
   isAvatarEmoji,
   isFolderColor,
+  peerWorkerKey,
   validTime,
   type Bot,
   type BotFolder,
   type BotTask,
   type Group,
   type Identity,
+  type OpenChat,
   type Point,
   type Sample,
   type SessionMeta,
-  type Signal
+  type Signal,
+  type Terminal
 } from './model.ts'
 
 const root = orcaDataDir()
@@ -227,8 +231,26 @@ export type LocalTurn = {
   last: string
   at: number
 }
-type Agent = Point & { childWorking?: boolean; parent?: string; sid: string; pane: string; agent: string }
-type Workspace = { host: string; id: string; home: boolean; bot: string; group: string; agents: Agent[] }
+type Agent = Point & {
+  childWorking?: boolean
+  tabTitle?: string
+  parent?: string
+  taskTitle?: string
+  sid: string
+  pane: string
+  agent: string
+}
+type TerminalPane = Omit<Terminal, 'seen' | 'bot' | 'group'>
+type Workspace = {
+  host: string
+  id: string
+  home: boolean
+  bot: string
+  group: string
+  agents: Agent[]
+  terminals?: TerminalPane[]
+  ownerId?: string
+}
 export type PeerEnv = { id: string; name: string }
 export type Page = {
   knownPeers?: string[]
@@ -245,11 +267,13 @@ export type Inputs = {
   directory?: DirectoryEntry[] | null
   folders?: BotFolder[] | null
   roster: Roster[] | null
+  rosterPartial?: boolean
   members: Member[] | null
   turns: LocalTurn[] | null
   page: Page | null
   needsYou?: RawNeedInterval[] | null
   activeItems?: RawActiveItem[] | null
+  openChats?: OpenChat[] | null
   workerBindings?: Binding[]
   workerContexts?: WorkerContextRow[] | null
   groupOwnerTurns?: GroupOwnerTurn[] | null
@@ -337,7 +361,7 @@ export function applyDirectory(bots: Bot[], names: Page['hostNames'], entries?: 
   }
 }
 
-function projectAgents(rawAgents: unknown): Agent[] {
+function projectAgents(rawAgents: unknown, ownerChat: string, outside: boolean, home: boolean): Agent[] {
   if (!Array.isArray(rawAgents)) return []
   const result: Agent[] = []
   for (const item of rawAgents) {
@@ -354,17 +378,63 @@ function projectAgents(rawAgents: unknown): Agent[] {
       continue
     const main = asObj(a.mainAgent)
     const children = Array.isArray(a.children) ? a.children : []
+    const state = (main?.state ?? a.state) as Point['state']
+    // Bot-owned project worktrees bypass attachWorkers. Verify both ends of the
+    // parent link before treating a structured chat as a dispatched task.
+    const parent = ownerChat && sessionFromPane(cleanText(a.parentPaneKey))
+    const validPane = sessionFromPane(pane) === sid
+    const linked = validPane && parent && parent !== sid && parent === ownerChat
+    const live = state === 'working' || state === 'waiting' || state === 'blocked'
+    const taskTitle = live && (linked || (outside && validPane)) ? shortTitle(a.taskTitle) : ''
     result.push({
       sid,
       pane,
+      ...(linked ? { parent } : {}),
+      // The paired host's Bot workspace inventory includes idle chat tabs.
+      // Exclude projects, group members and children even on a direct host read.
+      ...(home && validPane && !a.parentPaneKey && isReopenableLocalBotChatId(sid)
+        ? { tabTitle: shortTitle(a.conversationName) }
+        : {}),
+      ...(taskTitle ? { taskTitle } : {}),
       agent: typeof a.agentType === 'string' ? a.agentType : '',
       childWorking: children.some((c) => asObj(c)?.state === 'working'),
-      state: (main?.state ?? a.state) as Point['state'],
+      state,
       at: (main?.stateStartedAt ?? a.stateStartedAt) as number,
       outcome: typeof main?.outcome === 'string' ? main.outcome : ''
     })
   }
   return result
+}
+
+export function terminalTab(pane: unknown): string {
+  if (typeof pane !== 'string' || pane.length !== 73) return ''
+  const [tab, leaf] = pane.split(':')
+  return uuidPattern.test(tab) && uuidPattern.test(leaf) ? tab : ''
+}
+
+// Keep only explicit agent metadata. Shell labels, command lines, task
+// descriptions and output previews must never serve as terminal titles.
+function projectTerminals(raw: unknown, workspace: string): TerminalPane[] {
+  if (!workspace || !Array.isArray(raw)) return []
+  const out: TerminalPane[] = []
+  for (const value of raw) {
+    const a = asObj(value)
+    if (!a || typeof a.paneKey !== 'string' || !terminalTab(a.paneKey) || a.hasLivePty === false) continue
+    const main = asObj(a.mainAgent)
+    const state = main?.outcome === 'unconfirmed' ? undefined : main?.state ?? a.state
+    const started = main?.stateStartedAt ?? a.stateStartedAt
+    const title = shortTitle(a.conversationName)
+    const agent = cleanText(a.agentType)
+    out.push({
+      workspace, sid: a.paneKey,
+      ...(isReopenableLocalBotChatId(a.orcaSessionId) ? { sessionId: a.orcaSessionId } : {}),
+      ...(title ? { title } : {}),
+      ...(/^[a-z0-9_-]{1,32}$/i.test(agent) ? { agent } : {}),
+      ...(state === 'working' || state === 'done' || state === 'waiting' || state === 'blocked' ? { state } : {}),
+      at: typeof started === 'number' && Number.isSafeInteger(started) && started > 0 ? started : 0
+    })
+  }
+  return out
 }
 
 export function projectPairedHosts(raw: unknown): PeerEnv[] {
@@ -417,7 +487,9 @@ export function projectWorktreePage(raw: unknown): Page {
     const host = typeof w.hostId === 'string' ? w.hostId : ''
     const worktreeId = typeof w.worktreeId === 'string' ? w.worktreeId : ''
     const bot = typeof w.bot === 'string' ? w.bot : ''
-    const agents = projectAgents(w.agents)
+    const home = w.botHome === true
+    const ownerChat = bot && !home && worktreeId ? cleanText(asObj(w.botOwner)?.originChatSessionId) : ''
+    const agents = projectAgents(w.agents, ownerChat, !bot && !!worktreeId, home && !!bot && !!worktreeId)
     if (!bot) {
       for (const agent of agents) {
         outside.push({ ...agent, host, workspace: worktreeId })
@@ -431,14 +503,17 @@ export function projectWorktreePage(raw: unknown): Page {
           : ''
         : ''
     if (bot || group !== '') {
-      const home = w.botHome === true
+      const terminals = bot && !group ? projectTerminals(w.agents, worktreeId) : []
+      const ownerId = terminals.length && !home ? asObj(w.botOwner)?.botId : undefined
       rows.push({
         host,
         id: home || group !== '' ? worktreeId : '',
         home,
         bot,
         group,
-        agents
+        agents,
+        ...(terminals.length ? { terminals } : {}),
+        ...(isValidLocalBotId(ownerId) ? { ownerId } : {})
       })
     }
   }
@@ -553,7 +628,11 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
       args,
       { env: childEnv(), timeout: 12_000, maxBuffer: 32 * 1024 * 1024, encoding: 'utf8', windowsHide: true },
       (err, out) => {
-        if (err) return reject(new Error('metadata unavailable'))
+        // Orca returns a structured per-chat refusal with exit code 1.
+        // No other failed command, timeout, or receipt signals success.
+        const refusal = err?.code === 1 && !err.killed && !err.signal &&
+          args[0] === 'bot' && args[1] === 'chats' && args[2] === 'close'
+        if (err && !refusal) return reject(new Error('metadata unavailable'))
         let parsed: unknown
         try {
           parsed = JSON.parse(out.trim() || 'null')
@@ -561,6 +640,11 @@ function runOrcaCli<T>(args: string[], project: (raw: unknown) => T): Promise<T>
           return reject(new Error('invalid metadata'))
         }
         try {
+          if (refusal) {
+            const rows = asObj(asObj(parsed)?.result)?.chats
+            if (!Array.isArray(rows) || rows.length !== 1 || asObj(rows[0])?.status !== 'refused')
+              return reject(new Error('metadata unavailable'))
+          }
           resolve(project(parsed))
         } catch {
           reject(new Error('invalid metadata'))
@@ -715,6 +799,158 @@ export function projectReopenLocalBotChat(
     focused: res.focused === true,
     ...(needsBotNameVerify ? { needsBotNameVerify } : {})
   }
+}
+
+export type CloseChatStatus =
+  | 'closed' | 'already' | 'busy' | 'viewed' | 'items' | 'linked' | 'protected' | 'changed' | 'permission' | 'failed'
+
+// Only an explicit, confirmed local UI action may reach this command. The
+// host checks for subscribers, pending mail, work and other protected uses
+// atomically. Do not retry, force, or fall back to a name or terminal ID.
+export async function closeLocalBotChat(
+  bot: Pick<Roster, 'id' | 'name'>,
+  chatId: string,
+  execCli: OrcaCliRunner = runOrcaCli
+): Promise<CloseChatStatus> {
+  if (!isValidLocalBotId(bot.id) || !isReopenableLocalBotChatId(chatId)) return 'changed'
+  try {
+    return await execCli(
+      ['bot', 'chats', 'close', chatId, '--bot=' + bot.id, '--environment', 'local', '--json'],
+      (raw): CloseChatStatus => {
+        const envelope = asObj(raw)
+        const result = asObj(envelope?.result)
+        if (envelope?.ok !== true || result?.bot !== bot.name ||
+            !Array.isArray(result.chats) || result.chats.length !== 1) return 'failed'
+        const row = asObj(result.chats[0])
+        if (!row || typeof row.chatId !== 'string' || normalizeReturnedChatId(row.chatId) !== chatId.toLowerCase())
+          return 'failed'
+        if (row.status === 'closed') return 'closed'
+        if (row.status === 'already-closed') return 'already'
+        if (row.status !== 'refused') return 'failed'
+        // Keep diagnostic text and titles outside the panel and storage.
+        const why = cleanText(row.reason)
+        if (/looking at it|has it open/i.test(why)) return 'viewed'
+        if (/open items/i.test(why)) return 'items'
+        if (/working,|running workers|unread mail|waits for an answer/i.test(why)) return 'busy'
+        if (/automation|another app/i.test(why)) return 'linked'
+        if (/changed|cannot tell|no such chat/i.test(why)) return 'changed'
+        if (/could not/i.test(why)) return 'failed'
+        return 'protected'
+      }
+    )
+  } catch {
+    return 'failed'
+  }
+}
+
+// A panel supplies a pane key only. Resolve the handle afresh in the
+// authorized local workspace. A split tab without a unique pane fails closed.
+export async function focusLocalTerminal(
+  workspace: string,
+  pane: string,
+  sessionId: string | undefined,
+  cancelled: () => boolean,
+  execCli: OrcaCliRunner = runOrcaCli
+): Promise<boolean> {
+  const tabOnly = uuidPattern.test(pane)
+  if ((!tabOnly && !terminalTab(pane)) || !workspace || workspace.length > 550 ||
+      /[\x00-\x1f\x7f]/.test(workspace) || cancelled()) return false
+  const handle = await execCli(
+    ['agent', 'list', '--worktree=' + workspace, '--environment', 'local', '--json'],
+    (raw) => {
+      const envelope = asObj(raw)
+      const result = asObj(envelope?.result)
+      if (envelope?.ok !== true || !Array.isArray(result?.agents) || (tabOnly && result.truncated !== false)) return
+      const matches = result.agents.map(asObj).filter((a) =>
+        a?.kind === 'terminal' && a.hostId === 'local' && a.worktreeId === workspace &&
+        (tabOnly ? terminalTab(a.paneKey) === pane : a.paneKey === pane) &&
+        (!sessionId || a.orcaSessionId === sessionId)
+      )
+      const id = matches.length === 1 ? matches[0]?.terminalHandle : undefined
+      return typeof id === 'string' && /^term_[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : undefined
+    }
+  )
+  if (!handle || cancelled()) return false
+  return execCli(['terminal', 'switch', '--terminal', handle, '--environment', 'local', '--json'], (raw) => {
+    const envelope = asObj(raw)
+    return envelope?.ok === true && asObj(asObj(envelope.result)?.focus)?.navigated === true
+  })
+}
+
+export type PairedTab =
+  | { host: string; kind: 'chat'; workspace: string; sid: string }
+  | { host: string; kind: 'worker'; sid: string }
+  | { host: string; kind: 'terminal'; workspace: string; pane: string; sessionId?: string }
+
+type DesktopPane = { executionHostId: string; worktreeId: string; tabId: string; leafId?: string }
+
+// Use the same local desktop reveal as Orca's paired terminal switch. Structured
+// chats have no terminal handle. Never fall back to focusing the server's window.
+async function revealOnDesktop(pane: DesktopPane) {
+  const { app, cli } = orcaPaths()
+  const resources = process.platform === 'darwin' ? 'Contents/Resources' : 'resources'
+  const file = join(app, resources, 'app.asar.unpacked', 'out', 'cli', 'runtime', 'client.js')
+  if (relative(file, realpathSync.native(file))) throw new Error('unexpected desktop client path')
+  const { RuntimeClient } = createRequire(file)(file) as {
+    RuntimeClient: new (dir: string, timeout: number, pairing: null, environment: null, cli: string) => {
+      call(method: 'terminal.reveal', pane: DesktopPane): Promise<unknown>
+    }
+  }
+  const desktop = new RuntimeClient(orcaDataDir(), 12_000, null, null, cli)
+  return desktop.call('terminal.reveal', pane)
+}
+
+// Only take host and workspace identifiers from the worker's inventory. Ask
+// the selected server for fresh placement metadata before changing local focus.
+export async function focusPairedTab(
+  target: PairedTab,
+  cancelled: () => boolean,
+  execCli: OrcaCliRunner = runOrcaCli,
+  reveal: (pane: DesktopPane) => Promise<unknown> = revealOnDesktop
+): Promise<boolean> {
+  const host = target.host
+  if (!host.startsWith('runtime:') || !uuidPattern.test(host.slice(8)) || cancelled()) return false
+  const env = ['--environment', host.slice(8), '--json']
+  const validWorkspace = (s: unknown): s is string =>
+    typeof s === 'string' && !!s.trim() && s.length <= 550 && !/[\x00-\x1f\x7f]/.test(s)
+  let pane: DesktopPane
+  if (target.kind === 'terminal') {
+    const tabId = terminalTab(target.pane)
+    if (!tabId || !validWorkspace(target.workspace)) return false
+    const present = await execCli(['agent', 'list', '--worktree=' + target.workspace, ...env], (raw) => {
+      const envelope = asObj(raw)
+      const result = asObj(envelope?.result)
+      if (envelope?.ok !== true || result?.truncated !== false || !Array.isArray(result.agents)) return false
+      const matches = result.agents.map(asObj).filter((a) =>
+        a?.hostId === 'local' && a.worktreeId === target.workspace && a.kind === 'terminal' &&
+        a.paneKey === target.pane && (!target.sessionId || a.orcaSessionId === target.sessionId))
+      return matches.length === 1
+    })
+    if (!present) return false
+    pane = { executionHostId: host, worktreeId: target.workspace, tabId, leafId: target.pane.split(':')[1] }
+  } else {
+    if (!uuidPattern.test(target.sid)) return false
+    const worktreeId = await execCli(['agent', 'show', 'orca_session_id:' + target.sid, ...env], (raw) => {
+      const envelope = asObj(raw)
+      const result = asObj(envelope?.result)
+      if (envelope?.ok !== true || result?.kind !== 'chat' || result.orcaSessionId !== target.sid ||
+          !Array.isArray(result.places) || result.places.length !== 1) return
+      const place = asObj(result.places[0])
+      if (place?.kind !== 'chat' || place.hostId !== 'local' || place.orcaSessionId !== target.sid ||
+          typeof place.paneKey !== 'string' || sessionFromPane(place.paneKey) !== target.sid ||
+          (target.kind === 'chat' && place.worktreeId !== target.workspace)) return
+      return place.worktreeId
+    })
+    if (!validWorkspace(worktreeId)) return false
+    // A chat has no split pane. Orca rejects an explicit null on input,
+    // but normalizes an omitted leaf to null in its navigation receipt.
+    pane = { executionHostId: host, worktreeId, tabId: 'agent-session:' + target.sid }
+  }
+  if (cancelled()) return false
+  const response = asObj(await reveal(pane))
+  const receipt = asObj(asObj(response?.result)?.reveal)
+  return response?.ok === true && receipt?.navigated === true && receipt.executionHostId === host &&
+    receipt.worktreeId === pane.worktreeId && receipt.tabId === pane.tabId && receipt.leafId === (pane.leafId ?? null)
 }
 
 export async function reopenLocalBotChat(
@@ -936,11 +1172,17 @@ export async function avatarChunk(
 }
 
 export async function roster(): Promise<Roster[]> {
+  return (await rosterSnapshot()).bots
+}
+
+async function rosterSnapshot() {
   // Orca 1.4.319+ splits bots across `bots` (legacy agent types) and
   // `botsNewerAgents` (newer agent types). Merge both domains and let
   // `botsNewerAgents` win if an id appears in both during a transition.
   const rows = await sql<
     {
+      readable: number
+      position: number | null
       id: string | null
       name: string | null
       workspace: string | null
@@ -956,7 +1198,20 @@ export async function roster(): Promise<Roster[]> {
   >(
     await profileStatePath(),
     `
-    SELECT CASE WHEN json_type(b.value,'$.id')='text' THEN b.value->>'$.id' END id,
+    WITH domains AS (
+      SELECT domain, CASE WHEN json_valid(payload) THEN
+        CASE WHEN json_type(payload)='array' THEN payload END END bots
+      FROM profile_state_documents WHERE domain IN ('bots', 'botsNewerAgents')
+    ), entries AS (
+      SELECT d.domain, d.bots IS NOT NULL readable, e.key position,
+             CASE WHEN e.type='object' THEN
+               CASE WHEN e.value->>'$.hostId'='local' THEN e.value END END value
+      FROM domains d LEFT JOIN json_each(d.bots) e
+        ON CASE WHEN e.type='object' AND json_valid(e.value)
+                THEN json_type(e.value,'$.hostId') IS NOT 'text' OR trim(e.value->>'$.hostId') IN ('','local')
+                ELSE 1 END
+    )
+    SELECT b.readable, b.position, CASE WHEN json_type(b.value,'$.id')='text' THEN b.value->>'$.id' END id,
            CASE WHEN json_type(b.value,'$.name')='text' THEN b.value->>'$.name' END name,
            CASE WHEN json_type(b.value,'$.folderWorkspaceId')='text' AND b.value->>'$.folderWorkspaceId' != ''
                 THEN 'folder:'||(b.value->>'$.folderWorkspaceId') END workspace,
@@ -971,17 +1226,21 @@ export async function roster(): Promise<Roster[]> {
                 THEN b.value->>'$.avatarRevision' END revision,
            CASE WHEN json_type(b.value,'$.folder')='text' AND length(b.value->>'$.folder') <= 128 AND b.value->>'$.avatar' LIKE 'upload:%'
                 THEN b.value->>'$.folder' END folder
-    FROM profile_state_documents d,
-         json_each(CASE WHEN json_valid(d.payload) THEN CASE WHEN json_type(d.payload)='array' THEN d.payload ELSE '[]' END ELSE '[]' END) b
-    WHERE d.domain IN ('bots', 'botsNewerAgents')
-      AND b.type='object'
-      AND CASE WHEN b.type='object' THEN CASE WHEN json_type(b.value,'$.hostId')='text' THEN b.value->>'$.hostId' END END='local'
-    ORDER BY CASE d.domain WHEN 'bots' THEN 0 ELSE 1 END, CAST(b.key AS INTEGER)`
+    FROM entries b
+    ORDER BY CASE b.domain WHEN 'bots' THEN 0 ELSE 1 END, b.position`
   )
+  // An empty array positively identifies an empty roster. An absent or
+  // unreadable document cannot establish that any Bot has been removed.
+  let complete = rows.length > 0
   const byId = new Map<string, Roster>()
-  for (const { id, name, workspace, agent, home, model, effort, paused, avatar, revision, folder } of rows) {
-    if (typeof id !== 'string' || !id) continue
-    if (typeof workspace !== 'string' || !/^folder:[a-f0-9-]{36}$/i.test(workspace)) continue
+  for (const row of rows) {
+    if (!row.readable) complete = false
+    const { position, id, name, workspace, agent, home, model, effort, paused, avatar, revision, folder } = row
+    if (position === null) continue
+    if (!id || !workspace || !/^folder:[a-f0-9-]{36}$/i.test(workspace)) {
+      complete = false
+      continue
+    }
     byId.set(id, {
       id,
       name: typeof name === 'string' ? name : '',
@@ -994,7 +1253,7 @@ export async function roster(): Promise<Roster[]> {
       ...avatarFields(avatar, revision, folder)
     })
   }
-  return [...byId.values()]
+  return { bots: [...byId.values()], complete }
 }
 function groups() {
   return sql<Member>(
@@ -1154,6 +1413,171 @@ type ActiveItemRow = Pick<NeedEventRow, 'uid' | 'number' | 'botId' | 'chatId' | 
   dispatch?: string | null
 }
 const shortTitle = (value: unknown) => cleanText(value).replace(/\s+/g, ' ').slice(0, 80)
+
+// Recent Orca profiles keep the old document after moving workspace state
+// into keyed parts. Select a single generation, even when all tabs are closed.
+// Only literal layout keys are used here. No other profile parts are loaded.
+const legacyTabs = `
+  SELECT w.workspace,w.position,
+         w.workspace=a.selected AND coalesce(payload->>'$.activeWorkspaceExecutionHostId','local')='local' focused,
+         json_extract(payload,'$.unifiedTabs."'||w.workspace||'"') tabs,
+         json_extract(payload,'$.tabGroups."'||w.workspace||'"') groups,
+         json_extract(payload,'$.activeGroupIdByWorktree."'||w.workspace||'"') groupId,
+         coalesce(json_extract(payload,'$.activeTabIdByWorktree."'||w.workspace||'"'),
+                  payload->>'$.activeTabId') activeId
+  FROM (
+    SELECT payload, coalesce(nullif(payload->>'$.activeWorkspaceKey',''),payload->>'$.activeWorktreeId') selected
+    FROM profile_state_documents WHERE domain='workspaceSession' AND NOT (SELECT useParts FROM storage)
+  ) a CROSS JOIN requested w`
+
+const splitTabs = `
+  SELECT w.workspace,w.position,
+         w.workspace=a.selected AND coalesce(a.host,'local')='local' focused,
+         t.payload tabs, g.payload groups, f.payload->>'$' groupId,
+         coalesce(s.payload->>'$',a.activeId) activeId
+  FROM (
+    SELECT coalesce(nullif(max(CASE WHEN part_key='["activeWorkspaceKey"]' THEN payload->>'$' END),''),
+                    max(CASE WHEN part_key='["activeWorktreeId"]' THEN payload->>'$' END)) selected,
+           max(CASE WHEN part_key='["activeWorkspaceExecutionHostId"]' THEN payload->>'$' END) host,
+           max(CASE WHEN part_key='["activeTabId"]' THEN payload->>'$' END) activeId
+    FROM parts WHERE part_key IN (
+      '["activeWorkspaceKey"]','["activeWorktreeId"]','["activeWorkspaceExecutionHostId"]','["activeTabId"]'
+    )
+  ) a CROSS JOIN requested w
+  CROSS JOIN parts t ON t.part_key=json_array('unifiedTabs',w.workspace)
+  LEFT JOIN parts g ON g.part_key=json_array('tabGroups',w.workspace)
+  LEFT JOIN parts f ON f.part_key=json_array('activeGroupIdByWorktree',w.workspace)
+  LEFT JOIN parts s ON s.part_key=json_array('activeTabIdByWorktree',w.workspace)`
+
+async function workspaceTabSource(db: string) {
+  const schema = await sql<{ name: string }>(
+    db,
+    `SELECT name FROM sqlite_master WHERE type='table'
+     AND name IN ('profile_state_document_parts','profile_state_document_parts_meta')`
+  )
+  if (!schema.some((s) => s.name === 'profile_state_document_parts'))
+    return `storage(useParts) AS (SELECT 0), layout AS (${legacyTabs})`
+  const current = schema.some((s) => s.name === 'profile_state_document_parts_meta')
+    ? `SELECT 1 FROM profile_state_document_parts_meta m
+       LEFT JOIN profile_state_documents d USING(domain)
+       WHERE m.domain='workspaceSession' AND (d.revision IS NULL OR m.revision>=d.revision)`
+    : `SELECT 1 FROM profile_state_document_parts WHERE domain='workspaceSession'`
+  return `storage(useParts) AS (SELECT EXISTS(${current})),
+    parts AS NOT MATERIALIZED (
+      SELECT part_key,CASE WHEN json_valid(payload) THEN payload END payload
+      FROM profile_state_document_parts WHERE domain='workspaceSession' AND (SELECT useParts FROM storage)
+    ),
+    layout AS MATERIALIZED (${splitTabs} UNION ALL ${legacyTabs})`
+}
+
+type ChatOwner = Pick<Roster, 'id' | 'workspace' | 'home'>
+type ChatTab = OpenChat & { workspace: string; label: string; custom: string }
+type ChatName = { sid: string; workspace: string; title: string | null }
+
+// Resolve only display names for known sessions. A saved tab label can still be
+// the provider default after the sidebar and tab strip have adopted the name.
+async function chatNames(baseRoot: string, wanted: Set<string>) {
+  if (!wanted.size) return new Map<string, ChatName>()
+  const names = await querySqlite<ChatName>(
+    join(baseRoot, 'agent-session-domain.db'),
+    `SELECT session_id sid, record_json->>'$.location.workspaceId' workspace,
+       substr(record_json->>'$.conversationName',1,80) title
+     FROM agent_session_records WHERE session_id IN (SELECT value FROM json_each(?))
+       AND json_valid(record_json) AND record_json->>'$.location.executionHostId'='local'`,
+    [JSON.stringify([...wanted])]
+  ).catch(() => [])
+  return new Map(names.map((n) => [n.sid, n]))
+}
+
+// Only the foreground workspace can supply a current tab. Background workspaces
+// also keep real open tabs, including after the user switches to a different Bot.
+async function readTabLayout(bots: readonly ChatOwner[]): Promise<ChatTab[]> {
+  const owners = new Map<string, ChatOwner | null>()
+  for (const bot of bots) {
+    if (!bot.workspace) continue
+    owners.set(bot.workspace, owners.has(bot.workspace) ? null : bot)
+  }
+  const workspaces = [...owners.keys()].filter((key) => owners.get(key))
+  if (!workspaces.length) return []
+  const db = await profileStatePath()
+  const rows = await sql<{
+    workspace: string
+    sid: string
+    label: string | null
+    terminal: number
+    custom: string | null
+    focused: number | null
+    current: number | null
+  }>(
+    db,
+    `
+    WITH requested AS (SELECT value workspace, key position FROM json_each(?)),
+    ${await workspaceTabSource(db)},
+    active AS (
+      SELECT l.workspace,l.position,l.tabs,l.focused,CASE WHEN l.focused THEN coalesce((
+        SELECT g.value->>'$.activeTabId' FROM json_each(l.groups) g
+        WHERE g.type='object'
+          AND (g.value->>'$.id'=l.groupId OR (l.groupId IS NULL AND json_array_length(l.groups)=1))
+          AND coalesce(g.value->>'$.worktreeId',l.workspace)=l.workspace
+        LIMIT 1
+      ),l.activeId) END activeId
+      FROM layout l
+    )
+    SELECT a.workspace, a.focused,
+           coalesce(nullif(t.value->>'$.entityId',''),
+                    CASE WHEN t.value->>'$.contentType'='terminal' THEN t.value->>'$.id' END) sid,
+           t.value->>'$.contentType'='terminal' terminal,
+           substr(t.value->>'$.customLabel',1,80) custom,
+           substr(CASE WHEN t.value->>'$.contentType'='agent-session' THEN t.value->>'$.label'
+                       WHEN json_type(t.value,'$.aiVaultTitle')='text' THEN t.value->>'$.aiVaultTitle'
+                       ELSE t.value->>'$.aiVaultTitle.title' END,1,80) label,
+           (t.value->>'$.id')=a.activeId current
+    FROM active a JOIN json_each(a.tabs) t
+    WHERE json_type(a.tabs)='array' AND t.type='object' AND t.value->>'$.contentType' IN ('agent-session','terminal')
+      AND coalesce(t.value->>'$.executionHostId','local')='local'
+      AND coalesce(t.value->>'$.worktreeId',a.workspace)=a.workspace
+    ORDER BY a.position,t.key`,
+    [JSON.stringify(workspaces)]
+  )
+  const tabs = new Map<string, ChatTab>()
+  for (const row of rows) {
+    const { workspace, sid, current } = row
+    const owner = owners.get(workspace)
+    if (!owner || !isReopenableLocalBotChatId(sid)) continue
+    const key = owner.id + (row.terminal ? '/terminal/' : '/') + sid
+    const previous = tabs.get(key)
+    if (previous && (previous.current || !current)) continue
+    tabs.set(key, {
+      bot: 'local/' + owner.id,
+      sid,
+      workspace,
+      homeChat: !row.terminal && sid === owner.home,
+      ...(row.terminal ? { terminal: true } : {}),
+      label: shortTitle(row.label),
+      custom: shortTitle(row.custom),
+      ...(row.focused ? { activeWorkspace: true } : {}),
+      ...(current ? { current: true } : {})
+    })
+  }
+  return [...tabs.values()]
+}
+
+async function withTabNames(tabs: readonly ChatTab[]): Promise<OpenChat[]> {
+  const wanted = new Set(tabs.filter((t) => !t.terminal && !t.homeChat && !t.custom).map((t) => t.sid))
+  const names = await chatNames(root, wanted)
+  return tabs.map(({ workspace, label, custom, ...chat }) => {
+    const record = chat.terminal ? undefined : names.get(chat.sid)
+    const name = !chat.homeChat && record?.workspace === workspace ? shortTitle(record.title) : ''
+    const title = custom || name || (label === 'Codex Chat' ? '' : label)
+    if (title && !(chat.homeChat && title === 'Home')) chat.title = title
+    return chat
+  })
+}
+
+export async function readOpenChats(bots: readonly ChatOwner[]): Promise<OpenChat[]> {
+  return withTabNames(await readTabLayout(bots))
+}
+
 export function buildActiveItems(rows: readonly ActiveItemRow[]): RawActiveItem[] {
   const items = new Map<string, RawActiveItem>()
   for (const r of rows) {
@@ -1178,7 +1602,11 @@ export function buildActiveItems(rows: readonly ActiveItemRow[]): RawActiveItem[
   return [...items.values()]
 }
 
-export async function readActiveItems(baseRoot = root, now = Date.now()): Promise<RawActiveItem[]> {
+export async function readActiveItems(
+  baseRoot = root,
+  now = Date.now(),
+  bots?: readonly Pick<Roster, 'id' | 'home' | 'workspace'>[] | null
+): Promise<RawActiveItem[]> {
   // Limit items before expanding links so a multi-worker task never loses its last dispatch.
   const rows = await querySqlite<ActiveItemRow>(
     join(baseRoot, 'bot-items.sqlite'),
@@ -1196,7 +1624,28 @@ export async function readActiveItems(baseRoot = root, now = Date.now()): Promis
     ORDER BY i.priority, i.updated_at DESC, i.uid, l.ref`,
     [now]
   )
-  return buildActiveItems(rows)
+  const items = buildActiveItems(rows)
+  if (!bots || !items.length) return items
+
+  // Older chats can fall outside the turn window. Read only the names of
+  // non-home chats that own an open item, scoped to their local Bot workspace.
+  const byBot = new Map(bots.map((b) => [b.id, b]))
+  const wanted = new Set<string>()
+  for (const item of items) {
+    const bot = byBot.get(item.botId)
+    if (!bot || !item.chatId || item.chatId.startsWith('bot-group-member-')) continue
+    item.homeChat = bot.home === item.chatId
+    if (!item.homeChat && bot.workspace && sidPattern.test(item.chatId)) wanted.add(item.chatId)
+  }
+  const byId = await chatNames(baseRoot, wanted)
+  for (const item of items) {
+    const match = byId.get(item.chatId)
+    if (match && match.workspace === byBot.get(item.botId)?.workspace && !item.homeChat) {
+      const title = shortTitle(match.title)
+      if (title) item.chatTitle = title
+    }
+  }
+  return items
 }
 
 export async function readWorkerContexts(
@@ -1658,6 +2107,7 @@ export function attachWorkers(data: Page, host: string, links: Binding[]) {
       at: a.at,
       outcome: a.outcome,
       childWorking: a.childWorking,
+      ...(a.taskTitle ? { taskTitle: a.taskTitle } : {}),
       parent: id
     })
     used.add(a.sid)
@@ -1717,19 +2167,28 @@ export function localReader() {
   let lastNames = 0,
     lastRead = 0,
     full = 0
-  let names: Roster[] | null = null,
+  let tabs: ChatTab[] | null = null
+  let rosterData: Awaited<ReturnType<typeof rosterSnapshot>> | null = null,
     members: Member[] | null = null
   return async (force = false, profileChanged = false): Promise<Inputs> => {
     const now = Date.now()
-    const refresh = force || !names || !members || now - lastNames >= 60_000 || now < lastNames
+    const refresh = force || !rosterData || !members || now - lastNames >= 60_000 || now < lastNames
     const folders = refresh || profileChanged ? optional(readBotFolders()) : undefined
     if (refresh) {
-      ;[names, members] = await Promise.all([optional(roster()), optional(groups())])
+      ;[rosterData, members] = await Promise.all([optional(rosterSnapshot()), optional(groups())])
       lastNames = now
     } else if (profileChanged) {
-      // Avatar changes arrive via the profile watcher. Keep turn reads incremental.
-      names = await optional(roster())
+      // Avatar and tab changes arrive via the profile watcher. Keep turn reads incremental.
+      rosterData = await optional(rosterSnapshot())
     }
+    const names = rosterData?.bots ?? null
+    // A generated conversation name can arrive in the journal with no profile
+    // change. Reuse the tab layout and refresh just the matching names.
+    async function readTabs() {
+      if (refresh || profileChanged || !tabs) tabs = await optional(readTabLayout(names ?? []))
+      return tabs && withTabNames(tabs)
+    }
+    const openChats = readTabs()
     // Always include unfinished turns. Replay the last minute on incremental reads,
     // periodically recheck older corrections, and reconcile all on wake or startup.
     const all = refresh || now - full >= 300_000 || now - lastRead > 60_000 || now < lastRead
@@ -1737,7 +2196,7 @@ export function localReader() {
     const [history, needsYou, activeItems, groupOwnerTurns, sessionAcks] = await Promise.all([
       names ? optional(turns(names, all ? 0 : lastRead - 60_000, snapshot)) : Promise.resolve(null),
       optional(readNeedsYou(root, now)),
-      optional(readActiveItems(root, now)),
+      optional(readActiveItems(root, now, names)),
       optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
       optional(readSessionAcks(root))
     ])
@@ -1747,6 +2206,8 @@ export function localReader() {
     }
     return {
       roster: names,
+      rosterPartial: !rosterData?.complete,
+      openChats: await openChats,
       members,
       folders: await folders,
       turns: history,
@@ -1763,7 +2224,9 @@ export function localReader() {
 
 export async function collect(): Promise<Inputs> {
   const now = Date.now()
-  const list = optional(roster())
+  const rosterData = optional(rosterSnapshot())
+  const list = rosterData.then((r) => r?.bots ?? null)
+  const openChats = list.then((bots) => optional(readOpenChats(bots ?? [])))
   const bindings = localBindings.slice()
   const [bots, members, folders, history, snapshot, needsYou, activeItems, groupOwnerTurns, sessionAcks] =
     await Promise.all([
@@ -1773,12 +2236,14 @@ export async function collect(): Promise<Inputs> {
       list.then((b) => (b ? optional(turns(b, 0, bindings)) : null)),
       optional(page()),
       optional(readNeedsYou(root, now)),
-      optional(readActiveItems(root, now)),
+      list.then((bots) => optional(readActiveItems(root, now, bots))),
       optional(readGroupOwnerTurns(root, now - UNREAD_WINDOW)),
       optional(readSessionAcks(root))
     ])
   return {
     roster: bots,
+    rosterPartial: !(await rosterData)?.complete,
+    openChats: await openChats,
     members,
     folders,
     turns: history,
@@ -1807,6 +2272,7 @@ export function assemble(input: Inputs, now: number): Sample {
   const bots: Bot[] = [],
     groups: Group[] = []
   const liveOnly: import('./model.ts').Identity[] = []
+  const peerWorkerTitles: Record<string, string> = {}
   const signals: Signal[] = [],
     history: Sample['turns'] = []
   if (!page || !hosts.size) warnings.push('主机状态不可用')
@@ -1917,6 +2383,8 @@ export function assemble(input: Inputs, now: number): Sample {
       if (a.parent) {
         id.sid = a.sid
         Object.assign(id, { worker: true })
+        if (bot.host !== 'local' && a.state !== 'done' && a.taskTitle)
+          peerWorkerTitles[peerWorkerKey(id)] = a.taskTitle
       }
       if (a.childWorking && a.state !== 'working' && covered(bot.host)) liveOnly.push({ ...id, worker: true })
       if (a.state === 'done' && a.outcome === 'unconfirmed') {
@@ -1973,6 +2441,7 @@ export function assemble(input: Inputs, now: number): Sample {
     ...(Array.isArray(input.folders) ? { folders: input.folders } : {}),
     signals,
     liveOnly,
+    ...(Object.keys(peerWorkerTitles).length ? { peerWorkerTitles } : {}),
     turns: history,
     warnings: [...new Set(warnings)],
     complete:

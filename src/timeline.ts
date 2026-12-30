@@ -77,6 +77,68 @@ export type RecordPart = {
   a: number
   b: number
 }
+
+// A tick can advance a live interval while its lookup is still in flight. Keep
+// only display data for recent pieces, never the full task records.
+type LabelMatch = { basis: string; choices: { number: number; title: string; kind?: 'item' | 'chat' }[] }
+export function workflowTipLabels() {
+  const cache = new Map<string, { task: string; matched: boolean; inferred: boolean }>()
+  let sequence = 0
+  let scope = ''
+  let nextCheck = 0
+  function trim(active?: ReadonlySet<string>) {
+    const limit = Math.max(64, active?.size ?? 0)
+    for (const key of cache.keys()) {
+      if (cache.size <= limit) break
+      if (!active?.has(key)) cache.delete(key)
+    }
+  }
+  return {
+    text(key: string, ui = english) {
+      const value = cache.get(key)
+      if (!value) return '…'
+      if (!value.matched) return ui.t('wfNoMatch')
+      return (value.inferred ? ui.t('wfTime') + ' · ' : '') + (value.task || ui.t('wfChoose'))
+    },
+    cancel() {
+      sequence++
+      scope = ''
+      trim()
+    },
+    begin(anchor: string, keys: string[], at: number) {
+      const target = JSON.stringify([anchor, ...keys])
+      if (target === scope && at < nextCheck) return
+      scope = target
+      nextCheck = Infinity
+      const request = ++sequence
+      // A pointer move can supersede a lookup between any two batches. Keep
+      // cached titles for the entire new tip, including rows still awaiting data.
+      const active = new Set(keys)
+      trim(active)
+      return {
+        current: () => request === sequence,
+        apply(offset: number, matches: LabelMatch[]) {
+          if (request !== sequence) return
+          matches.forEach(({ choices, basis }, i) => {
+            const key = keys[offset + i]
+            const choice = choices.length === 1 ? choices[0] : undefined
+            const task = choice
+              ? (choice.kind === 'chat' && !choice.number ? '' : '#' + choice.number + ' ') + choice.title
+              : ''
+            cache.delete(key)
+            cache.set(key, { task, matched: choices.length > 0, inferred: basis === 'time' })
+          })
+          trim(active)
+        },
+        finish(now: number) {
+          if (request !== sequence) return
+          nextCheck = now + 5000
+        }
+      }
+    }
+  }
+}
+
 export function parts(row: Row, { from, to }: Period) {
   const list: RecordPart[] = []
   for (const pause of [false, true]) {

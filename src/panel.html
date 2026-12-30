@@ -6,14 +6,6 @@
 </head>
 <body>
 <main>
- <header>
-  <div class="overview"><h1 id="heading"></h1><span class="date"><span data-t="beijing"></span> <time id="day"></time></span></div>
-  <span class="fresh"><span id="localSync"><span data-t="local"></span> <time id="updated"></time></span><span id="peerSync" hidden><span data-t="paired"></span> <time id="peerTime"></time></span></span>
-  <div class="actions">
-   <button id="refresh"></button>
-  </div>
- </header>
- <div id="notice" role="status"></div>
  <section id="overviewBoard" class="is-collapsed" data-aria-label="overviewAria">
   <div class="ov-bar">
    <div class="ov-pills">
@@ -42,13 +34,18 @@
   <div id="tools">
    <div class="timeline-summary" id="timelineSummary" hidden><span class="timeline-title" data-t="workTimeline"></span><span class="timeline-muted" data-t="collapsed"></span></div>
    <div class="legend"><span data-title="recordedHint"><b></b><span data-t="recorded"></span></span><span><b class="working"></b><span data-t="working"></span></span><span><b class="current"></b><span data-t="now"></span></span><button id="incomplete" aria-haspopup="dialog" data-title="incompleteHint"></button></div>
-   <div class="topo-bar-meta" hidden>
-    <span id="topoSummary"></span>
-    <span class="topo-key"><span data-t="topoWorker" data-title="topoWorker"></span><span data-t="topoChatTag" data-title="topoChatTag"></span><span data-t="topoStatusWaiting" data-title="topoStatusWaiting"></span></span>
-    <button type="button" id="topoDirBtn" data-title="topoDirHint"></button>
+   <div class="topo-key" hidden role="group" data-aria-label="topoLegend">
+    <span role="img" data-title="topoWorkerHint" data-aria-label="topoWorkerHint"><svg viewBox="0 0 22 14" aria-hidden="true"><path class="topo-executes" d="M1 7h20"/></svg><span data-t="topoWorker"></span></span>
+    <span role="img" data-title="topoChatHint" data-aria-label="topoChatHint"><svg viewBox="0 0 22 14" aria-hidden="true"><path class="topo-chat" d="M1 4h20"/><path class="topo-chat idle" d="M1 10h20"/></svg><span data-t="topoChatTag"></span></span>
+    <span role="img" data-title="topoPausedHint" data-aria-label="topoPausedHint"><svg viewBox="0 0 22 14" aria-hidden="true"><path class="topo-executes paused" d="M1 4h20"/><path class="topo-chat paused" d="M1 10h20"/></svg><span data-t="topoPaused"></span></span>
+    <span role="img" data-title="topoOwnsHint" data-aria-label="topoOwnsHint"><svg viewBox="0 0 22 14" aria-hidden="true"><path class="topo-owns" d="M1 7h16"/><path fill="currentColor" stroke="none" d="M16 4l5 3-5 3Z"/></svg><span data-t="topoItem"></span></span>
    </div>
    <div class="tools-right">
-    <div class="toggle" id="viewSwitch" role="group" data-aria-label="viewSwitchAria"><button type="button" data-switch-view="gantt" aria-pressed="true" data-t="viewGantt"></button><button type="button" data-switch-view="topology" aria-pressed="false" data-t="viewTopology"></button></div>
+    <div class="toggle" id="viewSwitch" role="group" data-aria-label="viewSwitchAria">
+     <button type="button" data-switch-view="gantt" aria-pressed="true" data-t="viewGantt"></button>
+     <button type="button" data-switch-view="topology" aria-pressed="false" data-t="viewTopology"></button>
+     <button type="button" id="workflowCurrent" data-title="wfCurrent" data-aria-label="wfCurrent"><span data-t="wfCurrentShort"></span><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 9l6-6M3 3h6v6"/></svg></button>
+    </div>
     <div class="filter-group"><button id="filter" aria-controls="filters" aria-expanded="false"><span data-t="customize"></span> <i data-i="down"></i></button><button id="clearFilters" hidden data-aria-label="clear" data-title="clear"><i data-i="close"></i></button></div>
     <button id="toggleTimelineBar" type="button" class="ov-toggle-btn" aria-expanded="true" aria-controls="viewport topoView"><span class="ov-toggle-label"></span><i data-i="down"></i></button>
    </div>
@@ -63,13 +60,18 @@
    <label><span data-t="sort"></span><select id="sort"><option value="state" data-t="sortState"></option><option value="today" data-t="todayTime"></option><option value="start" data-t="latestStart"></option><option value="name" data-t="botName"></option></select></label>
    <button id="reset" data-t="reset"></button>
    <div class="switches"><span class="switch-label" data-t="display"></span><button id="toggleOverview" role="switch" aria-checked="false" data-title="overviewHint"><i aria-hidden="true"></i><span data-t="overview"></span></button><button id="toggleTimeline" role="switch" aria-checked="true" data-title="timelineHint"><i aria-hidden="true"></i><span data-t="timeline"></span></button><button id="toggleNeeds" role="switch" aria-checked="true" hidden data-title="showNeeds"><i aria-hidden="true"></i><span data-t="needs"></span></button><button id="toggleDepth" role="switch" aria-checked="true" data-title="depthHint"><i aria-hidden="true"></i><span data-t="depth"></span></button><button id="merge" role="switch" aria-checked="true" data-title="mergeHint"><i aria-hidden="true"></i><span data-t="merge"></span></button><button id="groupByFolder" role="switch" aria-checked="false" hidden data-title="groupByFolderHint"><i aria-hidden="true"></i><span data-t="groupByFolder"></span></button></div>
+   <div class="fresh">
+    <span id="localSync"><span data-t="local"></span> <time id="updated"></time></span>
+    <span id="peerSync" hidden><span data-t="paired"></span> <time id="peerTime"></time></span>
+    <button type="button" id="refresh"></button>
+   </div>
   </div>
   <div id="topoView" hidden role="region" tabindex="0" data-aria-label="topoTitle"></div>
   <div class="viewport" id="viewport"><div id="chart" role="region" data-aria-label="chart"></div></div>
   <div id="empty" hidden></div>
   <footer>
    <span id="count"></span><span class="history-hint" data-t="historyHint"></span><span class="explain" data-t="confirmedOnly"></span>
-   <span class="footer-meta"><span id="version" class="mono" data-title="version">v1.6.4</span><button id="updates" aria-haspopup="dialog" data-title="updatesHint" data-t="check"></button></span>
+   <span class="footer-meta"><span id="version" class="mono" data-title="version">v1.7.0</span><button id="updates" aria-haspopup="dialog" data-title="updatesHint" data-t="check"></button></span>
   </footer>
  </section>
 </main>
@@ -80,6 +82,17 @@
  <div class="line detail-head"><strong id="drawer-title"></strong><button id="close" data-aria-label="closeDetails"><i data-i="close"></i></button></div>
  <div id="drawerStatus" role="status" aria-live="polite" aria-atomic="true"></div>
  <div id="detail"></div>
+</dialog>
+<dialog id="closeChat" aria-labelledby="closeChatTitle" aria-describedby="closeChatTarget closeChatNote">
+ <section>
+  <strong id="closeChatTitle" data-t="closeChatTitle"></strong>
+  <p id="closeChatTarget"></p>
+  <p id="closeChatNote" data-t="closeChatNote"></p>
+  <div class="update-actions">
+   <button type="button" id="cancelChatClose" data-t="closeChatCancel"></button>
+   <button type="button" id="confirmChatClose" data-t="closeChatAction"></button>
+  </div>
+ </section>
 </dialog>
 <dialog id="upgrade" aria-labelledby="upgradeTitle">
  <div class="line detail-head"><strong id="upgradeTitle" data-t="updateTitle"></strong><button id="dismissUpgrade" data-aria-label="closeUpdate"><i data-i="close"></i></button></div>

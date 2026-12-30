@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "bot-attendance",
   "name": "Bot工作面板",
-  "version": "1.6.4",
-  "description": "Bot 工作面板：按 Bot 和来源群组查看工作时段、等我确认轨、已答复待看与一键跳转，支持本机与配对主机。",
+  "version": "1.7.0",
+  "description": "Bot 工作面板支持甘特图、会话拓扑和本机工作流画布，可查看待确认事项、待看回复，跳转到本机和配对主机的会话。",
   "license": "MIT",
   "author": {
     "name": "OtherWow",
@@ -51,6 +51,13 @@
         ],
         "entry": "src/panel.html",
         "frame": "isolated"
+      },
+      {
+        "id": "workflow-board",
+        "title": "Bot 工作流",
+        "extensions": [".bot-workflow-orca"],
+        "entry": "src/workflow.html",
+        "frame": "isolated"
       }
     ],
     "commands": [
@@ -58,10 +65,18 @@
         "id": "openBoard",
         "title": "打开 Bot 工作面板独立工作区",
         "when": "global"
+      },
+      {
+        "id": "openWorkflowBoard",
+        "title": "查看当前聊天工作流",
+        "when": "global"
       }
     ]
   },
   "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
     {
       "kind": "agent:read"
     },
