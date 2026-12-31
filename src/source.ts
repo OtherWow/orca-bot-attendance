@@ -1757,14 +1757,37 @@ export function buildTurnsQuery(
     sessions AS MATERIALIZED (
       SELECT DISTINCT sid,epoch FROM top_turns
     ),
-    sub_agg AS MATERIALIZED (
-      SELECT a.session_id,a.epoch,a.item_id,a.dispatch_fence,
-        max(a.submitted_at) submitted,
-        max(a.admitted_personal) personal
+    sub_base AS MATERIALIZED (
+      -- Claude turns store the provider item ID (claude:...) in opener_item_id
+      -- while journal_submission_attempts.item_id stores orca:... and records
+      -- the provider alias in payload_json.providerItemId. CAST(... AS TEXT)
+      -- preserves TEXT affinity so SQLite indexes provider_item_id on sub_prov.
+      SELECT a.session_id,a.epoch,a.item_id,
+        CAST(CASE WHEN json_valid(a.payload_json)
+          AND json_type(a.payload_json,'$.providerItemId')='text'
+          AND a.payload_json->>'$.providerItemId' != ''
+          THEN a.payload_json->>'$.providerItemId' END AS TEXT) provider_item_id,
+        a.dispatch_fence,a.submitted_at,a.admitted_personal
       FROM sessions s
       CROSS JOIN journal_submission_attempts a ON a.session_id=s.sid AND a.epoch=s.epoch
       WHERE a.dispatch_state='accepted' AND a.item_id IS NOT NULL AND a.dispatch_fence IS NOT NULL
-      GROUP BY a.session_id,a.epoch,a.item_id,a.dispatch_fence
+    ),
+    sub_agg AS MATERIALIZED (
+      SELECT session_id,epoch,item_id,dispatch_fence,
+        max(submitted_at) submitted,
+        max(admitted_personal) personal
+      FROM sub_base
+      GROUP BY session_id,epoch,item_id,dispatch_fence
+    ),
+    sub_prov AS MATERIALIZED (
+      SELECT b.session_id,b.epoch,b.provider_item_id,b.dispatch_fence,
+        max(sa.submitted) submitted,
+        max(sa.personal) personal
+      FROM sub_base b
+      JOIN sub_agg sa ON sa.session_id=b.session_id AND sa.epoch=b.epoch
+        AND sa.item_id=b.item_id AND sa.dispatch_fence=b.dispatch_fence
+      WHERE b.provider_item_id IS NOT NULL AND b.provider_item_id<>b.item_id
+      GROUP BY b.session_id,b.epoch,b.provider_item_id,b.dispatch_fence
     ),
     retry_agg AS MATERIALIZED (
       SELECT st.session_id,st.epoch,st.turn_item_id,count(*) retries
@@ -1775,7 +1798,9 @@ export function buildTurnsQuery(
       GROUP BY st.session_id,st.epoch,st.turn_item_id
     )
     SELECT ${outerColumns},t.sid,t.start,t.uid,t.requested,t.current,t.activity,
-      sa.submitted,sa.personal,t.personTurns,t.convName,
+      CASE WHEN sa.item_id IS NOT NULL THEN sa.submitted ELSE sp.submitted END submitted,
+      CASE WHEN sa.item_id IS NOT NULL THEN sa.personal ELSE sp.personal END personal,
+      t.personTurns,t.convName,
       CASE WHEN t.phase='running' THEN
         (SELECT q.kind FROM journal_items q INDEXED BY journal_items_status_pending
           WHERE q.session_id=t.sid AND q.epoch=t.epoch AND q.turn_item_id=t.item_id
@@ -1791,6 +1816,8 @@ export function buildTurnsQuery(
     FROM top_turns t
     LEFT JOIN sub_agg sa ON sa.session_id=t.sid AND sa.epoch=t.epoch
       AND sa.item_id=t.opener_item_id AND sa.dispatch_fence=t.owner_fence
+    LEFT JOIN sub_prov sp ON sp.session_id=t.sid AND sp.epoch=t.epoch
+      AND sp.provider_item_id=t.opener_item_id AND sp.dispatch_fence=t.owner_fence
     LEFT JOIN retry_agg ra ON ra.session_id=t.sid AND ra.epoch=t.epoch
       AND ra.turn_item_id=t.item_id
     ORDER BY coalesce(t.end, 9999999999999) DESC`
