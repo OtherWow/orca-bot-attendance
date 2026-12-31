@@ -4906,7 +4906,8 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
           dispatch_state TEXT,
           dispatch_fence INTEGER,
           submitted_at INTEGER,
-          admitted_personal INTEGER DEFAULT 0
+          admitted_personal INTEGER DEFAULT 0,
+          payload_json TEXT
         );
         CREATE INDEX journal_submission_acceptance ON journal_submission_attempts(session_id, epoch, dispatch_state);
       `)
@@ -4951,12 +4952,12 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
         sidWorker, 1, 1, 'wturn-1', 'wopen-1', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', 4200,
         JSON.stringify({ body: { startedAt: 3600, outcome: 'success' } })
       )
-      const insSub = db.prepare('INSERT INTO journal_submission_attempts VALUES (?, ?, ?, ?, ?, ?, ?)')
-      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1920, 0)
-      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1950, 1)
-      insSub.run(sidBot, 1, 'open-1', 'rejected', 1, 1999, 0)
-      insSub.run(sidBot, 1, 'open-1', 'accepted', 99, 2500, 0)
-      insSub.run(sidBot, 1, 'open-2', 'accepted', 2, 3960, 0)
+      const insSub = db.prepare('INSERT INTO journal_submission_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1920, 0, null)
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 1, 1950, 1, '{}')
+      insSub.run(sidBot, 1, 'open-1', 'rejected', 1, 1999, 0, null)
+      insSub.run(sidBot, 1, 'open-1', 'accepted', 99, 2500, 0, null)
+      insSub.run(sidBot, 1, 'open-2', 'accepted', 2, 3960, 0, '{}')
     } finally {
       db.close()
     }
@@ -4982,15 +4983,18 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
     assert.equal(rows[1].personTurns, 3)
     assert.equal(rows[1].convName, 'Home')
 
-    // Verify query plan materializes top_turns, sessions, sub_agg, retry_agg via CROSS JOIN.
+    // Verify query plan materializes top_turns, sessions, sub_base, sub_agg, sub_prov, retry_agg via CROSS JOIN.
     const plan = await querySqlite<{ detail: string }>(dbPath, 'EXPLAIN QUERY PLAN ' + unbound.query, unbound.params)
     const details = plan.map((r) => r.detail)
     assert.ok(details.some((d) => d.includes('MATERIALIZE top_turns')))
     assert.ok(details.some((d) => d.includes('MATERIALIZE sessions')))
+    assert.ok(details.some((d) => d.includes('MATERIALIZE sub_base')))
     assert.ok(details.some((d) => d.includes('MATERIALIZE sub_agg')))
+    assert.ok(details.some((d) => d.includes('MATERIALIZE sub_prov')))
     assert.ok(details.some((d) => d.includes('MATERIALIZE retry_agg')))
     assert.ok(details.some((d) => d.includes('SCAN s')))
     assert.ok(details.some((d) => d.includes('SEARCH st USING INDEX journal_items_kind')))
+    assert.ok(details.some((d) => d.includes('provider_item_id=?')))
     assert.ok(interpolateFallbackSql(unbound.query, unbound.params).includes(wsBot))
 
     // Bound worker query: attributes worker turn to parent bot workspace and includes `parent`.
@@ -5021,6 +5025,239 @@ test('buildTurnsQuery materializes bounded turns and pre-aggregates submitted/re
     assert.equal(window[0].phase, 'running')
     assert.equal(window[1].end, 8602)
     assert.equal(window.at(-1)?.end, 5003)
+  })
+})
+
+test('buildTurnsQuery matches Claude providerItemId openers cleanly without ordinal guessing or cross-fence leaks', async () => {
+  await withTempDir(async (tmp) => {
+    const dbPath = path.join(tmp, 'agent-session-domain.db')
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(dbPath)
+    const wsBot = 'folder:22222222-2222-4222-8222-222222222222'
+    const sidClaude = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const sidCodex = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const sidAgentOnly = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const base = t - 120_000
+    try {
+      db.exec(`
+        CREATE TABLE journal_chat_state (
+          session_id TEXT PRIMARY KEY,
+          workspace_id TEXT,
+          epoch TEXT,
+          highest_fence INTEGER,
+          last_activity_at INTEGER
+        );
+        CREATE TABLE agent_session_records (
+          session_id TEXT PRIMARY KEY,
+          record_json TEXT
+        );
+        CREATE TABLE journal_items (
+          session_id TEXT,
+          epoch TEXT,
+          ordinal INTEGER,
+          item_id TEXT,
+          opener_item_id TEXT,
+          turn_item_id TEXT,
+          owner_fence INTEGER,
+          turn_marker INTEGER,
+          hidden INTEGER,
+          subagent_row INTEGER,
+          kind TEXT,
+          turn_scope_kind TEXT,
+          unverified_end INTEGER,
+          lifecycle_state TEXT,
+          turn_completed_at INTEGER,
+          payload_json TEXT
+        );
+        CREATE INDEX journal_items_turn_marker ON journal_items(session_id, epoch, ordinal) WHERE turn_marker=1;
+        CREATE INDEX journal_items_kind ON journal_items(session_id, epoch, kind, ordinal);
+        CREATE INDEX journal_items_status_pending ON journal_items(session_id, epoch, ordinal) WHERE lifecycle_state='pending';
+        CREATE TABLE journal_submission_attempts (
+          session_id TEXT,
+          epoch TEXT,
+          item_id TEXT,
+          dispatch_state TEXT,
+          dispatch_fence INTEGER,
+          submitted_at INTEGER,
+          admitted_personal INTEGER DEFAULT 0,
+          payload_json TEXT
+        );
+        CREATE INDEX journal_submission_acceptance ON journal_submission_attempts(session_id, epoch, dispatch_state);
+      `)
+      const insChat = db.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?, ?, ?)')
+      insChat.run(sidClaude, wsBot, 'ep-1', 5, base + 90_000)
+      insChat.run(sidCodex, wsBot, 'ep-1', 1, base + 20_000)
+      insChat.run(sidAgentOnly, wsBot, 'ep-1', 2, base + 80_000)
+
+      const insRec = db.prepare('INSERT INTO agent_session_records VALUES (?, ?)')
+      insRec.run(
+        sidClaude,
+        JSON.stringify({
+          location: { executionHostId: 'local', workspaceId: wsBot },
+          lastTurn: { state: 'settled', at: base + 90_000 },
+          conversationName: 'Claude Thread',
+          botContextKeys: { personTurns: 2 }
+        })
+      )
+      insRec.run(
+        sidCodex,
+        JSON.stringify({
+          location: { executionHostId: 'local', workspaceId: wsBot },
+          lastTurn: { state: 'settled', at: base + 20_000 },
+          conversationName: 'Codex Thread',
+          botContextKeys: { personTurns: 1 }
+        })
+      )
+      insRec.run(
+        sidAgentOnly,
+        JSON.stringify({
+          location: { executionHostId: 'local', workspaceId: wsBot },
+          lastTurn: { state: 'settled', at: base + 80_000 },
+          conversationName: 'Mail Thread',
+          botContextKeys: { personTurns: 1 }
+        })
+      )
+
+      const insItem = db.prepare('INSERT INTO journal_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      const insSub = db.prepare('INSERT INTO journal_submission_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+
+      // 1. Codex direct opener_item_id match (orca:... === a.item_id).
+      insItem.run(
+        sidCodex, 'ep-1', 2, 'turn-codex-1', 'orca:100-codex', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 20_000,
+        JSON.stringify({ body: { startedAt: base + 10_000, requestedAt: base + 9_900, outcome: 'success' } })
+      )
+      insSub.run(sidCodex, 'ep-1', 'orca:100-codex', 'accepted', 1, base + 9_800, 1, '{}')
+
+      // 2. Claude turn with intermediate non-message items between user message (ordinal 1) and turn (ordinal 4).
+      insItem.run(sidClaude, 'ep-1', 1, 'orca:200-human', null, null, 1, 0, 0, 0, 'message', null, 0, null, null, '{}')
+      insItem.run(sidClaude, 'ep-1', 2, 'sys-1', null, null, 1, 0, 0, 0, 'status', null, 0, null, null, '{}')
+      insItem.run(sidClaude, 'ep-1', 3, 'sys-2', null, null, 1, 0, 0, 0, 'event', null, 0, null, null, '{}')
+      insItem.run(
+        sidClaude, 'ep-1', 4, 'turn-claude-human', 'claude:sess-a:msg-1', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 30_000,
+        JSON.stringify({ body: { startedAt: base + 21_000, requestedAt: base + 20_900, outcome: 'success' } })
+      )
+      insSub.run(
+        sidClaude, 'ep-1', 'orca:200-human', 'accepted', 1, base + 20_800, 1,
+        JSON.stringify({ providerItemId: 'claude:sess-a:msg-1' })
+      )
+
+      // 3. Claude multi-attempt aggregation (attempt 1 lacks providerItemId but has personal=1; attempt 2 carries providerItemId).
+      insItem.run(
+        sidClaude, 'ep-1', 6, 'turn-claude-retry', 'claude:sess-a:msg-2', null, 2, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 40_000,
+        JSON.stringify({ body: { startedAt: base + 31_000, outcome: 'success' } })
+      )
+      insSub.run(sidClaude, 'ep-1', 'orca:201-retry', 'accepted', 2, base + 30_700, 1, '{}')
+      insSub.run(
+        sidClaude, 'ep-1', 'orca:201-retry', 'accepted', 2, base + 30_900, 0,
+        JSON.stringify({ providerItemId: 'claude:sess-a:msg-2' })
+      )
+
+      // 4. Cross-fence and cross-epoch isolation + rejected attempt must NOT match.
+      insItem.run(
+        sidClaude, 'ep-1', 8, 'turn-claude-fence-miss', 'claude:sess-a:msg-3', null, 3, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 50_000,
+        JSON.stringify({ body: { startedAt: base + 41_000, outcome: 'success' } })
+      )
+      insSub.run(
+        sidClaude, 'ep-1', 'orca:202-wrong-fence', 'accepted', 2, base + 40_500, 1,
+        JSON.stringify({ providerItemId: 'claude:sess-a:msg-3' })
+      )
+      insSub.run(
+        sidClaude, 'ep-2', 'orca:202-wrong-epoch', 'accepted', 3, base + 40_600, 1,
+        JSON.stringify({ providerItemId: 'claude:sess-a:msg-3' })
+      )
+      insSub.run(
+        sidClaude, 'ep-1', 'orca:202-rejected', 'rejected', 3, base + 40_700, 1,
+        JSON.stringify({ providerItemId: 'claude:sess-a:msg-3' })
+      )
+
+      // 5. Empty / NULL opener_item_id and malformed/empty/non-text providerItemId must NOT match.
+      insItem.run(
+        sidClaude, 'ep-1', 10, 'turn-claude-null-opener', null, null, 4, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 60_000,
+        JSON.stringify({ body: { startedAt: base + 51_000, outcome: 'success' } })
+      )
+      insItem.run(
+        sidClaude, 'ep-1', 11, 'turn-claude-empty-opener', '', null, 4, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 62_000,
+        JSON.stringify({ body: { startedAt: base + 61_000, outcome: 'success' } })
+      )
+      insSub.run(sidClaude, 'ep-1', 'orca:203-empty-prov', 'accepted', 4, base + 50_500, 1, JSON.stringify({ providerItemId: '' }))
+      insSub.run(sidClaude, 'ep-1', 'orca:203-bad-json', 'accepted', 4, base + 50_600, 1, '{bad-json')
+      insSub.run(sidClaude, 'ep-1', 'orca:203-num-prov', 'accepted', 4, base + 50_700, 1, JSON.stringify({ providerItemId: 42 }))
+
+      // 6. Direct item_id match takes strict precedence over providerItemId fallback.
+      insItem.run(
+        sidClaude, 'ep-1', 12, 'turn-direct-wins', 'orca:204-direct', null, 5, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 90_000,
+        JSON.stringify({ body: { startedAt: base + 85_000, outcome: 'success' } })
+      )
+      insSub.run(sidClaude, 'ep-1', 'orca:204-direct', 'accepted', 5, base + 84_000, 0, '{}')
+      insSub.run(
+        sidClaude, 'ep-1', 'orca:204-other', 'accepted', 5, base + 84_900, 1,
+        JSON.stringify({ providerItemId: 'orca:204-direct' })
+      )
+
+      // 7. Anti-false-positive: earlier human message in same session/epoch/fence followed by agent-mail turn
+      //    and an adopted/unmatched system turn (even immediately after a human user message).
+      insItem.run(sidAgentOnly, 'ep-1', 1, 'orca:300-prev-human', null, null, 1, 0, 0, 0, 'message', null, 0, null, null, '{}')
+      insSub.run(
+        sidAgentOnly, 'ep-1', 'orca:300-prev-human', 'accepted', 1, base + 10_000, 1,
+        JSON.stringify({ providerItemId: 'claude:sess-b:prev-human' })
+      )
+      insItem.run(
+        sidAgentOnly, 'ep-1', 2, 'turn-agent-mail', 'claude:sess-b:agent-mail', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 70_000,
+        JSON.stringify({ body: { startedAt: base + 65_000, outcome: 'success' } })
+      )
+      insSub.run(
+        sidAgentOnly, 'ep-1', 'orca:301-agent-mail', 'accepted', 1, base + 64_500, 0,
+        JSON.stringify({ providerItemId: 'claude:sess-b:agent-mail' })
+      )
+      insItem.run(
+        sidAgentOnly, 'ep-1', 3, 'turn-unmatched-after-human', 'claude:sess-b:adopted-no-sub', null, 1, 1, 0, 0, 'turn', 'thread', 0, 'completed', base + 80_000,
+        JSON.stringify({ body: { startedAt: base + 75_000, outcome: 'success' } })
+      )
+    } finally {
+      db.close()
+    }
+
+    const q = buildTurnsQuery([wsBot], [], base)
+    const rows = await querySqlite<LocalTurn>(dbPath, q.query, q.params)
+    const byUid = new Map(rows.map((r) => [r.sid + '#' + r.uid, r]))
+
+    assert.equal(rows.length, 9)
+    // Codex direct match preserved.
+    assert.equal(byUid.get(sidCodex + '#ep-1/2')?.submitted, base + 9_800)
+    assert.equal(byUid.get(sidCodex + '#ep-1/2')?.personal, 1)
+    // Claude human turn matched despite ordinal gap > 1.
+    assert.equal(byUid.get(sidClaude + '#ep-1/4')?.submitted, base + 20_800)
+    assert.equal(byUid.get(sidClaude + '#ep-1/4')?.personal, 1)
+    // Claude multi-attempt aggregation captures max(submitted) and max(personal) across attempts for the same item_id.
+    assert.equal(byUid.get(sidClaude + '#ep-1/6')?.submitted, base + 30_900)
+    assert.equal(byUid.get(sidClaude + '#ep-1/6')?.personal, 1)
+    // Cross-fence, cross-epoch, and rejected attempts never leak.
+    assert.equal(byUid.get(sidClaude + '#ep-1/8')?.submitted, null)
+    assert.equal(byUid.get(sidClaude + '#ep-1/8')?.personal, null)
+    // NULL and empty opener_item_id never match malformed/empty/non-text providerItemId.
+    assert.equal(byUid.get(sidClaude + '#ep-1/10')?.submitted, null)
+    assert.equal(byUid.get(sidClaude + '#ep-1/10')?.personal, null)
+    assert.equal(byUid.get(sidClaude + '#ep-1/11')?.submitted, null)
+    assert.equal(byUid.get(sidClaude + '#ep-1/11')?.personal, null)
+    // Direct item_id match takes strict precedence over providerItemId fallback.
+    assert.equal(byUid.get(sidClaude + '#ep-1/12')?.submitted, base + 84_000)
+    assert.equal(byUid.get(sidClaude + '#ep-1/12')?.personal, 0)
+    // Agent-mail turn and unmatched adopted turn do NOT inherit earlier human turn's personal=1.
+    assert.equal(byUid.get(sidAgentOnly + '#ep-1/2')?.submitted, base + 64_500)
+    assert.equal(byUid.get(sidAgentOnly + '#ep-1/2')?.personal, 0)
+    assert.equal(byUid.get(sidAgentOnly + '#ep-1/3')?.submitted, null)
+    assert.equal(byUid.get(sidAgentOnly + '#ep-1/3')?.personal, null)
+
+    // End-to-end check with computeUnreadReplies: Claude and Codex human threads appear; agent-only thread does not.
+    const bots = [{ id: 'local/b', host: 'local', name: 'Bot', workspace: wsBot, agent: 'claude', ok: true }]
+    const unread = computeUnreadReplies(rows, bots, new Map(), [], {}, new Set(), t)
+    assert.deepEqual(
+      unread.map((u) => [u.sid, u.end, u.title]),
+      [
+        [sidClaude, base + 40_000, 'Claude Thread'],
+        [sidCodex, base + 20_000, 'Codex Thread']
+      ]
+    )
   })
 })
 
