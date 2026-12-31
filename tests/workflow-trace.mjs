@@ -213,6 +213,14 @@ const sessionLog = {
         current: false,
         rounds: Array.from({ length: 600 }, (_, i) => ({
           ...turns[0],
+          ...(i === 10 && {
+            contextPct: 38,
+            wake: 'user',
+            skills: ['orca-cli'],
+            writes: [{ kind: 'item', target: '#9001', detail: 'made' }],
+            steps: [step('test', 'pytest', 1)]
+          }),
+          ...(i === 11 && { contextPct: 85, wake: 'bot', contextCleared: true }),
           items: i === 10 ? [9001, 9002] : [],
           events: i === 10 ? ['made'] : [],
           start: start + (i - 10) * 10000,
@@ -249,6 +257,13 @@ const sessionLog = {
         end: start + 40000,
         sourceSid: 'original-chat',
         targetSid: 'review-2',
+        targetBot: to.bot,
+        skills: ['orca-cli', 'mcp:codegraph'],
+        writes: [
+          { kind: 'memory', target: 'MEMORY.md', detail: '+1' },
+          { kind: 'file', target: 'workflow.ts' }
+        ],
+        replyTurn: [0, 11],
         traceIndex: 1,
         scope: 'item',
         item: 9001,
@@ -322,7 +337,8 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       }
       if (name === 'attendance.workflowCatalog')
         return {
-          bots: [{ id: from.bot, name: from.owner, total: 1, active: 1, latest: start, items: [from] }]
+          bots: [{ id: from.bot, name: from.owner, total: 1, active: 1, latest: start, items: [from] },
+            { id: to.bot, name: to.owner, avatar: '🦉', total: 0, active: 0, latest: start, items: [] }]
         }
       if (name === 'attendance.workflowGraph') {
         let result = data
@@ -376,7 +392,7 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
         const errors = await page.evaluate(() =>
           [
             ...document.querySelectorAll(
-              'body, #reader, #drawer, #inspector, #legend, .call-steps li, .round-focus, .round-focus button, .node-head, .edge-pill, #tabs, .flow-home, .flow-seek, .flow-body, .flow-field, .flow-foot, .flow-route, .flow-tags, .parallel-line, .log-link'
+              'body, #reader, #drawer, #inspector, #legend, .call-steps li, .round-focus, .round-focus button, .node-head, .edge-pill, #tabs, .flow-home, .flow-seek, .flow-body, .flow-field, .flow-foot, .flow-edge, .flow-ports, .flow-slots, .flow-tags, .parallel-line, .log-link'
             )
           ]
             .filter((el) => el.getClientRects().length > 0 && el.scrollWidth > el.clientWidth + 1)
@@ -628,7 +644,28 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.match(await page.innerText('.flow-seek'), /105 次调用/)
       assert.equal(await page.locator('.flow-round').count(), 601)
       assert.equal(await page.locator('.flow-call').count(), 105)
-      assert.equal(await page.locator('.flow-answer').count(), 104)
+      assert.equal(await page.locator('.flow-answer, .flow-node .flow-route').count(), 0)
+      assert.equal(await page.locator('.flow-edge.request').count(), 105)
+      assert.equal(await page.locator('.flow-edge.reply').count(), 1)
+      assert.equal(await page.locator('.flow-call .log-prompt').count(), 0)
+      assert.equal(await page.locator('.flow-skills,.flow-writes').count(), 0)
+      assert.equal(await page.locator('[data-key="call:1"] .node-head .avatar[data-emoji="🦉"]').count(), 1)
+      const request = page.locator('.flow-edge.request[data-edge-for="call:1"]')
+      assert.match(await request.innerText(), /#2 提问 · 交付协调 → 代码审查/)
+      assert.match(await request.innerText(), /提示词/)
+      assert.equal(await request.locator('.log-reply').count(), 0)
+      assert.equal(await request.locator('[data-action="compareLog:0:1"]').count(), 1)
+      assert.equal(await page.locator('.flow-edge.reply [data-action="logLetter:1:reply"]').count(), 1)
+      assert.equal(await page.locator('.flow-edge.request [data-action="logLetter:0:reply"]').count(), 1)
+      for (const [i, target] of [
+        [1, '代码审查'],
+        [3, '二次复核'],
+        [4, '同一位复核人'],
+        [104, '最终验收']
+      ])
+        assert.equal(await page.innerText('[data-key="call:' + i + '"] .node-head strong'), target)
+      assert.match(await page.innerText('[data-key="round:0:10"]'), /Ctx 38%/)
+      assert.match(await page.innerText('[data-key="round:0:10"]'), /orca-cli/)
       assert.equal(await page.locator('.flow-chat,.flow-origin').count(), 3)
       assert.match(await page.innerText('[data-key="chat:0"]'), /最初的会话/)
       assert.equal(await page.locator('.flow-node demo').count(), 0)
@@ -638,7 +675,7 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
         Array.from({ length: 105 }, (_, i) => 'call:' + i)
       )
       assert.equal(await page.locator('.flow-wire[data-from="call:1"][data-to="call:3"]').count(), 1)
-      assert.equal(await page.locator('.flow-wire[data-from="call:1"][data-to="answer:1"]').count(), 1)
+      assert.equal(await page.locator('.flow-wire[data-from="call:1"][data-to="round:0:11"]').count(), 1)
       assert.equal(await page.locator('.flow-wire[data-from="round:0:10"][data-to="call:0"]').count(), 1)
       assert.ok(await page.isVisible('#flowMap'))
       const geometry = async () =>
@@ -662,17 +699,48 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
               }
             }
             const paths = [...document.querySelectorAll('.flow-wire')]
-            if (paths.length !== nodes.length - 1) errors.push('edges')
+            const incoming = new Map(
+              paths.filter((p) => p.classList.contains('turn')).map((p) => [p.dataset.to, p.dataset.from])
+            )
+            for (const n of nodes.filter((el) => el.classList.contains('flow-round'))) {
+              const [, session, index] = n.dataset.key.split(':')
+              const prior = Number(index) ? 'round:' + session + ':' + (index - 1) : 'chat:' + session
+              if (incoming.get(n.dataset.key) !== prior) errors.push('orphan ' + n.dataset.key)
+            }
             for (const p of paths) {
               const from = byId.get(p.dataset.from)
               const to = byId.get(p.dataset.to)
-              if (from.offsetLeft >= to.offsetLeft) errors.push('backwards')
-              if (!from.querySelector('.flow-out') || !to.querySelector('.flow-in')) errors.push('port')
-              const end = p.getPointAtLength(p.getTotalLength())
-              const b = to.querySelector('.flow-in').getBoundingClientRect()
-              const point = end.matrixTransform(p.getScreenCTM())
-              if (Math.abs(point.x - b.x - b.width / 2) > 1 || Math.abs(point.y - b.y - b.height / 2) > 1)
-                errors.push('detached socket')
+              const vertical = p.matches('.skill,.write')
+              if (
+                vertical
+                  ? from.offsetLeft !== to.offsetLeft || from.offsetTop >= to.offsetTop
+                  : from.offsetLeft >= to.offsetLeft
+              )
+                errors.push('backwards ' + p.dataset.to)
+              for (const [el, attr, port, len] of [
+                [from, 'out', p.dataset.fromPort, 0],
+                [to, 'in', p.dataset.toPort, p.getTotalLength()]
+              ]) {
+                const socket = el.querySelector('.flow-' + attr + '[data-port-' + attr + '="' + port + '"]')
+                if (!socket) {
+                  errors.push('missing ' + port)
+                  continue
+                }
+                const b = socket.getBoundingClientRect()
+                const point = p.getPointAtLength(len).matrixTransform(p.getScreenCTM())
+                if (Math.hypot(point.x - b.x - b.width / 2, point.y - b.y - b.height / 2) >= 1)
+                  errors.push('detached ' + el.dataset.key + ' ' + port)
+              }
+            }
+            const boxes = nodes.map((n) => n.getBoundingClientRect())
+            for (const el of document.querySelectorAll('.flow-edge')) {
+              const b = el.getBoundingClientRect()
+              if (
+                boxes.some(
+                  (a) => b.left < a.right && b.right > a.left && b.top < a.bottom && b.bottom > a.top
+                )
+              )
+                errors.push('covered badge ' + el.dataset.edgeFor)
             }
             return errors.slice(0, 4)
           }),
@@ -701,6 +769,25 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.equal(await page.inputValue('#callNumber'), '2')
       const second = page.locator('[data-key="call:1"]')
       const wire = page.locator('.flow-wire[data-to="call:1"]')
+      await request.locator('.flow-pill').click()
+      assert.match(await page.innerText('#inspector'), /MEMORY.md/)
+      await click('toggleModules')
+      assert.equal(await page.getAttribute('[data-action=toggleModules]', 'aria-pressed'), 'true')
+      assert.equal(await page.locator('.flow-skills').count(), 2)
+      assert.equal(await page.locator('.flow-writes').count(), 2)
+      assert.equal(await page.getAttribute('.flow-node.selected', 'data-key'), 'call:1')
+      await geometry()
+      await second.locator('[data-action="logSkill:orca-cli"]').click()
+      assert.equal(await page.locator('.flow-node.skill-match').count(), 2)
+      assert.match(await page.innerText('#toast'), /orca-cli.*2/)
+      await checkContrast(
+        page,
+        theme,
+        '.flow-edge, .flow-skills, .flow-writes, .flow-round, .flow-call, #legend'
+      )
+      await click('toggleModules')
+      assert.equal(await page.locator('.flow-skills,.flow-writes').count(), 0)
+      await jumpTo(2)
       const oldD = await wire.getAttribute('d')
       const box = await second.boundingBox()
       await page.mouse.move(box.x + 100, box.y + 12)
@@ -750,15 +837,27 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.match(await page.innerText('#body'), /answer2/)
       await click('close')
       assert.deepEqual(reads.slice(count), ['prompt2', 'prompt1', 'answer2'])
-      await click('logLocate:answer:1', '#inspector')
-      assert.equal(await page.getAttribute('.located', 'data-key'), 'answer:1')
-      await page.locator('.flow-answer[data-key="answer:1"] .node-head').click()
+      await click('compareLog:0:1', '#world')
+      await page.waitForSelector('#diff pre')
+      assert.match(await page.innerText('#diff'), /prompt1/)
+      await click('close')
+      assert.deepEqual(reads.slice(-2), ['prompt2', 'prompt1'])
+      await click('logLetter:1:reply', '#world')
+      await page.waitForSelector('#body')
+      assert.match(await page.innerText('#body'), /answer2/)
+      await click('close')
       await click('logLocate:call:1', '#inspector')
       assert.equal(await page.getAttribute('.located', 'data-key'), 'call:1')
+      await click('logEvent:round:0:11', '#inspector')
+      assert.equal(await page.getAttribute('.located', 'data-key'), 'round:0:11')
+      assert.match(await page.innerText('#inspector'), /85%/)
+      assert.match(await page.innerText('#inspector'), /清除/)
       await jumpTo(1)
       await click('logEvent:round:0:10', '#inspector')
       assert.match(await page.innerText('#inspector'), /#9001 · #9002/)
       assert.match(await page.innerText('#inspector'), /本轮调用/)
+      assert.match(await page.innerText('#inspector'), /orca-cli/)
+      assert.match(await page.innerText('#inspector'), /38%/)
       assert.equal(await page.locator('#inspector .log-link').count(), 1)
       await click('logEvent:call:0', '#inspector')
       assert.equal(await page.getAttribute('.flow-call[aria-current=true]', 'data-key'), 'call:0')
@@ -790,6 +889,8 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       await page.selectOption('#logMode', 'calls')
       assert.equal(await page.locator('.flow-call').count(), 105)
       assert.equal(await page.locator('.flow-round').count(), 0)
+      assert.equal(await page.locator('.flow-edge.request [data-action="logLetter:1:reply"]').count(), 1)
+      await geometry()
       await page.selectOption('#logSession', '1')
       assert.equal(await page.locator('.flow-call').count(), 1)
       await page.keyboard.press('Escape')
@@ -809,6 +910,11 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       for (const locale of ['en', 'zh-Hant', 'zh-Hans']) {
         server.setAppearance(theme, locale)
         await page.waitForFunction((lang) => document.documentElement.lang === lang, locale)
+        await checkContrast(
+          page,
+          theme,
+          '#legend, #inspector, .flow-edge, .flow-call[aria-current=true], [data-key="round:0:10"]'
+        )
         for (const w of [280, 390, 680, 882, 1150, 1920]) {
           await page.setViewportSize({ width: w, height: 820 })
           await layout()
@@ -880,6 +986,35 @@ export async function checkWorkflowGraph(browser, dir, checkContrast) {
       assert.notEqual(await tx(), originalTransform)
       await click('logLocate:made')
       assert.equal(await page.getAttribute('.flow-node.selected', 'data-key'), 'made')
+      // A full chat with a verified wakeup keeps both the context line
+      // and the execution branch in the initial frame.
+      data = {
+        ...chat,
+        log: {
+          sessions: [{ ...creator, creator: false, current: true, rounds: creator.rounds.slice(10, 12) }],
+          calls: [{ ...sessionLog.log.calls[1], sourceTurn: [0, 0], replyTurn: [0, 1] }]
+        }
+      }
+      await click('reload')
+      await page.waitForSelector('.flow-wire.reply[data-to="round:0:1"]', { state: 'attached' })
+      await geometry()
+      await shot('reply-wakeup')
+      await click('toggleModules')
+      await geometry()
+      assert.ok(
+        await page.evaluate(() => {
+          const area = document.querySelector('#viewport').getBoundingClientRect()
+          return [...document.querySelectorAll('.flow-node,.flow-edge')].every((el) => {
+            const b = el.getBoundingClientRect()
+            return (
+              b.top >= area.top && b.bottom <= area.bottom && b.left >= area.left && b.right <= area.right
+            )
+          })
+        }),
+        'short session and modules fit in the viewport'
+      )
+      await shot('reply-modules')
+      await click('toggleModules')
       // Chat collaborations use the same cards. An empty filter must leave a
       // working way back and switching away must remove the old controls.
       data = {

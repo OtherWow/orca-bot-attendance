@@ -1,6 +1,6 @@
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
-import type { Evidence, Letter, Result, TraceStep } from './workflow-model.ts'
+import type { ContextWrite, Evidence, Letter, Result, TraceStep } from './workflow-model.ts'
 
 // Apply before any clipping. Redact multi-line secrets even if the end was lost.
 export function redact(text: string) {
@@ -83,6 +83,71 @@ const label = (s: unknown): s is string =>
   /^[\p{L}\p{N}_. ()/@:-]+$/u.test(s) &&
   !redact(s).redacted &&
   !/[\w-]{40}/.test(s)
+
+function skillLabel(value: string) {
+  return /^[\p{L}\d_.:/-]{1,64}$/u.test(value) &&
+    !/(?:^|\/)\.{1,2}(?:$|\/)/.test(value) &&
+    !redact(value).redacted
+    ? value
+    : undefined
+}
+
+// Accept only a declared invocation, never arbitrary command arguments.
+export function extractSkill(toolName: string, inputJsonOrPath: string, command: string): string | undefined {
+  const tool = toolName.toLowerCase()
+  const mcp = /^([a-zA-Z][\w-]{0,31})\/[\w.-]+$/.exec(toolName)
+  if (mcp && !redact(mcp[1]).redacted) return skillLabel('mcp:' + mcp[1].toLowerCase())
+  if (tool === 'run_workflow') return 'run-workflow'
+  let input = inputJsonOrPath
+  if (input.startsWith('{')) {
+    try {
+      const data = JSON.parse(input)
+      input = tool === 'invoke_subagent' ? data.TypeName : (data.Path ?? data.file_path ?? data.path)
+      if (typeof input !== 'string') input = ''
+    } catch {
+      return
+    }
+  }
+  if (tool === 'invoke_subagent')
+    return /^[a-zA-Z][\w-]{0,31}$/.test(input) ? skillLabel('subagent:' + input) : 'subagent'
+  if (['read_file', 'read', 'view_file'].includes(tool)) {
+    const m =
+      /(?:^|[\\/])skills[\\/]([\p{L}\d_.-]{1,56})[\\/](?:SKILL\.md|references[\\/][\p{L}\d_.-]+\.md)$/iu.exec(
+        input
+      )
+    return m ? skillLabel(m[1]) : undefined
+  }
+  if (tool !== 'shell' && tool !== 'execute') return
+  const get =
+    /(?:^|\s|[/"'])orca(?:\.exe)?["']?\s+skills\s+get\s+['"]?([\p{L}\d_.-]{1,48})['"]?(?:\s+--reference\s+['"]?([\p{L}\d_.-]{1,32})['"]?)?(?=\s|$|[;&|])/u.exec(
+      command
+    )
+  if (get) return skillLabel(get[1] + (get[2] ? '/' + get[2] : ''))
+  if (/^\s*(?:cat|head|sed)\s+[^;&|<>$\n]+$/.test(command)) {
+    const m = /(?:\s|[\\/"'])skills[\\/]([\p{L}\d_.-]{1,56})[\\/]SKILL\.md['"]?\s*$/iu.exec(command)
+    if (m) return skillLabel(m[1])
+  }
+}
+
+export function extractFileWrite(
+  kind: 'diff' | 'tool-call',
+  toolName: string,
+  rawPath: string
+): ContextWrite | undefined {
+  if (kind !== 'diff' && !['write_file', 'edit_file', 'apply_patch', 'write', 'edit'].includes(toolName))
+    return
+  const path = rawPath.replaceAll('\\', '/').split(/[?#]/)[0]
+  const base = path.split('/').at(-1) || ''
+  if (!label(base) || base.startsWith('..')) return
+  if (base === 'MEMORY.md') return { kind: 'memory', target: base }
+  const topic = /(?:^|\/)memory\/([\p{L}\d_.-]{1,48}\.md)$/iu.exec(path)
+  if (topic) return { kind: 'memory', target: 'memory/' + topic[1] }
+  if (base === 'SOUL.md' || base === 'AGENTS.md') return { kind: 'context', target: base }
+  const skill = /(?:^|\/)skills\/([\p{L}\d_.-]{1,48})\/SKILL\.md$/iu.exec(path)
+  if (skill) return skillLabel(skill[1]) ? { kind: 'context', target: 'skills/' + skill[1] } : undefined
+  if (/^[\p{L}\d_.-]{1,64}\.[a-zA-Z0-9]{1,12}$/u.test(base)) return { kind: 'file', target: base }
+}
+
 const safeArgs = (args: string[]) =>
   args
     .map((arg) => (/^--?[a-zA-Z][a-zA-Z-]{0,23}$/.test(arg) && !redact(arg).redacted ? arg : '•••'))

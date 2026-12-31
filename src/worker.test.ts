@@ -11127,9 +11127,51 @@ test('browser RPC shares graph scope, draft versions and the live worktree jump 
   assert.throws(() => server.issueEntryUrl())
 })
 
-import { traceStep, traceReceipt } from './workflow-evidence.ts'
+import { extractFileWrite, extractSkill, traceStep, traceReceipt } from './workflow-evidence.ts'
 import { sessionReaders, traceReaders } from './workflow-trace.ts'
-import { callTiming, sessionDiagram, sessionLayout, type SessionCall, type SessionLog } from './workflow-model.ts'
+import {
+  callTiming,
+  sessionDiagram,
+  sessionLayout,
+  type SessionCall,
+  type SessionLog
+} from './workflow-model.ts'
+
+test('session resources expose safe labels and never hosts, secrets or arbitrary command fragments', () => {
+  assert.equal(extractSkill('read_file', '/Users/private/skills/审查/SKILL.md', ''), '审查')
+  assert.equal(extractSkill('read', 'C:\\private\\skills\\orca\\references\\api.md', ''), 'orca')
+  assert.equal(extractSkill('view_file', '{"Path":"skills/foo/SKILL.md"}', ''), 'foo')
+  assert.equal(extractSkill('shell', '', 'head -20 "/tmp/skills/sample/SKILL.md"'), 'sample')
+  assert.equal(extractSkill('execute', '', '/bin/orca skills get "utils" --reference db'), 'utils/db')
+  assert.equal(extractSkill('execute', '', 'orca.exe skills get orca-cli --json'), 'orca-cli')
+  assert.equal(extractSkill('invoke_subagent', 'Reviewer', ''), 'subagent:Reviewer')
+  assert.equal(extractSkill('invoke_subagent', '/home/name', ''), 'subagent')
+  assert.equal(extractSkill('run_workflow', '', ''), 'run-workflow')
+  assert.equal(extractSkill('Codegraph/search', '', ''), 'mcp:codegraph')
+  assert.equal(extractSkill('codex_apps/git.run', '', ''), 'mcp:codex_apps')
+  for (const name of ['sk-secret-value', 'ghp_secret', '..', 'invalid name', 'x'.repeat(66)]) {
+    assert.equal(extractSkill('read', '/private/skills/' + name + '/SKILL.md', ''), undefined)
+    assert.equal(extractFileWrite('diff', '', '/private/' + name + '.ts'), undefined)
+  }
+  assert.equal(extractSkill('shell', '', 'orca skills get /Users/private'), undefined)
+  assert.equal(extractSkill('execute', '', "sed -n '1,8p' skills/code/SKILL.md"), 'code')
+  assert.equal(extractSkill('execute', '', 'cat /home/private/skills/foo/SKILL.md'), 'foo')
+  assert.equal(extractSkill('execute', '', 'orca skills get foo --reference ghp_private'), undefined)
+  assert.equal(extractSkill('AKIAprivate/search', '', ''), undefined)
+  assert.equal(extractSkill('shell', '', 'echo /private/skills/abc/SKILL.md'), undefined)
+  assert.equal(extractFileWrite('tool-call', 'read_file', 'file.ts'), undefined)
+  for (const [path, kind, target] of [
+    ['/home/user/MEMORY.md', 'memory', 'MEMORY.md'],
+    ['C:\\private\\memory\\topic.md', 'memory', 'memory/topic.md'],
+    ['SOUL.md', 'context', 'SOUL.md'],
+    ['/usr/AGENTS.md', 'context', 'AGENTS.md'],
+    ['/Users/private/skills/qa/SKILL.md', 'context', 'skills/qa'],
+    ['/home/private/workflow.ts?token=secret#x', 'file', 'workflow.ts']
+  ]) {
+    assert.deepEqual(extractFileWrite('tool-call', 'write_file', path), { kind, target })
+    assert.deepEqual(extractFileWrite('diff', '', path), { kind, target })
+  }
+})
 
 function cardSession(): SessionLog {
   const request: SessionCall = {
@@ -11193,14 +11235,30 @@ function cardSession(): SessionLog {
 const cardItem = { uid: 'item', number: 9, start: 1120 }
 test('a session canvas keeps every occurrence and places its verified starting chat in a separate first column', () => {
   const log = cardSession()
+  log.calls[1].replyTurn = [0, 2]
+  log.calls[1].skills = ['review']
+  log.calls[1].writes = [{ kind: 'context', target: 'SOUL.md' }]
   const g = sessionDiagram(log, cardItem, new Set([0, 1, 2]), true)
   assert.equal(g.root, 'origin')
   assert.equal(g.selected, 'made')
-  const path = ['origin', 'call:0', 'chat:0', 'made', 'round:0:1', 'call:1', 'answer:1']
-  assert.equal(g.vertices.size, 11)
+  const path = ['origin', 'call:0', 'chat:0', 'round:0:0', 'round:0:1', 'call:1']
+  assert.equal(g.vertices.size, 9)
+  assert.ok(![...g.vertices.keys()].some((id) => id.startsWith('answer:')))
   for (const [i, id] of path.entries()) assert.equal(g.vertices.get(id)?.parent, path[i - 1], id)
-  assert.equal(g.vertices.get('answer:2')?.parent, 'call:2')
-  assert.equal(g.vertices.get('round:0:0')?.parent, 'chat:0')
+  assert.deepEqual(
+    g.edges.filter((e) => e.relation === 'turn').map((e) => [e.from, e.to]),
+    [
+      ['chat:0', 'round:0:0'],
+      ['round:0:0', 'round:0:1'],
+      ['round:0:1', 'round:0:2']
+    ]
+  )
+  assert.deepEqual(
+    g.edges.filter((e) => e.relation === 'reply').map((e) => [e.from, e.to, e.callIndex]),
+    [['call:1', 'round:0:2', 1]]
+  )
+  assert.equal(g.edges.find((e) => e.to === 'call:2')?.pairedReply, true)
+  assert.equal(g.edges.find((e) => e.to === 'call:1')?.pairedReply, false)
   const boxes = sessionLayout(
     g,
     new Map([
@@ -11213,10 +11271,21 @@ test('a session canvas keeps every occurrence and places its verified starting c
   for (const [i, key] of path.entries()) assert.equal(boxes.get(key)?.column, i)
   assert.ok(boxes.get('call:2')!.y - boxes.get('call:1')!.y > 204)
   assert.equal([...boxes.values()].filter((p) => p.column === 0).length, 1)
+  for (const e of g.edges) assert.ok(boxes.get(e.from)!.column < boxes.get(e.to)!.column)
+  for (const id of ['origin', 'chat:0', 'round:0:0', 'round:0:1', 'round:0:2'])
+    assert.equal(boxes.get(id)?.y, 0)
+  const modules = sessionDiagram(log, cardItem, new Set([0, 1, 2]), true, undefined, true)
+  const positions = sessionLayout(modules, new Map(), modules.selected)
+  const owner = positions.get('call:1')!
+  for (const id of ['skills:call:1', 'writes:call:1']) assert.equal(positions.get(id)?.column, owner.column)
+  assert.equal(positions.get('skills:call:1')!.y, owner.y - 142)
+  assert.equal(positions.get('writes:call:1')!.y, owner.y + 142)
+  assert.ok(positions.get('call:2')!.y > positions.get('writes:call:1')!.y + 120)
   const filtered = sessionDiagram(log, cardItem, new Set([1]), false)
   assert.equal(filtered.root, g.root)
   assert.equal(filtered.vertices.get('chat:0')?.relation, 'context')
-  assert.deepEqual([...filtered.vertices.keys()].sort(), ['answer:1', 'call:1', 'chat:0', 'made', 'origin'])
+  assert.deepEqual([...filtered.vertices.keys()].sort(), ['call:1', 'chat:0', 'made', 'origin'])
+  assert.equal(filtered.edges.find((e) => e.to === 'call:1')?.pairedReply, true)
   delete log.origin
   assert.equal(sessionDiagram(log, cardItem, new Set([0, 1, 2]), true).upstream?.sid, 'first')
 })
@@ -11229,11 +11298,16 @@ test('later or ambiguous handoffs cannot claim creation and missing ancestors ca
   const g = sessionDiagram(log, cardItem, visible, true)
   assert.equal(g.root, 'chat:0')
   assert.equal(g.vertices.get('made')?.parent, 'chat:0')
-  assert.equal(g.vertices.get('round:0:2')?.parent, 'call:0')
+  assert.equal(g.vertices.get('round:0:2')?.parent, 'round:0:1')
+  assert.ok(g.edges.some((e) => e.from === 'call:0' && e.to === 'round:0:2' && e.relation === 'received'))
   assert.equal(g.vertices.get('origin')?.relation, 'context')
   log.calls[0].targetTurn = [0, 1]
   log.sessions[0].rounds[1].received = 2
   assert.equal(sessionDiagram(log, cardItem, visible, true).root, 'chat:0')
+  log.calls[1].replyTurn = [0, 0]
+  assert.ok(!sessionDiagram(log, cardItem, visible, true).edges.some((e) => e.relation === 'reply'))
+  delete log.calls[1].sourceTurn
+  delete log.calls[2].sourceTurn
   log.calls[1].parentCall = 2
   log.calls[2].parentCall = 1
   const cyclic = sessionDiagram(log, cardItem, visible, true)
@@ -11250,6 +11324,20 @@ test('later or ambiguous handoffs cannot claim creation and missing ancestors ca
   assert.equal(single.root, 'chat:0')
   assert.equal(single.selected, 'chat:0')
   assert.equal(single.vertices.size, 4)
+})
+
+test('a tall item anchor reserves space when a delivery pushes the first turn to the next column', () => {
+  const log = cardSession()
+  const c = log.calls[0]
+  delete log.origin
+  c.scope = 'chat'
+  c.sourceSid = ''
+  c.targetTurn = [0, 0]
+  const g = sessionDiagram(log, cardItem, new Set([0]), true)
+  const boxes = sessionLayout(g, new Map([['made', 350]]), g.selected)
+  assert.equal(boxes.get('made')!.column, boxes.get('call:0')!.column)
+  assert.ok(boxes.get('round:0:0')!.column > boxes.get('call:0')!.column)
+  assert.ok(boxes.get('call:0')!.y >= 175 + 36 + 60)
 })
 
 test('call timing uses receiving turns, separates queueing and nesting, and never unions overlap chains', () => {
@@ -11534,9 +11622,10 @@ test('execution follows exact delivery IDs after pruning, isolates shared chats 
         false
       )
       assert.equal(
-        sql.some((s) => s.includes('$.body.output') || s.includes(' content\n')),
+        sql.some((s) => s.includes('$.body.output') || s.includes('$.body.patch') || s.includes(' content\n')),
         false
       )
+      assert.deepEqual(g.log!.calls.find((c) => c.traceIndex === entries.indexOf(calls[0]))?.replyTurn, [0, 0])
       const readers = traceReaders(g)!
       assert.equal(readers.size, 3)
       const prompt = await readers.get(calls[0].prompt!)!()
@@ -11693,16 +11782,53 @@ test('session history follows the original chat, preserves every turn and repeat
       }
       turn('first', 'before', -4, -1)
       turn('first', 'in', 0, 8)
-      turn('first', 'later', 20, 24)
+      const action = (sid: string, kind: string, tid: string | null, body: object) =>
+        item.run(sid, 'action' + ++seq, seq, kind, tid, 0, JSON.stringify({ body }))
+      action('first', 'status', '', {
+        botMemoryUpdated: {
+          added: ['private note', 'private note 2'],
+          removed: ['private note 3'],
+          topics: ['review', '../private']
+        }
+      })
+      action('first', 'status', null, { botContext: { changed: ['SOUL.md', 'private note'] } })
+      action('first', 'automation-saved', '', { change: 'updated' })
+      action('first', 'diff', 'turn_in', { path: '/Users/private/workflow.ts', patch: 'private patch' })
+      action('first', 'tool-call', 'turn_in', {
+        name: 'execute',
+        input: { command: 'orca skills get verify --token private' },
+        output: 'private output'
+      })
+      action('first', 'tool-call', 'turn_in', {
+        name: 'read_file',
+        input: { Path: '/Users/private/skills/verify/SKILL.md' }
+      })
+      action('first', 'bot-item-note', 'turn_in', {
+        entries: [{ uid: 'other', event: 'status', to: 'needs_you', text: 'private note' }]
+      })
+      agent.exec(`UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.contextUsage',
+              json('{"window":{"tokens":100},"used":{"usage":{"inputTokens":20,"cacheReadInputTokens":10,"cacheCreationInputTokens":5,"outputTokens":3}}}'))
+              WHERE item_id='turn_in'`)
+      turn('first', 'later', 20, 24, ['msg_answer', 'msg_done'])
+      orch.exec(`INSERT INTO messages VALUES ('msg_done','worker_done','Done',NULL,'${first}19',
+              'runner','first','run','{"dispatchId":"worker"}',4,'private output','${first}20')`)
       turn('first', 'h', 33, 37, [], 1)
       turn('now', 'last', 23, 29)
       turn('review', 'request1', 2, 17, ['msg_one'])
+      action('review', 'tool-call', '', { name: 'execute', input: { command: 'npm run lint' }, exitCode: 0 })
+      action('review', 'diff', '', { path: '/Users/private/MEMORY.md' })
+      action('review', 'tool-call', '', { name: 'invoke_subagent', input: { TypeName: 'Reviewer' } })
       turn('review', 'request2', 4, 11, ['msg_two'])
       turn('review', 'batch', 23, 26, ['msg_again', 'msg_other'])
+      action('review', 'diff', '', { path: 'private.ts' })
+      action('first', 'diff', 'turn_h', { path: 'private.ts' })
       turn('editor', 'third', 4, 13, ['msg_three'])
       turn('runner', 'run1', 18, 19)
+      action('runner', 'tool-call', '', { name: 'Codegraph/search' })
       turn('runner', 'resume', 22, 27)
+      action('runner', 'tool-call', '', { name: 'edit_file', input: { path: '/Users/private/AGENTS.md' } })
       turn('runner', 'after-dispatch', 40, 41)
+      action('runner', 'diff', '', { path: 'private.ts' })
       const data = workflowData(root)
       const directory = await data.list()
       const studio = directory.bots.find((b) => b.id === 'local/a')!
@@ -11720,6 +11846,33 @@ test('session history follows the original chat, preserves every turn and repeat
       assert.equal(whole.log?.calls[3].kind, 'dispatch')
       assert.ok(!/msg_|first prompt|second prompt|second reply|do not read|Task description|Verified/.test(JSON.stringify(whole)))
       assert.equal((await sessionReaders(whole)!.get(whole.log!.calls[1].reply!)!()).body, 'second reply')
+      const [before, source, woken] = whole.log!.sessions[0].rounds
+      assert.equal(before.wake, 'user')
+      assert.equal(source.contextPct, 38)
+      assert.deepEqual(source.skills, ['verify'])
+      assert.deepEqual(source.writes, [
+        { kind: 'memory', target: 'MEMORY.md', detail: '+2/-1' },
+        { kind: 'memory', target: 'memory/review.md' },
+        { kind: 'context', target: 'SOUL.md' },
+        { kind: 'automation', target: 'automation', detail: 'updated' },
+        { kind: 'file', target: 'workflow.ts' },
+        { kind: 'item', target: '#2', detail: 'status:needs_you' }
+      ])
+      assert.equal(woken.wake, 'bot')
+      const [single, second, , worker, batch] = whole.log!.calls
+      assert.equal(single.replyTurn, undefined)
+      assert.deepEqual(second.replyTurn, [0, 2])
+      assert.deepEqual(worker.replyTurn, [0, 2])
+      assert.deepEqual(single.skills, ['subagent:Reviewer'])
+      assert.equal(single.steps[0].kind, 'lint')
+      assert.deepEqual(single.writes, [{ kind: 'memory', target: 'MEMORY.md' }])
+      assert.equal(batch.writes, undefined)
+      assert.deepEqual(worker.skills, ['mcp:codegraph'])
+      assert.deepEqual(worker.writes, [{ kind: 'context', target: 'AGENTS.md' }])
+      assert.ok(!/private|Users|--token|orca skills/.test(JSON.stringify(whole)))
+      agent.exec(
+        "ALTER TABLE journal_items ADD COLUMN context_clear INTEGER DEFAULT 0; UPDATE journal_items SET context_clear=1 WHERE item_id='turn_in'"
+      )
       const callsOnly = windowWorkflow(studio, { sid: 'separate', homeChat: false })!
       const partial = await data.graph(callsOnly.id, callsOnly)
       assert.deepEqual(partial.log?.calls.map((c) => c.at - t0), [8000])
@@ -11760,6 +11913,7 @@ test('session history follows the original chat, preserves every turn and repeat
       assert.equal(log.calls[5].scope, 'other')
       assert.equal(log.calls[5].item, 2)
       assert.deepEqual(log.calls[0].sourceTurn, [0, 1])
+      assert.equal(log.sessions[0].rounds[1].contextCleared, true)
       const times = callTiming(log.calls)
       assert.deepEqual(times[0].parallel, [])
       assert.deepEqual(times[0].nested, [1, 2])
@@ -11776,6 +11930,34 @@ test('session history follows the original chat, preserves every turn and repeat
       assert.equal((await read(3, 'prompt')).body, 'Task description')
       assert.equal((await read(3, 'reply')).body, 'Verified')
       assert.equal((await read(4, 'prompt')).state, 'unavailable')
+      // A retained message ID in two different rounds is not enough to
+      // identify which turn the answer woke. Epoch transitions also clear context.
+      agent.exec(`UPDATE journal_items SET epoch=2 WHERE item_id IN ('later','turn_later');
+        UPDATE journal_items SET payload_json=json_set(payload_json,
+          '$.body.from.orchestration.messages',json('[{"messageId":"msg_answer"}]')) WHERE item_id='before';
+        UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.contextUsage',
+          json('{"window":{"tokens":1000},"used":{"usage":{"inputTokens":1}}}')) WHERE item_id='turn_before';
+        UPDATE journal_items SET payload_json=json_set(payload_json,'$.body.contextUsage',
+          json('{"window":{"tokens":10},"used":{"usage":{"inputTokens":11}}}')) WHERE item_id='turn_later'`)
+      const more = agent.prepare('INSERT INTO journal_items VALUES (?,?,?,?,?,?,0,?,0)')
+      const appendAction = (kind: string, body: object) =>
+        more.run('first', 'extra' + ++seq, 2, seq, kind, '', JSON.stringify({ body }))
+      appendAction('status', { automationResult: { text: 'private result' } })
+      for (let i = 0; i < 20; i++) {
+        appendAction('tool-call', { name: 'Tool' + i + '/run' })
+        appendAction('diff', { path: '/private/' + i + '.ts' })
+      }
+      const extra = await data.graph(home.id, home)
+      const turns = extra.log!.sessions[0].rounds
+      assert.equal(extra.log!.calls[1].replyTurn, undefined)
+      assert.equal(turns[0].contextPct, 1)
+      assert.equal(turns[2].contextPct, 100)
+      assert.equal(turns[2].contextCleared, true)
+      assert.equal(turns[2].wake, 'automation')
+      assert.equal(turns[2].writes?.length, 12)
+      assert.equal(turns[2].skills?.length, 12)
+      assert.equal(turns[2].steps?.length, 16)
+      assert.ok(!JSON.stringify(extra).includes('private'))
     } finally {
       agent.close()
       orch.close()

@@ -4,7 +4,7 @@ import { stat } from 'node:fs/promises'
 import { profileStateFile, querySqlite as readSqlite } from './source.ts'
 import { orcaDataDir } from './entry.ts'
 import { clean, commandEvidence, letter, receipts, reported } from './workflow-evidence.ts'
-import { attachExecution, attachSessionCalls, type TurnBinding } from './workflow-trace.ts'
+import { attachExecution, attachSessionCalls, effectiveTurn, type TurnBinding } from './workflow-trace.ts'
 import {
   associate,
   buildWorkflowCatalog,
@@ -71,9 +71,12 @@ export async function focusedChat(
 }
 
 type TurnRow = {
+  windowTokens?: number
+  usedTokens?: number
+  cleared?: number
   sid: string
   input?: string
-  epoch?: string
+  epoch?: string | number
   ordinal?: number
   state?: string
   turn: string
@@ -95,6 +98,11 @@ type Journal = {
   commands: Map<string, Evidence[]>
 }
 type TimelineTurn = {
+  epoch: string | number
+  tid: string
+  wake?: SessionRound['wake']
+  contextPct?: number
+  cleared?: boolean
   input: string
   key: string
   received: string[]
@@ -184,7 +192,23 @@ export function indexTurns(
     const inbox = turn ? JSON.parse(turn.value || '[]') : []
     if (selected && (turn || (whole ? ids.length : ids.includes(selected)))) {
       const row = turn || group.find((r) => r.kind === 'bot-item-note')!
+      const window = turn?.windowTokens || 0,
+        used = turn?.usedTokens || 0
       timeline.push({
+        epoch: row.epoch ?? '',
+        tid: turn?.turn || '',
+        wake: !turn
+          ? undefined
+          : inbox.some((m: { ownerSourced?: boolean }) => m?.ownerSourced)
+            ? 'item'
+            : inbox.length
+              ? 'bot'
+              : turn.input
+                ? 'user'
+                : undefined,
+        contextPct:
+          window > 0 && used > 0 ? Math.min(100, Math.max(1, Math.round((100 * used) / window))) : undefined,
+        cleared: !!turn?.cleared,
         input: turn?.input || '',
         key: turn?.id || '',
         received: unique(
@@ -779,6 +803,26 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
   ) {
     if (!sids.length) return indexTurns([], [])
     const list = placeholders(sids)
+    const hasClear =
+      selected &&
+      (
+        await querySqlite(
+          agent,
+          "SELECT 1 FROM pragma_table_info('journal_items') WHERE name='context_clear'"
+        ).catch(() => [])
+      ).length
+    const counts = ['inputTokens', 'cacheReadInputTokens', 'cacheCreationInputTokens', 'outputTokens'].map(
+      (field) => {
+        const value = `j.payload_json->>'$.body.contextUsage.used.usage.${field}'`
+        return `CASE WHEN typeof(${value})='integer' AND (${value})>=0 THEN ${value} WHEN (${value}) IS NULL THEN 0 END`
+      }
+    )
+    const usage = selected
+      ? `CASE WHEN typeof(j.payload_json->>'$.body.contextUsage.window.tokens')='integer'
+            THEN j.payload_json->>'$.body.contextUsage.window.tokens' END windowTokens,
+            ${counts.join(' + ')} usedTokens,
+            (${hasClear ? 'coalesce(j.context_clear,0) OR ' : ''}coalesce(j.payload_json->>'$.body.contextClear',0)) cleared`
+      : 'NULL windowTokens,NULL usedTokens,NULL cleared'
     const rows = await querySqlite<TurnRow>(
       agent,
       `
@@ -788,11 +832,11 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
           'ownerSourced',inbox.value->>'$.ownerSourced'))
           FROM json_each(u.payload_json,'$.body.from.orchestration.messages') inbox) value,
         coalesce(j.payload_json->>'$.body.startedAt',j.payload_json->>'$.observedAt') at,
-        j.payload_json->>'$.body.completedAt' end,null code
+        j.payload_json->>'$.body.completedAt' end,null code, ${usage}
      FROM journal_items j LEFT JOIN journal_items u ON j.session_id=u.session_id AND j.epoch=u.epoch
         AND u.item_id=j.payload_json->>'$.body.userItemId' AND u.hidden=0
      WHERE j.session_id IN (${list}) AND j.kind='turn' AND j.hidden=0
-     UNION ALL SELECT session_id,turn_item_id,kind,item_id,epoch,ordinal,NULL,NULL,
+     UNION ALL SELECT session_id,${selected ? effectiveTurn : 'turn_item_id'},kind,item_id,epoch,ordinal,NULL,NULL,
         CASE WHEN kind='bot-item-note' THEN
           (SELECT json_group_array(json_object('uid',note.value->>'$.uid',
             'event',CASE WHEN note.value->>'$.event'='linked' AND EXISTS(
@@ -800,7 +844,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
             ) THEN 'automation' ELSE note.value->>'$.event' END,
             'to',note.value->>'$.to')) FROM json_each(payload_json,'$.body.entries') note)
           ELSE substr(payload_json->>'$.body.input.command',1,4096) END,
-        payload_json->>'$.observedAt',null,payload_json->>'$.body.exitCode'
+        payload_json->>'$.observedAt',null,payload_json->>'$.body.exitCode',null,null,null
      FROM journal_items n WHERE session_id IN (${list}) AND hidden=0 AND kind IN ('bot-item-note'${tools ? ",'tool-call'" : ''})
        AND NOT EXISTS (SELECT 1 FROM journal_items h WHERE h.session_id=n.session_id AND h.epoch=n.epoch
          AND h.item_id=n.turn_item_id AND h.kind='turn' AND h.hidden<>0)`,
@@ -974,12 +1018,20 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
         (base.sid === sid ? main : earlier?.sid === sid ? earlier.journal : undefined) ||
         (await journal([sid], [{ ...base, sid }], false, g.gaps, base.uid || base.id))
       const timeline = log.timeline.sort((a, b) => (a.round.start || Infinity) - (b.round.start || Infinity))
-      const rounds: SessionRound[] = timeline.map((t) => ({
-        ...t.round,
-        items: t.items.flatMap((i) => numbers.get(i) || []),
-        received: t.received.length,
-        ...(t.missing && { missing: true })
-      }))
+      let previousEpoch: string | number | undefined
+      const rounds: SessionRound[] = timeline.map((t) => {
+        const reset = !t.missing && previousEpoch != null && previousEpoch !== t.epoch
+        if (!t.missing) previousEpoch = t.epoch
+        return {
+          ...t.round,
+          wake: t.wake,
+          contextPct: t.contextPct,
+          contextCleared: t.cleared || reset || undefined,
+          items: t.items.flatMap((i) => numbers.get(i) || []),
+          received: t.received.length,
+          ...(t.missing && { missing: true })
+        }
+      })
       sessions.push({
         sid,
         bot: 'local/' + id,
@@ -1011,6 +1063,7 @@ export function workflowData(root = orcaDataDir(), querySqlite = readSqlite, clo
       base,
       message,
       hasMail: data.history.tables.has('messages'),
+      provenance: data.history.tables.has('message_dispatch_provenance'),
       localMail: data.history.localMail
     })
   }

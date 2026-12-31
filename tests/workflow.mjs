@@ -1426,6 +1426,7 @@ try {
             const rounds = Array.from({ length: session.sid === 'new' ? 0 : session.sid === 'studio' ? 3 : 1 },
               (_, i) => ({
                 start: start + i * 120000, end: start + i * 120000 + 45000, state: 'completed',
+                ...(i === 0 && { contextPct: 42, skills: ['studio'], writes: [{ kind: 'context', target: 'SOUL.md' }] }),
                 shared: false, events: [], items: i === 0 ? [9003] : [], received: 0
               }))
             return {
@@ -1604,6 +1605,10 @@ try {
       assert.ok((await text('#subject')).includes(title))
       assert.ok((await text('.flow-chat')).includes(title))
       assert.equal(await canvas.locator('.flow-round').count(), 3)
+      assert.equal(await canvas.locator('.flow-round .node-head .avatar').count(), 3)
+      assert.equal(await canvas.locator('.flow-wire.turn').count(), 3)
+      assert.match(await canvas.innerText('[data-key="round:0:0"]'), /42%/)
+      assert.match(await canvas.innerText('[data-key="round:0:0"]'), /SOUL.md/)
     }
     if (await canvas.isVisible('#catalog')) await canvas.click('#catalogToggle')
     assert.ok(await canvas.isHidden('#catalog'))

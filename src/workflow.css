@@ -371,7 +371,8 @@ main {
 .cat-fold[aria-expanded='true']::before {
   transform: translateY(-2px) rotate(45deg);
 }
-.cat-list .avatar {
+.cat-list .avatar,
+.flow-node .avatar {
   position: relative;
   display: grid;
   place-items: center;
@@ -384,7 +385,8 @@ main {
   background: var(--field);
   font: normal 20px/1 'Apple Color Emoji', 'Segoe UI Emoji', sans-serif;
 }
-.cat-list .avatar::after {
+.cat-list .avatar::after,
+.flow-node .avatar::after {
   content: attr(data-emoji);
   position: absolute;
   inset: 0;
@@ -392,7 +394,8 @@ main {
   place-items: center;
   background: var(--photo);
 }
-.cat-list svg {
+.cat-list svg,
+#world .flow-node .avatar svg {
   flex: none;
   width: 15px;
   height: 15px;
@@ -1619,7 +1622,7 @@ mark.current {
   padding: 0;
 }
 .flow-seek button:disabled {
-  color: color-mix(in srgb, var(--muted) 52%, var(--sheet));
+  color: var(--muted);
 }
 .flow-home button:hover:enabled,
 .flow-seek button:hover:enabled {
@@ -1710,11 +1713,34 @@ mark.current {
   z-index: 2;
   border-color: var(--role);
 }
+.flow-node .avatar {
+  width: 24px;
+  height: 24px;
+  font-size: 16px;
+  border-radius: 7px;
+}
+.flow-node.skill-match {
+  outline: 3px solid var(--green);
+  outline-offset: 3px;
+}
+.flow-ports {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 6px 13px 0;
+  font-size: 11px;
+}
+.flow-ports > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+}
+.flow-ports > :last-child {
+  text-align: right;
+}
 .flow-node .socket {
   position: absolute;
-  top: 50%;
+  top: calc(50% + var(--pin));
   transform: translateY(-50%);
-  color: var(--role);
   pointer-events: none;
 }
 .flow-in {
@@ -1722,6 +1748,45 @@ mark.current {
 }
 .flow-out {
   right: -6px;
+}
+.flow-node :is([data-port-in='skill-in'], [data-port-in='write-in']) {
+  top: -1px;
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+.flow-node :is([data-port-out='skill-out'], [data-port-out='write-out']) {
+  top: calc(100% + 1px);
+  left: 50%;
+  transform: translate(-50%, -50%);
+}
+.flow-skills .flow-ports,
+.flow-writes .flow-ports {
+  padding: 0;
+}
+.flow-slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.flow-slots .pill {
+  font-size: 11px;
+  border: 1px solid color-mix(in srgb, currentColor 24%, var(--line));
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.flow-slots button:hover {
+  border-color: currentColor;
+}
+#legend [data-action='toggleModules'] {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#legend [data-action='toggleModules'][aria-pressed='true'] {
+  border-color: var(--green);
+  color: var(--green);
 }
 .flow-body {
   display: grid;
@@ -1737,19 +1802,6 @@ mark.current {
   -webkit-line-clamp: 2;
   overflow: hidden;
   overflow-wrap: anywhere;
-}
-.flow-route {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-}
-.flow-route > span:nth-child(2) {
-  color: var(--role);
-}
-.flow-route > span:last-child {
-  text-align: right;
 }
 .flow-tags,
 .flow-foot,
@@ -1807,14 +1859,66 @@ mark.current {
 .flow-stats {
   margin-top: 14px;
 }
-.flow-wire,
-.flow-bus {
-  fill: none;
-  stroke-linecap: round;
-  stroke-width: 2.25;
+.flow-wire {
+  stroke-width: 2.5;
 }
-.flow-bus {
-  stroke: color-mix(in srgb, var(--muted) 62%, var(--line));
+.flow-wire.reply {
+  stroke-dasharray: 7 5;
+}
+.flow-wire.cleared {
+  stroke-dasharray: 2 5;
+}
+.flow-edge {
+  --wire: var(--violet);
+  width: max-content;
+  max-width: 240px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border: 1px solid color-mix(in srgb, var(--wire) 56%, var(--line));
+  border-radius: 10px;
+  box-shadow: 0 3px 9px var(--shadow);
+  background: var(--sheet);
+  color: var(--fg);
+  font-size: 11px;
+  padding: 4px;
+  gap: 3px;
+}
+.flow-edge.reply {
+  --wire: var(--amber);
+}
+.flow-edge > div {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.flow-edge time {
+  padding: 0 3px;
+  color: var(--muted);
+}
+.flow-edge button {
+  font-size: 11px;
+  padding: 2px 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: 5px;
+}
+.flow-edge .flow-pill {
+  text-align: left;
+  background: var(--widget);
+  border-color: transparent;
+  color: var(--wire);
+  font-weight: 500;
+}
+.flow-edge .log-prompt {
+  color: var(--blue);
+}
+.flow-edge .log-reply {
+  color: var(--amber);
+}
+.flow-edge.is-selected,
+.flow-edge:hover,
+.flow-edge button:hover {
+  border-color: var(--wire);
 }
 .flow-wire.turn {
   opacity: 0.78;

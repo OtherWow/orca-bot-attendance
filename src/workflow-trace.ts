@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { querySqlite } from './source.ts'
-import { clean, letter, traceReceipt, traceStep } from './workflow-evidence.ts'
+import { clean, extractFileWrite, extractSkill, letter, traceReceipt, traceStep } from './workflow-evidence.ts'
 import {
   sessionId,
   workflowOrigin,
@@ -8,11 +8,13 @@ import {
   type Graph,
   type Letter,
   type SessionCall,
+  type ContextWrite,
+  type SessionResources,
   type TraceEntry,
   type TraceStep
 } from './workflow-model.ts'
 
-type SessionTurn = { sid: string; epoch: string; tid: string }
+type SessionTurn = { sid: string; epoch: string | number; tid: string }
 export type TurnBinding = SessionTurn & {
   input: string
   received?: string
@@ -117,7 +119,8 @@ function deliverySql(read: boolean, withSubjects = false) {
       ))
     ), valid AS (SELECT *,CASE WHEN json_valid(meta) THEN meta END AS payload FROM envelope)
     SELECT sid,epoch,tid,at,finished as end,mid,sender,size,
-      CASE WHEN own=0 AND json_type(payload,'$.botAnswer')='object' THEN payload->>'$.requestId' END req,
+      CASE WHEN own=0 AND json_type(payload,'$.botAnswer')='object' THEN
+        coalesce(payload->>'$.requestId',payload->>'$.botAnswer.requestId') END req,
       CASE WHEN own=1 AND json_array_length(payload,'$.botItems')=1 THEN payload->>'$.botItems[0].uid' END item,
       CASE WHEN own=0 AND json_type(payload,'$.botRequest')='object' THEN 1 ELSE 0 END isRequest
       ${withSubjects ? ",CASE WHEN json_type(payload,'$.botRequest')='object' THEN subject END subject" : ''}
@@ -701,7 +704,7 @@ const sessionSources = new WeakMap<Graph, Map<string, Reader>>()
 export const sessionReaders = (g: Graph) => sessionSources.get(g)
 type SessionEnv = Pick<Env, 'query' | 'agent' | 'orch' | 'message' | 'requests'> & {
   local: Map<string, Bot>
-  timelines: { input: string; key: string; received: string[]; items: string[] }[][]
+  timelines: { epoch: string | number; tid: string; input: string; key: string; received: string[]; items: string[] }[][]
   items: Candidate[]
   base: Candidate
   dispatches: {
@@ -718,6 +721,7 @@ type SessionEnv = Pick<Env, 'query' | 'agent' | 'orch' | 'message' | 'requests'>
     follow_up_of_dispatch_id: string
     origin_ref: string
   }[]
+  provenance: boolean
   hasMail: boolean
   localMail: (id: string) => string
 }
@@ -795,6 +799,139 @@ async function sessionLetter(
   return letter()
 }
 
+// Status records commonly omit the foreign key. Resolve only inside the
+// same epoch. Explicit references to hidden turns are never reassigned.
+export const effectiveTurn = `coalesce(nullif(n.turn_item_id,''), (
+  SELECT t.item_id FROM journal_items t WHERE t.session_id=n.session_id AND t.epoch=n.epoch
+    AND t.kind='turn' AND t.hidden=0 AND t.ordinal<=n.ordinal ORDER BY t.ordinal DESC LIMIT 1))`
+
+type ActionRow = ToolRow & {
+  kind: 'status' | 'automation-saved' | 'bot-item-note' | 'diff' | 'tool-call'
+  path: string
+  memAdded: number
+  memRemoved: number
+  memTopics: string
+  ctxChanged: string
+  hasAutoResult: number
+  change: string
+  notes: string
+}
+
+function addWrite(owner: SessionResources, write?: ContextWrite) {
+  if (!write) return
+  const writes = (owner.writes ??= [])
+  const prior = writes.find(
+    (w) =>
+      w.kind === write.kind &&
+      w.target === write.target &&
+      (!w.detail || !write.detail || w.detail === write.detail)
+  )
+  if (prior) {
+    if (write.detail) prior.detail = write.detail
+  } else if (writes.length < 12) writes.push(write)
+}
+
+function classifyAction(owner: SessionResources, row: ActionRow, items: Map<string, number>) {
+  const { kind } = row
+  if (kind === 'status') {
+    const { memAdded: added, memRemoved: removed } = row
+    if (added || removed)
+      addWrite(owner, {
+        kind: 'memory',
+        target: 'MEMORY.md',
+        detail: [added ? '+' + added : '', removed ? '-' + removed : ''].filter(Boolean).join('/')
+      })
+    for (const topic of JSON.parse(row.memTopics || '[]')) {
+      if (typeof topic !== 'string' || !/^[\p{L}\d_.-]{1,48}$/u.test(topic)) continue
+      const file = extractFileWrite('diff', '', 'memory/' + topic.replace(/\.md$/i, '') + '.md')
+      if (file?.kind === 'memory') addWrite(owner, file)
+    }
+    for (const file of JSON.parse(row.ctxChanged || '[]'))
+      if (['SOUL.md', 'AGENTS.md', 'MEMORY.md'].includes(file))
+        addWrite(owner, extractFileWrite('diff', '', file))
+    if (row.hasAutoResult) addWrite(owner, { kind: 'automation', target: 'automation', detail: 'result' })
+  } else if (kind === 'automation-saved') {
+    if (['created', 'updated', 'deleted'].includes(row.change))
+      addWrite(owner, { kind: 'automation', target: 'automation', detail: row.change })
+  } else if (kind === 'bot-item-note') {
+    for (const { uid, event, to } of JSON.parse(row.notes || '[]')) {
+      const number = items.get(uid)
+      if (!number || !['made', 'commented', 'edited', 'linked', 'status', 'automation'].includes(event))
+        continue
+      const status =
+        event === 'status' &&
+        ['working', 'needs_you', 'waiting', 'done', 'cancelled', 'canceled'].includes(to)
+      addWrite(owner, { kind: 'item', target: '#' + number, detail: status ? 'status:' + to : event })
+    }
+  } else {
+    const tool = typeof row.tool === 'string' ? row.tool : ''
+    const command = typeof row.command === 'string' ? row.command : ''
+    const path = typeof row.path === 'string' ? row.path : ''
+    addWrite(owner, extractFileWrite(kind, tool, path))
+    if (kind !== 'tool-call') return
+    const skill = extractSkill(tool, path, command)
+    if (skill && !owner.skills?.includes(skill) && (owner.skills?.length || 0) < 12)
+      (owner.skills ??= []).push(skill)
+    if ((owner.steps?.length || 0) >= 16) return
+    const step = traceStep(command, tool, row.code, Number(row.at))
+    if (step) (owner.steps ??= []).push(step)
+  }
+}
+
+// Preserve SQLite's epoch type through json_each. Numeric epochs compare
+// equal even when the database stores one as an integer and one as a real.
+const actionKey = (r: SessionTurn) => JSON.stringify([r.sid, r.epoch, r.tid])
+
+// Only visible timeline turns, unique arrivals and verified worker turns
+// are registered. Project metadata for all of them in a single batch.
+async function sessionActions(
+  env: SessionEnv,
+  owners: Map<string, SessionResources[]>,
+  items: Map<string, number>
+) {
+  if (!owners.size) return
+  const rows = await env.query<ActionRow>(
+    env.agent,
+    `
+    WITH wanted AS MATERIALIZED (
+      SELECT value->>0 sid, value->>1 epoch, value->>2 tid FROM json_each(?)
+    )
+    SELECT n.session_id sid,n.epoch,w.tid,n.kind,
+      CASE WHEN n.kind='status' THEN json_array_length(n.payload_json,'$.body.botMemoryUpdated.added') END memAdded,
+      CASE WHEN n.kind='status' THEN json_array_length(n.payload_json,'$.body.botMemoryUpdated.removed') END memRemoved,
+      CASE WHEN n.kind='status' AND json_type(n.payload_json,'$.body.botMemoryUpdated.topics')='array'
+        THEN n.payload_json->'$.body.botMemoryUpdated.topics' END memTopics,
+      CASE WHEN n.kind='status' AND json_type(n.payload_json,'$.body.botContext.changed')='array'
+        THEN n.payload_json->'$.body.botContext.changed' END ctxChanged,
+      CASE WHEN n.kind='status' AND json_type(n.payload_json,'$.body.automationResult')='object' THEN 1 ELSE 0 END hasAutoResult,
+      CASE WHEN n.kind='automation-saved' THEN n.payload_json->>'$.body.change' END change,
+      CASE WHEN n.kind='bot-item-note' THEN (SELECT json_group_array(json_object('uid',e.value->>'$.uid',
+        'event',e.value->>'$.event','to',e.value->>'$.to')) FROM json_each(n.payload_json,'$.body.entries') e) END notes,
+      CASE WHEN n.kind='diff' THEN substr(n.payload_json->>'$.body.path',-160)
+        WHEN n.kind='tool-call' THEN substr(coalesce(n.payload_json->>'$.body.input.Path',
+          n.payload_json->>'$.body.input.file_path',n.payload_json->>'$.body.input.path',
+          n.payload_json->>'$.body.input.TypeName',''),1,260) END path,
+      CASE WHEN n.kind='tool-call' THEN n.payload_json->>'$.body.name' END tool,
+      CASE WHEN n.kind='tool-call' THEN substr(n.payload_json->>'$.body.input.command',1,4096) END command,
+      CASE WHEN n.kind='tool-call' THEN n.payload_json->>'$.body.exitCode' END code,
+      CASE WHEN n.kind='tool-call' THEN n.payload_json->>'$.observedAt' END at
+    FROM journal_items n JOIN wanted w ON w.sid=n.session_id AND w.epoch=n.epoch
+      AND w.tid=${effectiveTurn}
+    WHERE n.session_id IN (SELECT sid FROM wanted) AND n.hidden=0
+      AND n.kind IN ('bot-item-note','status','automation-saved','diff','tool-call')
+      AND NOT EXISTS (SELECT 1 FROM journal_items h WHERE h.session_id=w.sid AND h.epoch=n.epoch
+        AND h.item_id=w.tid AND h.kind='turn' AND h.hidden<>0)
+    ORDER BY n.session_id,n.epoch,n.ordinal`,
+    [JSON.stringify([...owners.keys()])]
+  )
+  for (const row of rows) {
+    for (const owner of owners.get(actionKey(row)) || []) {
+      classifyAction(owner, row, items)
+      if (row.hasAutoResult && 'wake' in owner) owner.wake = 'automation'
+    }
+  }
+}
+
 export async function attachSessionCalls(g: Graph, env: SessionEnv) {
   const { sessions } = g.log!
   const { query, local, base } = env
@@ -823,7 +960,7 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
   )
   const owns = (bot: string, sid: string) =>
     !!sid && spaces.get(sid) === local.get(bot)?.workspace && spaces.has(sid)
-  const [deliveredTo, replies] = await Promise.all([
+  const [deliveredTo, replies, envelopes, completions] = await Promise.all([
     arrivals(env, requests, spaces).catch(incomplete),
     env.hasMail && requests.length
       ? query<SessionReply>(
@@ -833,6 +970,13 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
        WHERE m.type='status' AND ${env.localMail('m.id')} AND ${env.localMail('b.message_id')}
        ORDER BY m.created_at,m.sequence`
         ).catch(incomplete)
+      : [],
+    requests.length ? readDeliveries(query, env.agent, sessions.map((s) => s.sid)).catch(incomplete) : [],
+    env.hasMail && env.dispatches.length
+      ? query<{id: string; dispatch: string}>(env.orch, `SELECT m.id,
+          ${env.provenance ? "coalesce(p.dispatch_id,m.payload->>'$.dispatchId')" : "m.payload->>'$.dispatchId'"} dispatch
+          FROM messages m ${env.provenance ? 'LEFT JOIN message_dispatch_provenance p ON p.message_id=m.id' : ''}
+          WHERE m.type='worker_done' AND ${env.localMail('m.id')}`).catch(incomplete)
       : []
   ])
   const received = new Map<string, Arrival[]>()
@@ -851,15 +995,41 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
   const items = new Map(env.items.filter((n) => n.role === 'item').map((n) => [n.id, n.number]))
   const sessionIndex = new Map(sessions.map((s, i) => [s.sid, i]))
   type Location = [number, number]
+  const owners = new Map<string, SessionResources[]>()
+  const register = (turn: SessionTurn, owner: SessionResources) => {
+    const k = actionKey(turn)
+    if (!owners.has(k)) owners.set(k, [])
+    owners.get(k)!.push(owner)
+  }
+  const locations = new Map<string, Location>()
   const incoming = new Map<string, Location | undefined>()
   const outgoing = new Map<string, Location | undefined>()
   const bind = (map: Map<string, Location | undefined>, key: string, location: Location) =>
     map.set(key, map.has(key) ? undefined : location)
   for (const [i, turns] of env.timelines.entries()) {
     for (const [j, t] of turns.entries()) {
+      if (t.tid) {
+        const turn = { sid: sessions[i].sid, epoch: t.epoch, tid: t.tid }
+        locations.set(key(turn), [i, j])
+        register(turn, sessions[i].rounds[j])
+      }
       for (const input of distinct([t.input, t.key])) bind(outgoing, sessions[i].sid + ':' + input, [i, j])
       for (const mail of t.received) bind(incoming, mail, [i, j])
     }
+  }
+  // One envelope may be retained in both stores. Conflicting destinations
+  // or a repeated inbox ID cannot identify a single wakeup.
+  const wakeups = new Map<string, Location | undefined>()
+  function wake(id: string, loc: Location | undefined) {
+    if (!wakeups.has(id)) wakeups.set(id, loc)
+    else if (wakeups.get(id)?.join() !== loc?.join()) wakeups.set(id, undefined)
+  }
+  for (const m of [...replies, ...completions]) {
+    if (incoming.has(m.id)) wake('dispatch' in m ? m.dispatch : m.request, incoming.get(m.id))
+  }
+  for (const d of envelopes) {
+    const loc = locations.get(key(d))
+    if (d.req && loc) wake(d.req, loc)
   }
   const scope = (uid?: string, ids?: string[]): Pick<SessionCall, 'scope' | 'item'> => {
     if (uid) return { scope: uid === base.uid ? 'item' : 'other', item: items.get(uid) }
@@ -932,7 +1102,10 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
     const end = reply?.at || r.recordedAt || entry?.end || r.endedAt || 0
     const association = scope(r.item, related)
     if (association.scope === 'chat' && !ids.length) association.scope = 'chain'
-    const saved = r.outcome === 'answered' || !!reply || !!entry?.reply
+    const location = wakeups.get(r.id)
+    const replyTurn = location && (!sourceTurn || location[0] !== sourceTurn[0] || location[1] > sourceTurn[1])
+      ? location : undefined
+    const saved = r.outcome === 'answered' || !!reply || !!entry?.reply || !!replyTurn
     records.set(r.id, {
       parent: parentId,
       call: {
@@ -945,6 +1118,7 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
         targetBot: 'local/' + r.receiver,
         sourceTurn,
         targetTurn,
+        replyTurn,
         at: r.at || arrival?.at || 0,
         end: end && end >= r.at ? end : undefined,
         endSource: reply?.at
@@ -969,6 +1143,7 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
         reply: saved ? read(() => sessionLetter(env, r, source, destination, true, reply?.id)) : undefined
       }
     })
+    if (arrival?.count === 1) register(arrival, records.get(r.id)!.call)
   }
   const workers = env.dispatches.filter(
     (w) => sessionIndex.has(w.creator_orca_session_id) || records.has(w.for_message_id) || trace?.has(w.id)
@@ -985,9 +1160,9 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
   // attribute turns that start inside one unambiguous local dispatch.
   const workerSessions = distinct(workers.map((w) => w.assignee_orca_session_id))
   const turns = workerSessions.length
-    ? await query<{ sid: string; start: number; end: number }>(
+    ? await query<SessionTurn & { start: number; end: number }>(
         env.agent,
-        `SELECT t.session_id sid,t.payload_json->>'$.body.startedAt' start,
+        `SELECT t.session_id sid,t.epoch,t.item_id tid,t.payload_json->>'$.body.startedAt' start,
     t.payload_json->>'$.body.completedAt' end FROM journal_items t
     JOIN agent_session_records a ON t.session_id=a.session_id
     WHERE t.session_id IN (SELECT value FROM json_each(?)) AND t.kind='turn' AND t.hidden=0
@@ -997,8 +1172,10 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
       ).catch(incomplete)
     : []
   const work = new Map<string, { start: number; end: number }[]>()
-  for (const { sid, start, end } of turns) {
-    if (!(start > 0 && end > start)) continue
+  const workerTurns = new Map<string, SessionTurn[]>()
+  for (const turn of turns) {
+    const { sid, start, end } = turn
+    if (!(start > 0)) continue
     const assignment = only(
       env.dispatches.filter(
         (d) =>
@@ -1008,7 +1185,10 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
           (!d.end || start < d.end + 1000)
       )
     )
-    if (!assignment) continue
+    if (!assignment || !workerIds.has(assignment.id)) continue
+    if (!workerTurns.has(assignment.id)) workerTurns.set(assignment.id, [])
+    workerTurns.get(assignment.id)!.push(turn)
+    if (!(end > start)) continue
     const spans = work.get(assignment.id) || []
     if (!spans.some((s) => s.start === start && s.end === end)) spans.push({ start, end })
     work.set(assignment.id, spans)
@@ -1047,14 +1227,17 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
         targetSid: w.assignee_orca_session_id,
         sessions: session == null ? [] : [session],
         traceIndex: index,
-        outcome: w.status,
+        outcome: wakeups.get(w.id) && !w.task_id ? 'answered' : w.status,
         steps: [],
         processing: work.get(w.id),
+        replyTurn: wakeups.get(w.id),
         prompt: w.task_id ? task('spec', w.task_id) : undefined,
-        reply: w.task_id && w.end ? task('result', w.task_id) : undefined
+        reply: w.task_id && (w.end || wakeups.get(w.id)) ? task('result', w.task_id) : undefined
       }
     })
+    for (const t of workerTurns.get(w.id) || []) register(t, records.get(w.id)!.call)
   }
+  await sessionActions(env, owners, items).catch(incomplete)
   // Preserve standalone mail that has no bot_requests or dispatch row.
   for (const [id, e] of trace || []) {
     if (records.has(id) || e.kind === 'reply') continue
@@ -1083,6 +1266,7 @@ export async function attachSessionCalls(g: Graph, env: SessionEnv) {
     if (parent && parent !== row) row.call.parentCall = numbering.get(parent)
     const c = row.call
     const entry = c.traceIndex != null ? g.trace!.entries[c.traceIndex] : undefined
+    if (entry?.steps.length) c.steps = entry.steps.slice(0, 16)
     for (const field of ['prompt', 'reply'] as const) {
       const id = entry?.[field]
       const primary = id && traceReaders(g)?.get(id)

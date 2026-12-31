@@ -10,7 +10,7 @@ See when bots worked, what they are doing and how much time they have logged tod
 
 ## What’s new in v1.7.1
 
-**Workflow** shows each call, handoff and reply in a local chat as connected cards. Drag the canvas or jump to a call by number to inspect prompts, replies and overlapping work.
+**Workflow** connects every retained turn in a local chat from left to right. Cards show what each Bot did. The wires let you inspect calls, prompts and replies.
 
 **Topology** lets you switch to open chats, workers and terminal panes on your local host. Select an item to open its linked chat. Select **×** on an eligible idle local chat and confirm to close it while keeping its history.
 
@@ -143,9 +143,9 @@ Open a workflow from a local segment card (Alt+↓) or **Workflow** next to **To
 
 Each chat groups its **Items** and **Collab** entries by session ID, so chats with the same title stay separate. Records without a matching open tab appear under **Outside open tabs**. **History** starts collapsed. Search by title or number to find older records. Unanswered requests without an explicit waiting flag move from **Open** to **History** after 24 hours.
 
-Follow the connected cards from left to right, starting with the earliest verified chat. The canvas shows handoffs, the chat that created the item, the item itself and its processing turns. Dashed lines indicate context where a direct call cannot be confirmed. Drag a card to move it, drag the background to pan and use the wheel to zoom. Large graphs include a minimap in the bottom left. Use **Auto-layout** to restore the original arrangement.
+The ComfyUI-style canvas expands all retained turns by default. A blue context line connects successive turns in each chat from left to right. Execution cards show the Bot or worker, context usage when available, scripts and check results. Summaries use only structured actions. Colored slots list Skills and writes to memory, items and files. Select a Skill to highlight every execution that used it. Turn on **Module cards** to see Skills above each card and writes below it.
 
-Each question, handoff, worker assignment and recorded reply gets a separate card. Calls are numbered in send order, including repeated requests to the same Bot. Use the arrows to step through calls or enter a number and press Enter. Select a call for its sender, recipient, parent and follow-up calls. **Prompt** and **Reply** load the corresponding text on demand. You can compare prompts across repeated calls and inspect recorded scripts, Lint checks and test results.
+Each call wire shows the number, type, time, sender and recipient. Select **Prompt** or **Reply** to load the text on demand. You can compare prompts across repeated calls. A dashed amber wire points to the turn a reply woke only when the delivery record identifies it. Otherwise, the saved reply stays on the call wire. Use the arrows to step through calls or enter a number and press Enter. Drag cards to move them, drag the background to pan and use the wheel to zoom. Large graphs include a minimap at the bottom left. Use **Auto-layout** to restore the layout.
 
 **All nodes** is the default. It includes activity before item creation and other work in the same chat. The totals in the upper left count retained turns and calls. Older updates without a turn record appear separately. **Item and shared turns** shows explicitly linked calls and calls from turns that updated the item. A shared turn covers several items, so a call in that turn may belong to another item. Filter further by chat, caller or recipient.
 

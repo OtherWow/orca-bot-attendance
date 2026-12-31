@@ -281,7 +281,20 @@ export type ExecutionTrace = {
 }
 // Session history is independent of item membership. Keep each request and
 // its receiving turn intact, including repeated calls to the same Bot.
-export type SessionRound = ItemTurn & {
+export type ContextWrite = {
+  kind: 'memory' | 'context' | 'item' | 'file' | 'automation'
+  target: string
+  detail?: string
+}
+export type SessionResources = {
+  skills?: string[]
+  writes?: ContextWrite[]
+  steps?: TraceStep[]
+}
+export type SessionRound = ItemTurn & SessionResources & {
+  wake?: 'user' | 'bot' | 'item' | 'automation'
+  contextPct?: number
+  contextCleared?: boolean
   items: number[]
   received: number
   missing?: boolean
@@ -296,7 +309,8 @@ export type SessionHistory = {
   current: boolean
   rounds: SessionRound[]
 }
-export type SessionCall = TraceEntry & {
+export type SessionCall = TraceEntry & SessionResources & {
+  replyTurn?: [number, number]
   scope: 'item' | 'turn' | 'shared' | 'chat' | 'other' | 'chain'
   item?: number
   sessions: number[]
@@ -379,15 +393,28 @@ export function callTiming(calls: SessionCall[]) {
 
 // A session is a graph of individual occurrences. Never turn a shared Bot
 // name, a neighbouring timestamp or two simultaneous requests into an edge.
+export type SessionEdge = {
+  id: string
+  from: string
+  to: string
+  fromPort: 'ctx-out' | 'call-out' | 'reply-out' | 'skill-out' | 'write-out'
+  toPort: 'ctx-in' | 'wake-in' | 'call-in' | 'skill-in' | 'write-in'
+  relation: 'context' | 'created' | 'request' | 'reply' | 'received' | 'turn' | 'skill' | 'write'
+  callIndex?: number
+  pairedReply?: boolean
+  wake?: SessionRound['wake']
+  contextCleared?: boolean
+}
 export type SessionVertex = {
   id: string
-  kind: 'origin' | 'chat' | 'item' | 'round' | 'call' | 'answer'
+  kind: 'origin' | 'chat' | 'item' | 'round' | 'call' | 'skills' | 'writes'
+  side?: 'above' | 'below'
   index: number
   session?: number
   sequence?: number
   at: number
   parent?: string
-  relation: 'context' | 'created' | 'request' | 'reply' | 'received' | 'turn'
+  relation: SessionEdge['relation']
   relevant: boolean
 }
 export function sessionDiagram(
@@ -395,7 +422,8 @@ export function sessionDiagram(
   item: Pick<Candidate, 'uid' | 'number' | 'start'>,
   visible: Set<number>,
   showTurns: boolean,
-  onlyChat?: number
+  onlyChat?: number,
+  showModules = false
 ) {
   const { sessions, calls } = log
   const vertices = new Map<string, SessionVertex>()
@@ -490,8 +518,8 @@ export function sessionDiagram(
         index: j,
         sequence: r.missing ? undefined : ++sequence,
         at: r.start,
-        parent: relevant && i === first ? 'made' : id,
-        relation: r.shared || r.missing ? 'context' : 'turn',
+        parent: j ? roundId([i, j - 1]) : id,
+        relation: 'turn',
         relevant
       })
     }
@@ -512,43 +540,19 @@ export function sessionDiagram(
       entry = entryPath.indexOf(i)
     const parentIndex = c.parentCall
     const source = c.sourceTurn && roundId(c.sourceTurn)
-    const target = c.targetTurn && roundId(c.targetTurn)
     const session = c.sessions.find((n) => sessions[n]?.sid === c.sourceSid) ?? c.sessions[0]
     const relevant = related(c)
-    let parent: string,
-      relation: SessionVertex['relation'] = 'request'
+    let parent: string
     if (entry >= 0) parent = entry === 0 ? root : 'call:' + entryPath[entry - 1]
+    else if (source && vertices.has(source)) parent = source
     else if (parentIndex != null && visible.has(parentIndex) && parentIndex !== i)
       parent = 'call:' + parentIndex
     else if (upstream && c.sourceSid === upstream.sid) parent = 'origin'
-    else if (source && vertices.has(source)) parent = source
-    else {
-      parent = relevant && item.uid ? 'made' : session != null ? 'chat:' + session : primary
-      if (c.scope !== 'item' && (!c.sourceSid || c.sourceSid !== sessions[session]?.sid || relevant))
-        relation = 'context'
-    }
-    add({ id, kind: 'call', index: i, at: c.at, parent, relation, relevant })
-    // Only an unambiguous received message may point to its receiving turn.
-    if (entry < 0 && target && target !== source && incoming.get(target)?.length === 1) {
-      const r = vertices.get(target)
-      if (r) {
-        r.parent = id
-        r.relation = 'received'
-      }
-    }
-    if (c.reply || c.outcome === 'answered')
-      add({
-        id: 'answer:' + i,
-        kind: 'answer',
-        index: i,
-        at: c.end || 0,
-        parent: id,
-        relation: 'reply',
-        relevant
-      })
+    else parent = relevant && item.uid ? 'made' : session != null ? 'chat:' + session : primary
+    add({ id, kind: 'call', index: i, at: c.at, parent, relation: 'request', relevant })
   }
   // Imported or partial records can contain a cycle. Keep every occurrence
-  // and mark the uncertain connection instead of inventing a caller.
+  // and attach the broken branch to the root to avoid a parent loop.
   const checked = new Set([root])
   for (const vertex of vertices.values()) {
     const path = new Set<string>()
@@ -558,79 +562,176 @@ export function sessionDiagram(
       const next = v.parent && vertices.get(v.parent)
       if (!next || path.has(next.id)) {
         v.parent = root
-        v.relation = 'context'
+        if (v.kind !== 'call') v.relation = 'context'
         break
       }
       v = next
     }
     for (const id of path) checked.add(id)
   }
-  return { vertices, root, selected, upstream }
+  // Keep the primary tree for navigation. Deliveries and wakeups add
+  // dependencies to the spine, never replacing its previous-turn edge.
+  const edges: SessionEdge[] = []
+  const successors = new Map<string, string[]>()
+  function connect(
+    from: string,
+    to: string,
+    relation: SessionEdge['relation'],
+    fromPort: SessionEdge['fromPort'],
+    toPort: SessionEdge['toPort']
+  ) {
+    const edge: SessionEdge = { id: relation + ':' + from + '>' + to, from, to, relation, fromPort, toPort }
+    edges.push(edge)
+    if (!successors.has(from)) successors.set(from, [])
+    successors.get(from)!.push(to)
+    return edge
+  }
+  const requests = new Map<number, SessionEdge>()
+  for (const v of vertices.values()) {
+    if (!v.parent) continue
+    if (v.kind === 'call') {
+      const e = connect(v.parent, v.id, 'request', 'call-out', 'call-in')
+      e.callIndex = v.index
+      requests.set(v.index, e)
+    } else {
+      const e = connect(v.parent, v.id, v.relation, 'ctx-out', 'ctx-in')
+      if (v.kind === 'round') {
+        const r = sessions[v.session!].rounds[v.index]
+        e.wake = r.wake
+        e.contextCleared = r.contextCleared
+      }
+    }
+  }
+  function forward(from: string, to: string) {
+    if (!vertices.has(to)) return false
+    const seen = new Set([to])
+    for (const id of seen) {
+      if (id === from) return false
+      for (const next of successors.get(id) || []) seen.add(next)
+    }
+    return true
+  }
+  for (const [i, request] of requests) {
+    const c = calls[i],
+      id = request.to
+    const target = c.targetTurn && roundId(c.targetTurn)
+    if (target && incoming.get(target)?.length === 1 && !c.batched && forward(id, target))
+      connect(id, target, 'received', 'ctx-out', 'ctx-in')
+    const wake = c.replyTurn && roundId(c.replyTurn)
+    const answered = Boolean(c.reply || c.outcome === 'answered')
+    request.pairedReply = answered
+    if (answered && wake && forward(id, wake)) {
+      connect(id, wake, 'reply', 'reply-out', 'wake-in').callIndex = i
+      request.pairedReply = false
+    }
+  }
+  if (showModules) {
+    for (const v of vertices.values()) {
+      if (v.kind !== 'call' && v.kind !== 'round') continue
+      const owner = v.kind === 'call' ? calls[v.index] : sessions[v.session!].rounds[v.index]
+      if (owner.skills?.length) {
+        const id = 'skills:' + v.id
+        add({ ...v, id, kind: 'skills', side: 'above', parent: v.id, relation: 'skill' })
+        connect(id, v.id, 'skill', 'skill-out', 'skill-in')
+      }
+      if (owner.writes?.length) {
+        const id = 'writes:' + v.id
+        add({ ...v, id, kind: 'writes', side: 'below', parent: v.id, relation: 'write' })
+        connect(v.id, id, 'write', 'write-out', 'write-in')
+      }
+    }
+  }
+  return { vertices, edges, root, selected, upstream, primary, showTurns }
 }
 
-// Place an occurrence once, after its caller. Keep creation on the main
-// path even if hundreds of other turns precede or follow it in this chat.
-// Work from leaves up so sibling subtrees have disjoint vertical extents.
+// Longest path in topological order. Vertical resources form one measured
+// block with their owner and therefore never advance the horizontal rank.
 export function sessionLayout(
   diagram: ReturnType<typeof sessionDiagram>,
   heights: Map<string, number>,
-  anchor: string
+  _anchor: string
 ) {
-  const { vertices, root } = diagram
-  const children = new Map<string, SessionVertex[]>()
-  for (const v of vertices.values())
-    if (v.parent) {
-      if (!children.has(v.parent)) children.set(v.parent, [])
-      children.get(v.parent)!.push(v)
-    }
-  const backbone = new Set<string>()
-  for (let v = vertices.get(anchor); v; v = v.parent ? vertices.get(v.parent) : undefined) backbone.add(v.id)
-  const traversal = [vertices.get(root)!]
-  for (const v of traversal) for (const c of children.get(v.id) || []) traversal.push(c)
-  const band = new Map<string, { low: number; high: number; rank: number; offset: number }>()
-  const gap = 34
-  for (let i = traversal.length - 1; i >= 0; i--) {
-    const v = traversal[i],
-      kids = children.get(v.id) || []
-    const half = (heights.get(v.id) || 120) / 2
-    const range = (n: SessionVertex) => band.get(n.id)!
-    let rank = backbone.has(v.id) ? 0 : v.kind === 'call' ? (v.relevant ? 1 : 3) : v.relevant ? 2 : 4
-    for (const c of kids) rank = Math.min(rank, range(c).rank)
-    const pin = kids.find((c) => backbone.has(c.id))
-    kids.sort((a, b) => {
-      // Replies stay adjacent to their initiating request. A reply beside
-      // the main path belongs above the receiving chat's other branches.
-      if (a.kind === 'answer' || b.kind === 'answer') return a.kind === 'answer' ? -1 : 1
-      return range(a).rank - range(b).rank || (a.at || Infinity) - (b.at || Infinity)
-    })
-    let end = 0
-    for (const child of kids) {
-      const box = range(child)
-      box.offset = end - box.low
-      end = box.offset + box.high + gap
-    }
-    const priority = kids.filter((c) => range(c).rank === range(kids[0]).rank)
-    const first = priority[0],
-      last = priority.at(-1)
-    let midpoint = first ? range(first).offset : 0
-    if (pin) midpoint = range(pin).offset
-    else if (last && last !== first && range(last).offset - midpoint < 620)
-      midpoint = (midpoint + range(last).offset) / 2
-    for (const child of kids) range(child).offset -= midpoint
-    band.set(v.id, {
-      low: Math.min(-half, -midpoint),
-      high: Math.max(half, end - gap - midpoint),
-      rank,
-      offset: 0
-    })
-  }
+  const { vertices, edges, primary, root } = diagram
   const result = new Map<string, { column: number; y: number }>()
-  for (const v of traversal) {
-    const parent = v.parent && result.get(v.parent)
-    result.set(v.id, {
-      column: parent ? parent.column + 1 : 0,
-      y: (parent ? parent.y : 0) + band.get(v.id)!.offset
-    })
+  const indegree = new Map<string, number>()
+  const next = new Map<string, string[]>()
+  for (const v of vertices.values()) {
+    if (v.side) continue
+    result.set(v.id, { column: v.id === root ? 0 : 1, y: 0 })
+    indegree.set(v.id, 0)
+    next.set(v.id, [])
+  }
+  for (const e of edges) {
+    if (e.relation === 'skill' || e.relation === 'write') continue
+    next.get(e.from)!.push(e.to)
+    indegree.set(e.to, indegree.get(e.to)! + 1)
+  }
+  const queue = [...indegree.keys()].filter((key) => !indegree.get(key))
+  for (const id of queue) {
+    for (const child of next.get(id)!) {
+      const point = result.get(child)!
+      point.column = Math.max(point.column, result.get(id)!.column + 1)
+      indegree.set(child, indegree.get(child)! - 1)
+      if (!indegree.get(child)) queue.push(child)
+    }
+  }
+
+  const h = (id: string) => heights.get(id) || 120
+  const extra = (id: string) => (vertices.has(id) ? h(id) + 22 : 0)
+  const above = (id: string) => h(id) / 2 + extra('skills:' + id)
+  const below = (id: string) => h(id) / 2 + extra('writes:' + id)
+  const baseline = new Set<string>([root, primary])
+  for (let v = vertices.get(primary); v; v = v.parent ? vertices.get(v.parent) : undefined) baseline.add(v.id)
+  const lanes = new Map<string, string[]>([[primary, []]])
+  const stacks = new Map<number, SessionVertex[]>()
+  const column = (id: string) => result.get(id)!.column
+  for (const v of vertices.values()) {
+    if (v.side) continue
+    if (baseline.has(v.id) || v.kind === 'round' || v.kind === 'chat') {
+      const lane = baseline.has(v.id) ? primary : v.kind === 'chat' ? v.id : 'chat:' + v.session
+      if (!lanes.has(lane)) lanes.set(lane, [])
+      lanes.get(lane)!.push(v.id)
+    } else if (v.kind !== 'item') {
+      const col = column(v.id)
+      if (!stacks.has(col)) stacks.set(col, [])
+      stacks.get(col)!.push(v)
+    }
+  }
+  let bottom = 0
+  const occupied = new Map<number, number>()
+  for (const [lane, ids] of lanes) {
+    const y = lane === primary ? 0 : bottom + 36 + Math.max(...ids.map(above))
+    for (const id of ids) {
+      result.get(id)!.y = y
+      bottom = Math.max(bottom, y + below(id))
+      occupied.set(column(id), y + below(id))
+    }
+  }
+  if (result.has('made')) {
+    const at = result.get('made')!
+    if (occupied.has(at.column)) at.y = -Math.max(...lanes.get(primary)!.map(above)) - 36 - below('made')
+    else {
+      occupied.set(at.column, below('made'))
+      bottom = Math.max(bottom, below('made'))
+    }
+  }
+  for (const [col, stack] of stacks) {
+    stack.sort((a, b) => a.at - b.at || a.index - b.index)
+    let y = bottom + 36
+    if (!diagram.showTurns) {
+      const total = stack.reduce((sum, v) => sum + above(v.id) + below(v.id) + 28, -28)
+      y = occupied.has(col) ? occupied.get(col)! + 36 : -total / 2
+    }
+    for (const { id } of stack) {
+      result.get(id)!.y = y + above(id)
+      y += above(id) + below(id) + 28
+    }
+  }
+  for (const { id, side, parent } of vertices.values()) {
+    if (!side) continue
+    const owner = result.get(parent!)!
+    const offset = (h(parent!) + h(id)) / 2 + 22
+    result.set(id, { column: owner.column, y: owner.y + (side === 'above' ? -offset : offset) })
   }
   return result
 }

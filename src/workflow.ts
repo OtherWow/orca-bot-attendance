@@ -12,6 +12,10 @@ import {
   sessionDiagram,
   sessionLayout,
   type SessionVertex,
+  type SessionEdge,
+  type SessionRound,
+  type SessionResources,
+  type ContextWrite,
   subjective,
   simulate,
   validChecks,
@@ -93,8 +97,8 @@ const option = (id: string, title: string, active = false) =>
 const sel = (id: string, label: Key, opts: string) =>
   `<label>${t(label)}<select id="${id}">${opts}</select></label>`
 let timeout = 0
-function notify(key: Key = 'wfError') {
-  $('toast').textContent = t(key)
+function notify(key: Key = 'wfError', values?: Record<string, string | number>) {
+  $('toast').textContent = ui.t(key, values)
   $('toast').hidden = false
   clearTimeout(timeout)
   timeout = window.setTimeout(() => ($('toast').hidden = true), 2800)
@@ -1551,6 +1555,7 @@ function scrollToRound() {
 
 // Every session occurrence stays available on the canvas, including repeated calls.
 const logDefault = { chat: '', from: '', to: '', show: '' }
+let showModules = false
 let logFilter = { ...logDefault },
   logFocus = ''
 let times: ReturnType<typeof callTiming> = []
@@ -1605,13 +1610,6 @@ function logButtons(i: number) {
     (c.reply ? btn('logLetter:' + i + ':reply', t('wfCallReply')) : '')
   )
 }
-function callSession(c: SessionCall) {
-  const log = graph!.log!
-  if (!c.sessions.length) return ''
-  const location = c.sourceTurn || c.targetTurn
-  const s = log.sessions[location?.[0] ?? c.sessions[0]]
-  return logSessionLabel(s) + (location ? ' · ' + sessionTurnName(location) : '')
-}
 function sessionTurnName([i, j]: [number, number]) {
   const rounds = graph!.log!.sessions[i].rounds
   return rounds[j].missing
@@ -1622,14 +1620,16 @@ function turnLinksFor(c: SessionCall) {
   const actions = (
     [
       ['wfSourceTurn', c.sourceTurn],
-      ['wfTargetTurn', c.targetTurn]
+      ['wfTargetTurn', c.targetTurn],
+      ['wfWakeTurn', c.replyTurn]
     ] as const
   )
     .map(([key, loc]) => {
       if (!loc) return ''
       const [i, j] = loc
       const s = graph!.log!.sessions[i],
-        turn = s.rounds[j]
+        turn = s?.rounds[j]
+      if (!turn) return ''
       return btn(
         'logEvent:round:' + i + ':' + j,
         [t(key), logSessionLabel(s), sessionTurnName(loc), turn.items.map((n) => '#' + n).join(' ')]
@@ -1680,24 +1680,187 @@ let visibleCalls: number[] = []
 let mainFocus = ''
 let activeMap: HTMLCanvasElement | undefined
 let pathHighlight: string[] = []
-const diagramEdges = new Map<string, SVGPathElement>()
 const nodeIcons = {
   chat: 'M4 3h12a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H9l-5 3v-3a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM6 7h8m-8 3h5',
   item: 'M7 4H4v14h12V4h-3M7 2h6v4H7zM7 11l2 2 4-4',
   round: 'M5 5a7 7 0 1 1-2 6M2 3v5h5M10 6v4l3 2',
-  answer: 'M8 4 2 10l6 6M3 10h9a5 5 0 0 0 5-5',
+  skills: 'M3 4h5a2 2 0 1 1 4 0h5v12h-5a2 2 0 1 0-4 0H3z',
+  writes: 'M4 4h8M4 9h5M4 14h3M10 17l1-4 6-6 2 2-6 6z',
   call: 'M3 5h5a3 3 0 0 1 3 3v4a3 3 0 0 0 3 3h3M14 12l3 3-3 3M2 3h4v4H2z'
 }
 const flowIcon = (key: keyof typeof nodeIcons) =>
   `<svg class="flow-icon" viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path d="${nodeIcons[key]}"/></svg>`
-function diagramTone(v: SessionVertex) {
-  if (v.kind === 'item') return 'blue'
-  if (v.kind === 'chat' || v.kind === 'origin') return 'indigo'
-  if (v.kind === 'round') return v.relevant ? 'blue' : 'muted'
-  if (v.kind === 'answer') return 'amber'
-  return tones[graph!.log!.calls[v.index].kind as Edge['kind']] || 'violet'
+function flowAvatar(botId: string | undefined, fallback: keyof typeof nodeIcons) {
+  const bot = botId && catalog?.bots.find((b) => b.id === botId)
+  return bot ? botAvatar(bot) : flowIcon(fallback)
 }
-function diagramCard(v: SessionVertex, hasChildren: boolean) {
+function diagramTone(v: SessionVertex) {
+  if (v.kind === 'chat' || v.kind === 'origin') return 'indigo'
+  if (v.kind === 'skills') return 'green'
+  if (v.kind === 'call') return graph!.log!.calls[v.index].worker ? 'green' : 'violet'
+  return 'blue'
+}
+function wakeLabel(wake: SessionRound['wake']) {
+  const labels = {
+    user: 'wfWakeUser',
+    bot: 'wfWakeBot',
+    item: 'wfWakeItem',
+    automation: 'wfAutomation'
+  } as const
+  return t(wake ? labels[wake] : 'wfCtx')
+}
+function writeLabel(w: ContextWrite) {
+  const detail = w.detail || ''
+  if (w.kind === 'automation') {
+    const action: Record<string, Key> = {
+      created: 'wfAutoCreated',
+      updated: 'wfAutoUpdated',
+      deleted: 'wfAutoDeleted',
+      result: 'wfAutoResult'
+    }
+    return [t('wfAutomation'), action[detail] && t(action[detail])].filter(Boolean).join(' · ')
+  }
+  if (w.kind === 'item') {
+    const code = detail.split(':')[1]
+    const event = turnEvents[detail as keyof typeof turnEvents]
+    const text = code && states[code] ? t(states[code]) : event && t(event)
+    return [w.target, text].filter(Boolean).join(' · ')
+  }
+  return w.target + (detail ? ' (' + detail + ')' : '')
+}
+function slots({ skills, writes }: SessionResources) {
+  const group = (html: string) => (html ? '<div class="flow-slots">' + html + '</div>' : '')
+  return (
+    group(
+      (skills || [])
+        .map((name) => btn('logSkill:' + name, '🧩 ' + name, 'class="pill green" title="' + esc(name) + '"'))
+        .join('')
+    ) +
+    group(
+      (writes || [])
+        .map((w) => {
+          const icon =
+            w.kind === 'item' ? '📋' : w.kind === 'file' ? '📄' : w.kind === 'automation' ? '⏰' : '📝'
+          const text = icon + ' ' + writeLabel(w)
+          return `<span class="pill blue" title="${esc(text)}">${esc(text)}</span>`
+        })
+        .join('')
+    )
+  )
+}
+function resourceDetails(owner: SessionResources) {
+  return (
+    (owner.skills?.length ? section('wfSkills', slots({ skills: owner.skills })) : '') +
+    (owner.writes?.length ? section('wfWrites', slots({ writes: owner.writes })) : '')
+  )
+}
+const stepIcons: Record<TraceStep['kind'], string> = {
+  script: '⚙',
+  inline: '⚙',
+  test: '🧪',
+  check: '✓',
+  lint: '✓',
+  lookup: '🔍',
+  tool: '⚒',
+  other: ''
+}
+function executionTags(owner: SessionResources, decision: boolean, steps = owner.steps || []) {
+  const tags = new Set<string>()
+  if (
+    decision ||
+    owner.writes?.length ||
+    !steps.length ||
+    steps.some((s) => ['tool', 'other', 'lookup'].includes(s.kind))
+  )
+    tags.add(pill('🤖 ' + t('wfBotJudgment'), 'indigo'))
+  for (const step of steps) {
+    if (step.kind === 'other') continue
+    const failed = step.result === 'failed'
+    const mark = failed ? '✕' : stepIcons[step.kind]
+    tags.add(
+      pill(
+        mark + ' ' + t(stepLabels[step.kind]),
+        failed ? 'red' : step.result === 'passed' ? 'green' : 'blue'
+      )
+    )
+  }
+  return [...tags].join('')
+}
+function workSummary(owner: SessionResources, steps: TraceStep[]) {
+  const check = steps.find((s) => ['lint', 'script', 'test', 'check', 'inline'].includes(s.kind)) || steps[0]
+  const result =
+    check && (check.result === 'passed' ? t('wfPassed') : check.result === 'failed' ? t('wfFailed') : '')
+  return [
+    owner.writes?.length && writeLabel(owner.writes[0]),
+    owner.skills?.length && ui.t('wfUseSkill', { skill: owner.skills[0] }),
+    check && [t(stepLabels[check.kind]), check.name, result].filter(Boolean).join(' ')
+  ].filter(Boolean)
+}
+function synthesizeRoundSummary(r: SessionRound, outgoing: SessionCall[]) {
+  const targets = new Map<string, number>()
+  for (const c of outgoing) targets.set(callTo(c), (targets.get(callTo(c)) || 0) + 1)
+  const actions = [...targets].map(([target, count]) => ui.t('wfCoordinate', { target, count }))
+  const item = r.writes?.find((w) => w.kind === 'item' && r.events.some((e) => e === w.detail))
+  if (r.events.length) {
+    const target = item?.target || (r.items.length === 1 ? '#' + r.items[0] : '')
+    actions.push([turnLabel(r), target].filter(Boolean).join(' '))
+  }
+  const resources = workSummary(r, r.steps || [])
+  if (item && r.writes?.[0] === item) resources.shift()
+  return [...actions, ...resources].slice(0, 2).join(' · ') || t(r.missing ? 'wfOrphanNote' : 'wfSingleTurn')
+}
+function synthesizeTargetWork(c: SessionCall, steps: TraceStep[]) {
+  return workSummary(c, steps).slice(0, 2).join(' · ') || t('wfTargetWork')
+}
+function resources(v: SessionVertex): SessionResources {
+  const log = graph!.log!
+  return v.session == null ? log.calls[v.index] : log.sessions[v.session].rounds[v.index]
+}
+type Port = SessionEdge['fromPort'] | SessionEdge['toPort']
+const portColors = {
+  'ctx-in': 'blue',
+  'ctx-out': 'blue',
+  'call-in': 'violet',
+  'call-out': 'violet',
+  'wake-in': 'amber',
+  'reply-out': 'amber',
+  'skill-in': 'green',
+  'skill-out': 'green',
+  'write-in': 'green',
+  'write-out': 'green'
+}
+function flowPorts(v: SessionVertex, edges: SessionEdge[]) {
+  const ports = new Set(edges.map((e) => (e.from === v.id ? e.fromPort : e.toPort)))
+  const round = v.kind === 'round' ? graph!.log!.sessions[v.session!].rounds[v.index] : undefined
+  const labels: Record<Port, string> = {
+    'ctx-in': round ? wakeLabel(round.wake) : t('wfCtx'),
+    'ctx-out': t('wfCtx'),
+    'call-in': t('wfCallIn'),
+    'call-out': t('wfCallOut'),
+    'reply-out': t('wfReplyOut'),
+    'wake-in': t('wfWakeIn'),
+    'skill-in': '',
+    'skill-out': '',
+    'write-in': '',
+    'write-out': ''
+  }
+  const side = (dir: 'in' | 'out', order: Port[]) =>
+    order
+      .filter((k) => ports.has(k))
+      .map((k, i) => {
+        const color = portColors[k]
+        const dot = `<i class="socket flow-${dir} ${color}" data-port-${dir}="${k}" style="--pin:${i * 18}px"></i>`
+        return (
+          dot +
+          (labels[k] ? `<span class="cut ${color}" title="${esc(labels[k])}">${esc(labels[k])}</span>` : '')
+        )
+      })
+      .join('')
+  return `<div class="flow-ports"><div>${side('in', ['ctx-in', 'call-in', 'wake-in', 'skill-in', 'write-in'])}</div>
+    <div>${side('out', ['ctx-out', 'reply-out', 'call-out', 'skill-out', 'write-out'])}</div></div>`
+}
+
+function diagramCard(v: SessionVertex, edges: SessionEdge[]) {
   const g = graph!,
     log = g.log!,
     item = node(g.selected)
@@ -1715,12 +1878,15 @@ function diagramCard(v: SessionVertex, hasChildren: boolean) {
   const field = (content: string) => '<div class="flow-field">' + content + '</div>'
   const foot = (left: string, right = '') => '<div class="flow-foot">' + left + right + '</div>'
   let heading = '',
+    bot: string | undefined,
+    usage = '',
     tag = '',
     body = '',
     role = ''
   if (kind === 'origin' || kind === 'chat') {
     const s = kind === 'origin' ? diagram!.upstream! : log.sessions[i]
     heading = s.owner
+    bot = s.bot
     role = 'chat'
     tag =
       kind === 'origin'
@@ -1758,70 +1924,58 @@ function diagramCard(v: SessionVertex, hasChildren: boolean) {
   } else if (kind === 'round') {
     const session = log.sessions[v.session!],
       r = session.rounds[i]
-    heading = v.sequence ? roundNumber(v.sequence) : t('wfOrphanNote')
-    tag = session.owner
-    const text = [
-      ...r.events.map((k) => t(turnEvents[k])),
-      r.received ? ui.t('wfRoundInbox', { count: r.received }) : '',
-      r.items.map((n) => '#' + n).join(' ')
-    ]
-      .filter(Boolean)
-      .join(' · ')
+    heading = session.owner
+    bot = session.bot
+    tag = v.sequence ? roundNumber(v.sequence) : t('wfOrphanNote')
+    if (r.contextPct != null) usage = pill('Ctx ' + r.contextPct + '%', r.contextPct >= 80 ? 'amber' : 'blue')
+    const outgoing = edges.filter((e) => e.relation === 'request').map((e) => log.calls[e.callIndex!])
     const duration = r.start && r.end > r.start ? r.end - r.start : 0
+    const tags = executionTags(r, !!outgoing.length || !!r.events.length)
     body =
-      (text ? title(text) : '') +
+      title(synthesizeRoundSummary(r, outgoing)) +
+      (tags ? '<div class="flow-tags">' + tags + '</div>' : '') +
+      slots(r) +
       foot(
         time(r.start),
         duration
-          ? '<span>' + (duration < 1000 ? t('wfLessSecond') : ui.duration(duration)) + '</span>'
-          : r.state !== 'unknown'
-            ? state({ status: r.state })
-            : ''
+          ? textCut(duration < 1000 ? t('wfLessSecond') : ui.duration(duration))
+          : state({ status: r.state })
       )
-  } else {
-    const c = log.calls[i],
-      reply = kind === 'answer'
+  } else if (kind === 'call') {
+    const c = log.calls[i]
     const trace = c.traceIndex != null ? g.trace?.entries[c.traceIndex] : undefined
-    const from = callFrom(c),
-      to = callTo(c),
-      desc = trace?.subject || c.subject
-    role = reply ? 'return' : c.worker ? 'worker' : 'peer'
-    heading = reply
-      ? ui.t(c.endSource === 'closed' || c.endSource === 'outcome' ? 'wfEventResult' : 'wfResponseTo', {
-          number: i + 1
-        })
-      : callNo(i)
-    tag = reply ? '' : t(edgeLabels[c.kind as Edge['kind']] || 'wfMessage')
-    const route = `<div class="flow-route">${textCut(reply ? to : from)}<span>→</span>${textCut(reply ? from : to)}</div>`
-    if (reply) {
-      body =
-        route +
-        foot(
-          time(c.end || 0),
-          c.reply ? btn('logLetter:' + i + ':reply', t('wfCallReply')) : pill(t('wfAnswerMissing'))
-        )
-    } else {
-      const labels = attribution(c) + logTiming(i)
-      const steps = trace?.steps || c.steps
-      const checks =
-        (steps.some((s) => s.kind === 'lint') ? pill(t('wfLint'), 'amber') : '') +
-        (steps.some((s) => s.kind === 'script') ? pill(t('wfCodeFile'), 'blue') : '')
-      body =
-        route +
-        (desc ? title(desc) : '') +
-        (labels || checks ? '<div class="flow-tags">' + labels + checks + '</div>' : '') +
-        foot(
-          time(c.at),
-          c.prompt
-            ? btn('logLetter:' + i + ':prompt', t('wfCallPrompt'), 'class="log-prompt"')
-            : textCut(callSession(c) || t('wfNoMessage'))
-        )
-    }
+    const steps = trace?.steps.length ? trace.steps : c.steps
+    role = c.worker ? 'worker' : 'peer'
+    heading = callTo(c)
+    bot = c.targetBot
+    tag = t(c.worker ? 'wfWorker' : 'wfPeer')
+    const tags =
+      attribution(c) +
+      logTiming(i) +
+      executionTags(
+        c,
+        edges.some((e) => e.relation === 'request' && e.from === key),
+        steps
+      )
+    const status = c.outcome || (c.reply ? 'answered' : c.end ? 'unanswered' : 'running')
+    const elapsed = c.processing?.reduce((sum, span) => sum + span.end - span.start, 0)
+    const timing = elapsed
+      ? textCut(ui.clock(c.at) + ' · ' + (elapsed < 1000 ? t('wfLessSecond') : ui.duration(elapsed)))
+      : time(c.at)
+    body =
+      title(trace?.subject || c.subject || synthesizeTargetWork(c, steps)) +
+      (tags ? '<div class="flow-tags">' + tags + '</div>' : '') +
+      slots(c) +
+      foot(timing, state({ status }))
+  } else {
+    const owner = resources(v)
+    heading = t(kind === 'skills' ? 'wfSkills' : 'wfWrites')
+    body = slots(kind === 'skills' ? { skills: owner.skills } : { writes: owner.writes })
   }
   const active = key === (logFocus || diagram!.selected)
-  return `<div class="node flow-node ${role} flow-${kind} ${root ? 'origin' : ''} ${active ? 'selected' : ''}" data-position="${key}" data-key="${key}" data-action="logEvent:${key}" tabindex="0" role="button" aria-current="${active}" aria-pressed="${active}" style="--role:var(--${tone})">
-    <div class="node-head">${flowIcon(kind === 'origin' ? 'chat' : kind)}<strong class="cut" title="${esc(heading)}">${esc(heading)}</strong>${tag ? '<span class="flow-type cut" title="' + esc(tag) + '">' + esc(tag) + '</span>' : ''}</div>
-    ${v.parent ? '<i class="socket flow-in"></i>' : ''}${hasChildren ? '<i class="socket flow-out"></i>' : ''}
+  return `<div class="node flow-node ${role} flow-${kind} ${root ? 'origin' : ''} ${active ? 'selected' : ''}" data-position="${key}" data-key="${key}" data-action="logEvent:${v.side ? v.parent : key}" tabindex="0" role="button" aria-current="${active}" aria-pressed="${active}" style="--role:var(--${tone})">
+    <div class="node-head">${flowAvatar(bot, kind === 'origin' ? 'chat' : kind)}<strong class="cut" title="${esc(heading)}">${esc(heading)}</strong>${tag ? '<span class="flow-type cut" title="' + esc(tag) + '">' + esc(tag) + '</span>' : ''}${usage}</div>
+    ${flowPorts(v, edges)}
     <div class="flow-body">${body}</div></div>`
 }
 function logFind(key: string) {
@@ -1834,7 +1988,6 @@ function selectVertex(key: string) {
     el?.classList.remove('selected', 'on-path')
     el?.setAttribute('aria-current', 'false')
     el?.setAttribute('aria-pressed', 'false')
-    diagramEdges.get(id)?.classList.remove('selected')
   }
   pathHighlight = []
   for (let v = diagram.vertices.get(key); v; v = v.parent ? diagram.vertices.get(v.parent) : undefined) {
@@ -1845,8 +1998,13 @@ function selectVertex(key: string) {
       el.setAttribute('aria-current', 'true')
       el.setAttribute('aria-pressed', 'true')
     }
-    diagramEdges.get(v.id)?.classList.add('selected')
     pathHighlight.push(v.id)
+  }
+  const path = new Set(pathHighlight)
+  for (const { edge, path: wire, badge } of flowCables) {
+    const active = edge.from === key || edge.to === key || (path.has(edge.from) && path.has(edge.to))
+    wire.classList.toggle('selected', active)
+    badge?.el.classList.toggle('is-selected', active)
   }
   syncCallPicker()
 }
@@ -1856,17 +2014,71 @@ function clearDiagram() {
   activeMap = undefined
   diagram = undefined
   pathHighlight = []
-  diagramEdges.clear()
-  flowBuses.clear()
+  flowCables.length = 0
   visibleCalls = []
   mainFocus = ''
 }
 
-const sessionGap = 58
 const boundsOf = (p: Placement) => ({ x: p.x + p.width / 2, y: p.y + p.height / 2 })
-const flowBuses = new Map<string, { trunk: SVGPathElement; targets: string[] }>()
+type FlowBadge = { el: HTMLElement; width: number; height: number; offset: number }
+type FlowCable = {
+  edge: SessionEdge
+  path: SVGPathElement
+  output: Point
+  input: Point
+  badge?: FlowBadge
+  via?: number
+}
+const flowCables: FlowCable[] = []
+const sessionGap = 64
+const minSessionFit = 0.55
+
+function flowBadge(edge: SessionEdge, prior?: number) {
+  const i = edge.callIndex!,
+    c = graph!.log!.calls[i]
+  const reply = edge.relation === 'reply'
+  const label = reply
+    ? '↩ #' + (i + 1) + ' ' + t('wfReply')
+    : '#' +
+      (i + 1) +
+      ' ' +
+      t(edgeLabels[c.kind as Edge['kind']] || 'wfMessage') +
+      ' · ' +
+      callFrom(c) +
+      ' → ' +
+      callTo(c)
+  const at = reply ? c.end : c.at
+  const time = at ? ui.clock(at) : '—'
+  const tooltip = label + ' · ' + windowText({ start: c.at, end: c.end || 0 })
+  const action = (side: 'reply' | 'prompt') =>
+    btn(
+      'logLetter:' + i + ':' + side,
+      t(side === 'reply' ? 'wfCallReply' : 'wfCallPrompt'),
+      'class="log-' + side + '"'
+    )
+  return `<div class="edge flow-edge ${edge.relation}" data-edge-for="call:${i}" title="${esc(tooltip)}">
+    ${btn('logEvent:call:' + i, label, 'class="flow-pill cut" title="' + esc(tooltip) + '"')}
+    <div><time>${time}</time>${!reply && c.prompt ? action('prompt') : ''}
+    ${(reply || edge.pairedReply) && c.reply ? action('reply') : ''}
+    ${!reply && prior != null ? btn('compareLog:' + prior + ':' + i, t('wfCompareChip'), 'title="' + t('wfTraceCompare') + '"') : ''}</div></div>`
+}
+// A delivery can span many retained turns. Bend around their lane so
+// the dependency stays visible even when both endpoints are on the spine.
+function across(x: number, y: number, end: number, target: number, lane: number) {
+  return ` C${x + 32} ${y} ${x + 20} ${lane} ${x + 52} ${lane} H${end - 52} C${end - 20} ${lane} ${end - 32} ${target} ${end} ${target}`
+}
 function routeSession(moved?: string) {
   if (!diagram || !positions.size) return
+  if (moved) {
+    for (const prefix of ['skills:', 'writes:']) {
+      const id = prefix + moved
+      const module = positions.get(id)
+      if (!module || manualOffsets.has(id)) continue
+      const owner = positions.get(moved)!
+      const y = prefix === 'skills:' ? owner.y - module.height - 22 : owner.y + owner.height + 22
+      place(id, { ...module, x: owner.x, y })
+    }
+  }
   left = Infinity
   top = Infinity
   let right = -Infinity,
@@ -1879,49 +2091,134 @@ function routeSession(moved?: string) {
   }
   width = right - left
   height = bottom - top
-  // A busy chat can have hundreds of outputs. Use one coloured trunk
-  // instead of stacking identical strokes along the whole height.
-  for (const [parent, { trunk, targets }] of flowBuses) {
-    if (moved && moved !== parent && diagram.vertices.get(moved)?.parent !== parent) continue
-    const a = positions.get(parent)!
-    const x1 = a.x + a.width,
-      y1 = a.y + a.height / 2
-    const pin = x1 + sessionGap * 0.46
-    let low = y1,
-      high = y1
-    for (const key of targets) {
-      const b = positions.get(key)!,
-        x2 = b.x,
-        y2 = b.y + b.height / 2
-      const dx = x2 - x1,
-        dy = y2 - y1
-      const path = diagramEdges.get(key)!
-      let d = ''
-      if (dx <= 0) {
-        const cy = Math.min(a.y, b.y) - 32,
-          mid = (x1 + x2) / 2
-        d = `M${x1} ${y1} C${x1 + 56} ${y1} ${x1 + 56} ${cy} ${mid} ${cy} S${x2 - 56} ${y2} ${x2} ${y2}`
-      } else if (targets.length > 5 && Math.abs(dy) > 265 && x2 > pin + 22) {
-        const dir = Math.sign(dy)
-        const hinge = y2 - dir * 26
-        low = Math.min(low, hinge)
-        high = Math.max(high, hinge)
-        d = `M${pin} ${hinge} Q${pin} ${y2} ${pin + 23} ${y2} H${x2}`
-      } else {
-        const bend = Math.min(dx * 0.7, Math.max(dx * 0.45, 50))
-        d = `M${x1} ${y1} C${x1 + bend} ${y1} ${x2 - bend} ${y2} ${x2} ${y2}`
+  for (const { edge, path, output, input, badge, via } of flowCables) {
+    if (moved && moved !== edge.from && moved !== edge.to) continue
+    const a = positions.get(edge.from)!,
+      b = positions.get(edge.to)!
+    const x1 = a.x + output.x,
+      y1 = a.y + output.y
+    const x2 = b.x + input.x,
+      y2 = b.y + input.y
+    let d = `M${x1} ${y1}`
+    if (edge.relation === 'skill' || edge.relation === 'write') {
+      const mid = (y1 + y2) / 2
+      d += ` C${x1} ${mid} ${x2} ${mid} ${x2} ${y2}`
+    } else {
+      const curve = (x: number, y: number, end: number, target: number) => {
+        const bend = Math.max(12, Math.min(100, (end - x) * 0.56))
+        return ` C${x + bend} ${y} ${end - bend} ${target} ${end} ${target}`
       }
-      path.setAttribute('d', d)
-      path.nextElementSibling!.setAttribute('d', d)
+      if (badge) {
+        // Keep controls in the gap next to the execution they describe.
+        // Parallel fan-out uses the recipient's lane, even for hundreds of calls.
+        const reply = edge.relation === 'reply'
+        const inset = via == null ? (x2 - x1) / 2 : Math.min((x2 - x1) / 2, badge.width / 2 + 22)
+        const bx = reply ? x1 + inset : x2 - inset
+        const by = (reply ? y1 : y2) + badge.offset
+        badge.el.style.left = bx + 'px'
+        badge.el.style.top = by + 'px'
+        const first = curve(x1, y1, bx, by)
+        const last = curve(bx, by, x2, y2)
+        if (via == null) d += first + last
+        else if (reply) d += first + across(bx, by, x2, y2, via)
+        else d += across(x1, y1, bx, by, via) + last
+      } else if (via != null) d += across(x1, y1, x2, y2, via)
+      else d += curve(x1, y1, x2, y2)
     }
-    trunk.setAttribute(
-      'd',
-      (low < y1 ? `M${x1} ${y1} Q${pin} ${y1} ${pin} ${y1 - 34} V${low} ` : '') +
-        (high > y1 ? `M${x1} ${y1} Q${pin} ${y1} ${pin} ${y1 + 34} V${high}` : '')
-    )
+    path.setAttribute('d', d)
+    path.nextElementSibling!.setAttribute('d', d)
   }
   paintOverview()
 }
+
+function arrangeSession(list: SessionVertex[], links: SessionEdge[]) {
+  const cards = world.querySelectorAll<HTMLElement>('.flow-node')
+  const paths = world.querySelectorAll<SVGPathElement>('.flow-wire')
+  const labels = world.querySelectorAll<HTMLElement>('.flow-edge')
+  const heights = new Map<string, number>()
+  const pins = new Map<string, Point>()
+  // The world is unscaled during this single read phase. Cache subpixel
+  // centers, including CSS transforms and borders, for all subsequent drags.
+  const boxes = list.map((v, i) => {
+    const card = cards[i],
+      rect = card.getBoundingClientRect()
+    heights.set(v.id, rect.height)
+    card.querySelectorAll<HTMLElement>('.socket').forEach((dot) => {
+      const r = dot.getBoundingClientRect()
+      pins.set(v.id + '/' + (dot.dataset.portIn || dot.dataset.portOut), {
+        x: r.left - rect.left + r.width / 2,
+        y: r.top - rect.top + r.height / 2
+      })
+    })
+    return rect
+  })
+  const layout = sessionLayout(diagram!, heights, mainFocus)
+  let spineBottom = 0
+  for (const v of list) {
+    const owner = v.side ? diagram!.vertices.get(v.parent!)! : v
+    if (owner.kind === 'round' || owner.kind === 'chat' || owner.kind === 'item')
+      spineBottom = Math.max(spineBottom, layout.get(v.id)!.y + heights.get(v.id)! / 2)
+  }
+  const gaps = new Map<number, number>()
+  const badges = new Map<number, FlowCable[]>()
+  let index = 0
+  links.forEach((edge, i) => {
+    const path = paths[i]
+    const cable: FlowCable = {
+      edge,
+      path,
+      output: pins.get(edge.from + '/' + edge.fromPort)!,
+      input: pins.get(edge.to + '/' + edge.toPort)!
+    }
+    flowCables.push(cable)
+    const from = layout.get(edge.from)!.column,
+      to = layout.get(edge.to)!.column
+    if (to > from + 1 && (edge.callIndex != null || edge.relation === 'received'))
+      cable.via = spineBottom + 18
+    if (edge.callIndex != null) {
+      const el = labels[index++]
+      cable.badge = { el, width: el.offsetWidth, height: el.offsetHeight, offset: 0 }
+      for (let col = from + 1; col <= to; col++)
+        gaps.set(col, Math.max(176, gaps.get(col) || 0, cable.badge.width + 44))
+      const gap = edge.relation === 'reply' ? from + 1 : to
+      if (!badges.has(gap)) badges.set(gap, [])
+      badges.get(gap)!.push(cable)
+    }
+    const hit = path.nextElementSibling as SVGPathElement
+    const highlight = (on: boolean) => {
+      path.classList.toggle('hover', on)
+      logFind(edge.to)?.classList.toggle('linked', on)
+      logFind(edge.from)?.classList.toggle('linked', on)
+    }
+    hit.onpointerenter = () => highlight(true)
+    hit.onpointerleave = () => highlight(false)
+  })
+  // A reply and a new request can share a gap and a lane.
+  for (const group of badges.values()) {
+    const y = (c: FlowCable) => layout.get('call:' + c.edge.callIndex)!.y
+    let bottom = -Infinity
+    for (const cable of group.sort((a, b) => y(a) - y(b))) {
+      const badge = cable.badge!
+      badge.offset = Math.max(0, bottom + 8 + badge.height / 2 - y(cable))
+      bottom = y(cable) + badge.offset + badge.height / 2
+    }
+  }
+  const columnX = [0]
+  for (const [i, v] of list.entries()) {
+    const { column, y } = layout.get(v.id)!
+    while (columnX.length <= column)
+      columnX.push(columnX.at(-1)! + boxes[0].width + (gaps.get(columnX.length) || sessionGap))
+    const offset = manualOffsets.get(v.id) || (v.side && manualOffsets.get(v.parent!))
+    place(v.id, {
+      el: cards[i],
+      x: columnX[column] + (offset?.dx || 0),
+      y: y - boxes[i].height / 2 + (offset?.dy || 0),
+      width: boxes[i].width,
+      height: boxes[i].height
+    })
+  }
+}
+
 function drawSession() {
   const g = graph!,
     log = g.log!,
@@ -1943,59 +2240,46 @@ function drawSession() {
     item,
     new Set(visibleCalls),
     showTurns,
-    logFilter.chat ? Number(logFilter.chat) : undefined
+    logFilter.chat ? Number(logFilter.chat) : undefined,
+    showModules
   )
   const { vertices, selected } = diagram
   const first =
     visibleCalls.find((i) => (item.uid ? isRelated(log.calls[i]) : log.calls[i].traceIndex != null)) ??
     visibleCalls[0]
-  mainFocus = first != null && (!item.uid || !showTurns) ? 'call:' + first : selected
+  mainFocus =
+    first != null && (!showTurns || (!item.uid && !log.sessions.some((s) => s.rounds.length)))
+      ? 'call:' + first
+      : selected
   if (logFocus && !vertices.has(logFocus)) {
     logFocus = ''
     tab = 'detail'
     inspect()
   }
   const list = [...vertices.values()]
-  const links = list.filter((v) => v.parent)
-  const parents = new Set(links.map((v) => v.parent!))
-  const groups = [...parents]
+  const links = diagram.edges
+  const adjacent = new Map(list.map((v) => [v.id, [] as SessionEdge[]]))
+  const previous = new Map<number, number>()
+  const routes = new Map<string, number>()
+  for (const [i, c] of log.calls.entries()) {
+    if (!c.route || !c.at || !c.prompt) continue
+    const route = c.kind + ':' + c.route
+    const prior = routes.get(route)
+    if (prior != null && log.calls[prior].at < c.at) previous.set(i, prior)
+    routes.set(route, i)
+  }
+  const wires = links.map((e) => {
+    adjacent.get(e.from)!.push(e)
+    adjacent.get(e.to)!.push(e)
+    const target = e.callIndex != null ? 'call:' + e.callIndex : e.relation === 'write' ? e.from : e.to
+    return `<path class="cable flow-wire ${e.relation} ${e.contextCleared ? 'cleared' : ''}" data-from="${e.from}" data-to="${e.to}" data-from-port="${e.fromPort}" data-to-port="${e.toPort}" style="stroke:var(--${portColors[e.fromPort]})"/><path class="cable-hit" data-action="logEvent:${target}"/>`
+  })
   world.style.transform = 'none'
   world.innerHTML =
-    `<svg width="1" height="1" class="flow-wires" aria-hidden="true">${groups.map(() => '<path class="flow-bus"/>').join('')}
-    ${links.map((v) => `<path class="cable flow-wire ${v.relation}" data-to="${v.id}" data-from="${v.parent}" style="stroke:var(--${diagramTone(v)})"/><path class="cable-hit" data-action="logEvent:${v.id}"/>`).join('')}</svg>` +
-    list.map((v) => diagramCard(v, parents.has(v.id))).join('')
-  const cards = world.querySelectorAll<HTMLElement>('.flow-node')
-  const heights = new Map(list.map((v, i) => [v.id, cards[i].offsetHeight]))
-  const layout = sessionLayout(diagram, heights, mainFocus)
-  const cardWidth = cards[0].offsetWidth
-  for (const [i, v] of list.entries()) {
-    const at = layout.get(v.id)!,
-      h = heights.get(v.id)!
-    const offset = manualOffsets.get(v.id)
-    place(v.id, {
-      el: cards[i],
-      x: at.column * (cardWidth + sessionGap) + (offset?.dx || 0),
-      y: at.y - h / 2 + (offset?.dy || 0),
-      width: cardWidth,
-      height: h
-    })
-  }
-  const paths = world.querySelectorAll<SVGPathElement>('.flow-wire')
-  const trunks = world.querySelectorAll<SVGPathElement>('.flow-bus')
-  groups.forEach((id, i) => flowBuses.set(id, { trunk: trunks[i], targets: [] }))
-  links.forEach((v, i) => {
-    const path = paths[i]
-    diagramEdges.set(v.id, path)
-    flowBuses.get(v.parent!)!.targets.push(v.id)
-    const hit = path.nextElementSibling as SVGPathElement
-    const highlight = (on: boolean) => {
-      path.classList.toggle('hover', on)
-      logFind(v.id)?.classList.toggle('linked', on)
-      logFind(v.parent!)?.classList.toggle('linked', on)
-    }
-    hit.onpointerenter = () => highlight(true)
-    hit.onpointerleave = () => highlight(false)
-  })
+    `<svg width="1" height="1" class="flow-wires" aria-hidden="true">${wires.join('')}</svg>` +
+    list.map((v) => diagramCard(v, adjacent.get(v.id)!)).join('') +
+    links.map((e) => (e.callIndex == null ? '' : flowBadge(e, previous.get(e.callIndex)))).join('')
+  arrangeSession(list, links)
   if (list.length > 24) {
     activeMap = document.createElement('canvas')
     activeMap.id = 'flowMap'
@@ -2016,33 +2300,29 @@ function drawSession() {
   selectVertex(logFocus || selected)
   routeSession()
 }
-function fitSession() {
+function fitSession(): void {
   if (!diagram || !positions.size) return
   const area = canvasArea()
   const key = logFocus || mainFocus
   const pos = positions.get(key) || positions.get(diagram.selected)!
-  // Frame the initiating chat and the chosen path at a readable size.
-  // "Fit all" remains explicit for graphs thousands of turns tall.
-  const w = pos.width
-  const columns = Math.max(1, Math.floor((area.width / 0.8 + sessionGap) / (w + sessionGap)))
-  const span = Math.min(width, columns * (w + sessionGap) - sessionGap)
-  zoom = Math.min(1, area.width / span, area.height / Math.max(1, pos.height))
+  if (logFocus || manualOffsets.size) return center(1, key)
+  if (Math.min(area.width / width, area.height / height) >= minSessionFit) return fit()
   const root = positions.get(diagram.root)!
-  const showOrigin = !logFocus && pos.x >= root.x && pos.x + w - root.x <= span
-  const start =
-    showOrigin && !manualOffsets.size
-      ? left
-      : Math.min(left + width - span, Math.max(left, pos.x - Math.floor(columns / 2) * (w + sessionGap)))
-  const cy = Math.max(top - 72 / zoom, boundsOf(pos).y - area.height / (2 * zoom))
-  x = (view.clientWidth - span * zoom) / 2 - start * zoom
-  y =
-    height * zoom <= area.height
-      ? area.top + (area.height - height * zoom) / 2 - top * zoom
-      : area.top - cy * zoom
+  // Frame the entry path through creation independently of the length of
+  // the retained history. Small screens open on the selected execution.
+  if (pos.x + pos.width - root.x > area.width / minSessionFit) return center(1, key)
+  const span = Math.min(width, Math.max(area.width, pos.x + pos.width - root.x))
+  const low = Math.min(root.y, pos.y),
+    high = Math.max(root.y + root.height, pos.y + pos.height)
+  zoom = Math.min(1, area.width / span, area.height / (high - low))
+  x = (view.clientWidth - span * zoom) / 2 - root.x * zoom
+  y = area.top + area.height / 2 - ((low + high) * zoom) / 2
   paint()
 }
 function paintOverview() {
-  if (!activeMap || !width || !height || !diagram || !activeMap.clientWidth) return
+  // canvasArea already cached the viewport. Do not force a layout after
+  // writing node and badge positions on every pointer move.
+  if (!activeMap || !width || !height || !diagram || !fittedWidth) return
   const ctx = activeMap.getContext('2d')!
   const w = activeMap.width,
     h = activeMap.height,
@@ -2060,8 +2340,8 @@ function paintOverview() {
   }
   const a = Math.max(2, px(-x / zoom)),
     b = Math.max(2, py(-y / zoom))
-  const right = Math.min(w - 2, px((view.clientWidth - x) / zoom)),
-    bottom = Math.min(h - 2, py((view.clientHeight - y) / zoom))
+  const right = Math.min(w - 2, px((fittedWidth - x) / zoom)),
+    bottom = Math.min(h - 2, py((fittedHeight - y) / zoom))
   if (a >= right || b >= bottom) return
   ctx.fillStyle = light ? '#3579d024' : '#76beff33'
   ctx.strokeStyle = light ? '#175baa' : '#8accff'
@@ -2117,6 +2397,10 @@ function sessionToolbar() {
     )
   )
   const back = returnItem ? btn('returnItem', '‹ ' + ui.t('wfBackToItem', { number: returnItem.number })) : ''
+  const modules = [...log.sessions.flatMap((s) => s.rounds), ...log.calls].reduce(
+    (sum, r) => sum + (r.skills?.length || 0) + (r.writes?.length || 0),
+    0
+  )
   const countText = ui.t('wfRecordCalls', { count: log.calls.length })
   const choose = log.calls.length
     ? `<div class="flow-seek" title="${t('wfCallInfo')}">
@@ -2131,7 +2415,12 @@ function sessionToolbar() {
     ${item.uid ? btn('logLocate:made', t('wfItem') + ' #' + item.number, 'class="flow-item-jump"') : ''}
     <span>${ui.t('wfAlongsideCount', { count })}</span>
   </div>` +
-    choose
+    choose +
+    btn(
+      'toggleModules',
+      t('wfModuleCards') + (modules ? ' · ' + modules : ''),
+      'aria-pressed="' + showModules + '"'
+    )
   const input = $('callNumber') as HTMLInputElement | null
   if (input) {
     input.onfocus = () => input.select()
@@ -2156,7 +2445,7 @@ function sessionToolbar() {
   if (diagram) syncCallPicker()
 }
 function currentCall() {
-  if (logFocus.startsWith('call:') || logFocus.startsWith('answer:')) return Number(logFocus.split(':')[1])
+  if (logFocus.startsWith('call:')) return Number(logFocus.split(':')[1])
   return -1
 }
 function syncCallPicker() {
@@ -2248,7 +2537,7 @@ function inspectLog(close: string) {
       r = s.rounds[Number(n)]
     const matches = (location?: [number, number]) => location?.[0] === i && location[1] === Number(n)
     const linked = log.calls.flatMap((c, j) =>
-      matches(c.sourceTurn) || matches(c.targetTurn) ? [logCallLink(j)] : []
+      matches(c.sourceTurn) || matches(c.targetTurn) || matches(c.replyTurn) ? [logCallLink(j)] : []
     )
     $('tabs').innerHTML = '<strong>' + t('wfTurn') + '</strong>' + close
     inspector.innerHTML =
@@ -2265,13 +2554,23 @@ function inspectLog(close: string) {
         [
           ['wfOwner', s.owner],
           ['wfWhen', windowText(r)],
+          ['wfWake', wakeLabel(r.wake)],
+          [
+            'wfContextPct',
+            [r.contextPct != null ? r.contextPct + '%' : '', r.contextCleared ? t('wfContextCleared') : '']
+              .filter(Boolean)
+              .join(' · ')
+          ],
           ['wfChatId', s.sid]
         ],
         true
       ) +
       '<div class="row">' +
       btn('logJump:' + i, t('wfJump') + ' ↗') +
-      btn('logEvent:made', item.uid ? t('wfViewItem') : item.sessionKind ? t('wfWholeSession') : t('wfDetail')) +
+      btn(
+        'logEvent:made',
+        item.uid ? t('wfViewItem') : item.sessionKind ? t('wfWholeSession') : t('wfDetail')
+      ) +
       '</div>' +
       (r.received ? p(ui.t('wfRoundInbox', { count: r.received })) : '') +
       (r.items.length ? p(r.items.map((id) => '#' + id).join(' · ')) : '') +
@@ -2280,6 +2579,8 @@ function inspectLog(close: string) {
         : '') +
       (r.shared ? p(t('wfSharedTurn')) : '') +
       (r.missing ? p(t('wfOrphanNote')) : '') +
+      resourceDetails(r) +
+      callSteps({ steps: r.steps || [] }) +
       (linked.length ? section('wfRoundCalls', linked.join('')) : '')
   } else {
     const c = log.calls[i],
@@ -2308,7 +2609,7 @@ function inspectLog(close: string) {
     inspector.innerHTML = `<div class="row">${attribution(c)}${logTiming(i)}${state({ status: c.outcome || 'unknown' })}</div>
       <h2>${esc(callFrom(c))} → ${esc(callTo(c))}</h2>
       <div class="row log-details-actions">${logButtons(i)}${btn('logLocate:call:' + i, t('wfLocateCall'))}
-      ${c.end && (c.reply || c.outcome === 'answered') ? btn('logLocate:answer:' + i, t('wfLocateReply')) : ''}</div>
+      </div>
       ${trace?.subject || c.subject ? p(trace?.subject || c.subject || '') : ''}${turnLinksFor(c)}
       ${dl([
         ['wfType', t(edgeLabels[c.kind as Edge['kind']] || 'wfMessage')],
@@ -2341,7 +2642,7 @@ function inspectLog(close: string) {
       ${timing.nested.length ? section('wfNestedTime', p(t('wfNestedHint')) + parallelChart(i, timing.nested)) : ''}
       ${peers.length ? section('wfOverlapping', p(t('wfPendingInfo')) + peers.map(overlap).join('')) : ''}
       ${timing.ties.length ? section('wfSameSecond', p(t('wfTieNote')) + timing.ties.map((j) => logCallLink(j)).join('')) : ''}
-      ${callSteps(trace || c)}`
+      ${resourceDetails(c)}${callSteps(trace?.steps.length ? trace : c)}`
   }
   inspector.scrollTop = 0
 }
@@ -2517,7 +2818,7 @@ const stepLabels: Record<TraceStep['kind'], Key> = {
   tool: 'wfTool',
   other: 'wfUnclassified'
 }
-function callSteps(e: TraceEntry) {
+function callSteps(e: Pick<TraceEntry, 'association' | 'steps'>) {
   const hint =
     e.association === 'shared' ? 'wfSharedHint' : e.association === 'chain' ? 'wfAssociationHint' : undefined
   const note = hint ? '<p class="dim">' + t(hint) + '</p>' : ''
@@ -3117,7 +3418,7 @@ async function readTrace(index: number, side: 'prompt' | 'reply', session = fals
   const id = e?.[side]
   if (!e || !id || !entries) return
   if (session && logOpen()) {
-    const key = (side === 'reply' && logFind('answer:' + index) ? 'answer:' : 'call:') + index
+    const key = 'call:' + index
     if (logFind(key) && logFocus !== key) {
       logFocus = key
       selectVertex(key)
@@ -3396,6 +3697,35 @@ async function action(value: string, fromCanvas = false) {
     if (innerWidth < 1100 && inspectorOpen) await action('inspector')
     return
   }
+  if (name === 'toggleModules' && logOpen()) {
+    showModules = !showModules
+    const focus = logFocus || diagram!.selected
+    const before = boundsOf(positions.get(focus)!)
+    toolbar()
+    draw()
+    if (
+      !logFocus &&
+      !manualOffsets.size &&
+      Math.min(view.clientWidth / width, view.clientHeight / height) >= minSessionFit
+    )
+      return fitSession()
+    const after = boundsOf(positions.get(focus)!)
+    x += (before.x - after.x) * zoom
+    y += (before.y - after.y) * zoom
+    paint()
+    return
+  }
+  if (name === 'logSkill' && diagram) {
+    let count = 0
+    for (const v of diagram.vertices.values()) {
+      if (v.kind !== 'call' && v.kind !== 'round') continue
+      const used = !!resources(v).skills?.includes(id)
+      logFind(v.id)?.classList.toggle('skill-match', used)
+      if (used) count++
+    }
+    notify('wfSkillCount', { skill: id, count })
+    return
+  }
   if (name === 'seek') {
     const pos = visibleCalls.indexOf(currentCall())
     const i = visibleCalls[id === 'prev' ? (pos < 0 ? visibleCalls.length - 1 : pos - 1) : pos + 1]
@@ -3424,8 +3754,14 @@ async function action(value: string, fromCanvas = false) {
     const [before, after] = args.map((n) =>
       session ? graph!.log!.calls[Number(n)] : graph!.trace!.entries[Number(n)]
     )
-    if (before.prompt && before.route && before.route === after.route)
+    if (before.prompt && before.route && before.route === after.route) {
+      if (session && fromCanvas) {
+        const ticket = readerTicket + 1
+        await readTrace(Number(args[1]), 'prompt', true)
+        if (ticket !== readerTicket || reader.hidden) return
+      }
       return compareText(before.prompt, stamp(before.at) + ' → ' + stamp(after.at), session)
+    }
     return
   }
   if (name === 'history' || name === 'backToCanvas' || name === 'earlier' || name === 'later') {
